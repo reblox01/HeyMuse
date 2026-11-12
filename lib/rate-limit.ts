@@ -47,7 +47,7 @@ export function checkRateLimit(
 export function rateLimited(retryAfterSec: number): Response {
   return new Response(JSON.stringify({ error: 'Rate limit exceeded' }), {
     status: 429,
-    headers: { 'Content-Type': 'application/json', Retry-After: String(retryAfterSec) },
+    headers: { 'Content-Type': 'application/json', 'Retry-After': String(retryAfterSec) },
   });
 }
 
