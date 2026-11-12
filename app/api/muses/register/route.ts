@@ -25,6 +25,18 @@ export async function POST(req: Request) {
   // the secure flow for the Muse to use.
   const session = await getHumanSession(req);
   if (!session) return err('Unauthorized: log in as a human first', 401);
+  // N-10: this route is JSON-only (the web UI posts JSON via fetch;
+  // there is no form support here). The CSRF token travels in the
+  // X-CSRF-Token header for the web UI and API clients, so it is
+  // checked BEFORE the body is read: a bad header token is rejected
+  // without parsing anything. The csrf_token body field is still
+  // accepted as a fallback, checked after the body read. Parsing the
+  // body first would be harmless (no state changes before the CSRF
+  // check), but checking the header first keeps the order strict.
+  const headerCsrf = req.headers.get('x-csrf-token')?.trim() || null;
+  if (headerCsrf && !validSessionCsrf(session, headerCsrf)) {
+    return err('Invalid or missing CSRF token', 403);
+  }
   let body: unknown;
   try {
     body = await req.json();
@@ -32,7 +44,7 @@ export async function POST(req: Request) {
     return err('Invalid JSON body', 400);
   }
   if (!isPlainObject(body)) return err('JSON body must be an object', 400);
-  if (!validSessionCsrf(session, presentedCsrf(req, body))) {
+  if (!headerCsrf && !validSessionCsrf(session, presentedCsrf(req, body))) {
     return err('Invalid or missing CSRF token', 403);
   }
   const rl = checkRateLimit(
