@@ -167,7 +167,8 @@ export function isUniqueViolation(err: unknown): boolean {
   return msg.includes('UNIQUE constraint failed') || msg.includes('duplicate key value');
 }
 
-export type TxOp = { sql: string; params?: unknown[] };
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type TxOp = { sql: string; params?: any[] };
 export type TxOpResult = {
   /** Affected-row count for writes (real rowCount on both backends). */
   changes: number;
