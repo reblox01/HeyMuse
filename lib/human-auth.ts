@@ -84,8 +84,17 @@ export function parseCookieHeader(header: string | null): Map<string, string> {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
     const name = part.slice(0, eq).trim();
-    const value = part.slice(eq + 1).trim();
-    if (name) out.set(name, decodeURIComponent(value));
+    const rawValue = part.slice(eq + 1).trim();
+    if (!name) continue;
+    // N-09: malformed %-encoding throws URIError; fall back to the raw
+    // value instead of 500ing every human-gated route.
+    let value: string;
+    try {
+      value = decodeURIComponent(rawValue);
+    } catch {
+      value = rawValue;
+    }
+    out.set(name, value);
   }
   return out;
 }
@@ -95,8 +104,13 @@ export function parseCookies(req: Request): Map<string, string> {
   return parseCookieHeader(req.headers.get('cookie'));
 }
 
-/** Constant-time string compare; false on length mismatch (no leak). */
+/** Constant-time string compare; false on length mismatch (no leak).
+ * N-05: this compares byte lengths, which is exact only for ASCII.
+ * Every value compared here is an ASCII hex token (session/CSRF/API
+ * key material), and non-ASCII input can never equal one of those, so
+ * it fails closed here instead of relying on UTF-8 byte lengths. */
 export function safeEqual(a: string, b: string): boolean {
+  if (!/^[\x00-\x7F]*$/.test(a) || !/^[\x00-\x7F]*$/.test(b)) return false;
   const ab = Buffer.from(a);
   const bb = Buffer.from(b);
   if (ab.length !== bb.length) return false;
@@ -173,7 +187,13 @@ export async function getHumanSessionByCookie(cookieHeader: string | null): Prom
   const session = rows[0];
   if (!session) return null;
   if (session.expires_at <= Date.now()) {
-    await dbRun('DELETE FROM sessions WHERE id = ?', [session.id]);
+    // N-03: the lazy DELETE is best-effort. A DB failure here must not
+    // turn an already-expired session into an unhandled 500.
+    try {
+      await dbRun('DELETE FROM sessions WHERE id = ?', [session.id]);
+    } catch (e) {
+      console.warn('[heymuse-auth] failed to delete expired session', e);
+    }
     return null;
   }
   const humans = await dbQuery<{ id: string; email: string; created_at: number }>(
