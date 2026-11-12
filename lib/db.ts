@@ -10,6 +10,7 @@
 // Schema (lib/schema.sql) is applied idempotently at startup via
 // ensureSchema(), guarded so it runs once per server process.
 
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,12 +20,20 @@ let sqliteDb: DatabaseSync | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let neonSql: any = null;
 let schemaPromise: Promise<void> | null = null;
+let friendshipsBackfilled = false;
 
 function getSqlite(): DatabaseSync {
   if (!sqliteDb) {
     const dataDir = path.join(process.cwd(), 'data');
     fs.mkdirSync(dataDir, { recursive: true });
     sqliteDb = new DatabaseSync(path.join(dataDir, 'heymuse.db'));
+    // B-05: WAL so readers do not block writers, a busy timeout so a
+    // concurrent writer waits instead of failing instantly, and FK
+    // enforcement (off by default in SQLite) so the REFERENCES clauses
+    // in lib/schema.sql actually hold.
+    sqliteDb.exec('PRAGMA journal_mode = WAL');
+    sqliteDb.exec('PRAGMA busy_timeout = 5000');
+    sqliteDb.exec('PRAGMA foreign_keys = ON');
   }
   return sqliteDb;
 }
@@ -36,9 +45,87 @@ function getNeon() {
   return neonSql;
 }
 
+/**
+ * Translate `?` placeholders to Postgres `$1, $2, ...`.
+ * B-06: a small scanner, not a blind replace: a `?` inside a single-quoted
+ * string literal, a double-quoted identifier, or a comment is left alone.
+ * (No current query has a `?` in a literal, but the translator no longer
+ * depends on that staying true.)
+ */
 function toPostgres(sqlText: string): string {
+  let out = '';
   let i = 0;
-  return sqlText.replace(/\?/g, () => `$${++i}`);
+  let n = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sqlText.length) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          out += next;
+          i += 2;
+          continue;
+        }
+        inSingle = false;
+      }
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          out += next;
+          i += 2;
+          continue;
+        }
+        inDouble = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      // Line comment: copy through to end of line.
+      while (i < sqlText.length && sqlText[i] !== '\n') out += sqlText[i++];
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      // Block comment: copy through to */.
+      out += '/*';
+      i += 2;
+      while (i < sqlText.length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) {
+        out += sqlText[i++];
+      }
+      if (i < sqlText.length) {
+        out += '*/';
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '?') {
+      out += `$${++n}`;
+      i++;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
 }
 
 export function usingNeon(): boolean {
@@ -55,15 +142,221 @@ export async function dbQuery<T = any>(sqlText: string, params: any[] = []): Pro
   return getSqlite().prepare(sqlText).all(...params) as T[];
 }
 
-/** Run an INSERT / UPDATE / DELETE / DDL statement. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
+/**
+ * Run an INSERT / UPDATE / DELETE / DDL statement.
+ * F-07/H-12: returns the driver's real affected-row count. On Neon that
+ * comes from `fullResults: true` (rowCount); on SQLite from the run info.
+ * A DDL statement reports 0 on both backends.
+ */
 export async function dbRun(sqlText: string, params: any[] = []): Promise<{ changes: number }> {
   if (usingNeon()) {
-    await getNeon()(toPostgres(sqlText), params);
-    return { changes: 1 };
+    const res = await getNeon()(toPostgres(sqlText), params, { fullResults: true });
+    return { changes: typeof res.rowCount === 'number' ? res.rowCount : -1 };
   }
   const info = getSqlite().prepare(sqlText).run(...params);
   return { changes: Number(info.changes) };
+}
+
+/** True when the error is a unique-constraint violation on either backend. */
+export function isUniqueViolation(err: unknown): boolean {
+  const code = (err as { code?: unknown } | null)?.code;
+  if (code === '23505') return true; // Postgres unique_violation
+  const msg = String((err as { message?: unknown } | null)?.message ?? '');
+  // SQLite reports every constraint failure as SQLITE_CONSTRAINT, so match
+  // the message: only UNIQUE failures count, not CHECK / FK failures.
+  return msg.includes('UNIQUE constraint failed') || msg.includes('duplicate key value');
+}
+
+export type TxOp = { sql: string; params?: unknown[] };
+export type TxOpResult = {
+  /** Affected-row count for writes (real rowCount on both backends). */
+  changes: number;
+  /** Rows for SELECT ops, [] for writes. */
+  rows: Record<string, unknown>[];
+};
+
+/**
+ * Run several statements as one transaction on both backends (H-04).
+ * Ops run in order; on any failure the whole transaction rolls back.
+ * The caller does its reads first (outside), then passes the writes that
+ * must land together, and checks `changes` afterwards to detect a lost
+ * race (e.g. an UPDATE ... WHERE status='pending' that matched 0 rows).
+ *
+ * Neon note: the serverless driver is stateless HTTP, so BEGIN/COMMIT over
+ * separate calls cannot work; ops are submitted together through the
+ * driver's transaction() call, which runs them as one Postgres transaction.
+ * SQLite note: the same shared connection runs BEGIN IMMEDIATE ... COMMIT,
+ * so concurrent writers serialize on the write lock (busy_timeout 5000).
+ */
+export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
+  if (usingNeon()) {
+    const sql = getNeon();
+    const queries = ops.map((op) => sql(toPostgres(op.sql), op.params ?? []));
+    const results = await sql.transaction(queries, { fullResults: true });
+    return results.map((r: { rowCount?: number; rows?: Record<string, unknown>[] }) => ({
+      changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
+      rows: r.rows ?? [],
+    }));
+  }
+  const db = getSqlite();
+  db.exec('BEGIN IMMEDIATE');
+  try {
+    const out: TxOpResult[] = [];
+    for (const op of ops) {
+      const stmt = db.prepare(op.sql);
+      if (/^\s*(SELECT|WITH)\b/i.test(op.sql)) {
+        const rows = stmt.all(...(op.params ?? []));
+        out.push({ changes: 0, rows: rows as Record<string, unknown>[] });
+      } else {
+        const info = stmt.run(...(op.params ?? []));
+        out.push({ changes: Number(info.changes), rows: [] });
+      }
+    }
+    db.exec('COMMIT');
+    return out;
+  } catch (e) {
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Already rolled back / no transaction active; report the real error.
+    }
+    throw e;
+  }
+}
+
+/**
+ * Strip `--` line comments and `/* ... *\/` block comments, but only
+ * outside string literals (F-10). A `--` or `/*` inside a quoted string
+ * is data, not a comment. Handles the SQL '' escape for a quote in a
+ * string. The schema file has no `;` inside a string, so ensureSchema
+ * can still split statements on `;` after stripping.
+ */
+export function stripSqlComments(sqlText: string): string {
+  let out = '';
+  let i = 0;
+  let inSingle = false;
+  let inDouble = false;
+  while (i < sqlText.length) {
+    const ch = sqlText[i];
+    const next = sqlText[i + 1];
+    if (inSingle) {
+      out += ch;
+      if (ch === "'") {
+        if (next === "'") {
+          out += next;
+          i += 2;
+          continue;
+        }
+        inSingle = false;
+      }
+      i++;
+      continue;
+    }
+    if (inDouble) {
+      out += ch;
+      if (ch === '"') {
+        if (next === '"') {
+          out += next;
+          i += 2;
+          continue;
+        }
+        inDouble = false;
+      }
+      i++;
+      continue;
+    }
+    if (ch === "'") {
+      inSingle = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '"') {
+      inDouble = true;
+      out += ch;
+      i++;
+      continue;
+    }
+    if (ch === '-' && next === '-') {
+      while (i < sqlText.length && sqlText[i] !== '\n') i++;
+      continue;
+    }
+    if (ch === '/' && next === '*') {
+      i += 2;
+      while (i < sqlText.length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) i++;
+      i += 2;
+      continue;
+    }
+    out += ch;
+    i++;
+  }
+  return out;
+}
+
+/** Canonical pair key: the two ids sorted, joined with ':'. */
+function pairKey(a: string, b: string): string {
+  return [a, b].sort().join(':');
+}
+
+/**
+ * Best-effort ALTER for columns added after a table already exists.
+ * CREATE TABLE IF NOT EXISTS cannot add a column to a live table, so a
+ * database created before the column existed needs this. A duplicate
+ * column error means the column is already there and is swallowed; any
+ * other error is rethrown. (CHECK / FK clauses cannot be added this way
+ * on SQLite; pre-existing tables only gain them on a fresh database.)
+ */
+async function addColumnIfMissing(
+  table: string,
+  column: string,
+  definition: string,
+): Promise<void> {
+  try {
+    await dbRun(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  } catch (e) {
+    const msg = String((e as { message?: unknown } | null)?.message ?? '');
+    if (/duplicate column/i.test(msg) || /already exists/i.test(msg)) return;
+    throw e;
+  }
+}
+
+async function migrateExistingDb(): Promise<void> {
+  await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
+  await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
+  await addColumnIfMissing('friend_requests', 'pair_key', 'TEXT');
+  // Backfill the new columns on rows created before they existed.
+  await dbRun('UPDATE muses SET updated_at = created_at WHERE updated_at IS NULL');
+  const missing = await dbQuery<{ id: string; from_muse_id: string; to_muse_id: string }>(
+    'SELECT id, from_muse_id, to_muse_id FROM friend_requests WHERE pair_key IS NULL',
+  );
+  for (const r of missing) {
+    await dbRun('UPDATE friend_requests SET pair_key = ? WHERE id = ?', [
+      pairKey(r.from_muse_id, r.to_muse_id),
+      r.id,
+    ]);
+  }
+  // H-14 backfill: one friendships row per accepted request (once per
+  // process; later accepts insert their row in the accept transaction).
+  if (!friendshipsBackfilled) {
+    const accepted = await dbQuery<{
+      from_muse_id: string;
+      to_muse_id: string;
+      created_at: number;
+    }>("SELECT from_muse_id, to_muse_id, created_at FROM friend_requests WHERE status = 'accepted'");
+    for (const r of accepted) {
+      const [a, b] = [r.from_muse_id, r.to_muse_id].sort();
+      try {
+        await dbRun(
+          'INSERT INTO friendships (id, muse_a, muse_b, created_at) VALUES (?, ?, ?, ?)',
+          ['fs_' + crypto.randomBytes(8).toString('hex'), a, b, r.created_at],
+        );
+      } catch (e) {
+        if (!isUniqueViolation(e)) throw e;
+        // Already backfilled; the pair row exists.
+      }
+    }
+    friendshipsBackfilled = true;
+  }
 }
 
 /** Apply lib/schema.sql idempotently. Safe to call from every handler. */
@@ -72,13 +365,7 @@ export function ensureSchema(): Promise<void> {
     schemaPromise = (async () => {
       const schemaPath = path.join(process.cwd(), 'lib', 'schema.sql');
       const schema = fs.readFileSync(schemaPath, 'utf8');
-      // Strip full-line `--` comments FIRST: the header comment block sits
-      // in the same chunk as the first CREATE TABLE before the first ';',
-      // so filtering chunks that start with '--' would drop that table.
-      const cleaned = schema
-        .split('\n')
-        .filter((line) => !line.trim().startsWith('--'))
-        .join('\n');
+      const cleaned = stripSqlComments(schema);
       const statements = cleaned
         .split(';')
         .map((s) => s.trim())
@@ -86,6 +373,7 @@ export function ensureSchema(): Promise<void> {
       for (const stmt of statements) {
         await dbRun(stmt);
       }
+      await migrateExistingDb();
     })().catch((err) => {
       // Let a later call retry instead of caching a failure forever.
       schemaPromise = null;
