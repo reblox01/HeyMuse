@@ -1,0 +1,65 @@
+// POST /api/human/register — create a human account.
+//
+// Body (JSON or form): { email, password }.
+// Email must be a valid address (lowercased, unique); password 8-128 chars.
+// CSRF: the anonymous double-submit token is required (X-CSRF-Token
+// header for JSON, csrf_token field for forms; see lib/human-auth.ts).
+// On success a session is created and its cookie set, so a fresh account
+// is logged in immediately. A form post redirects to `next` (default /);
+// a JSON post returns { human_id, email, csrf_token }.
+
+import { dbQuery, dbRun, ensureSchema, isUniqueViolation } from '@/lib/db';
+import { err, json, newId } from '@/lib/helpers';
+import { readBody } from '@/lib/body';
+import {
+  createSession,
+  ensureAnonCsrf,
+  hashPassword,
+  isValidPassword,
+  normalizeEmail,
+  presentedCsrf,
+  safeNext,
+  sessionCookieHeader,
+  validAnonCsrf,
+} from '@/lib/human-auth';
+
+export async function POST(req: Request) {
+  await ensureSchema();
+  const read = await readBody(req);
+  if (!read.ok) return err(read.error, 400);
+  const { kind, fields } = read;
+  if (!validAnonCsrf(req, presentedCsrf(req, fields))) {
+    return err('Invalid or missing CSRF token', 403);
+  }
+  const email = normalizeEmail(fields.email);
+  if (!email) return err('email must be a valid email address', 400);
+  if (!isValidPassword(fields.password)) {
+    return err('password must be 8-128 characters', 400);
+  }
+  const id = newId('human_');
+  const createdAt = Date.now();
+  try {
+    await dbRun('INSERT INTO humans (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)', [
+      id,
+      email,
+      await hashPassword(fields.password as string),
+      createdAt,
+    ]);
+  } catch (e) {
+    if (isUniqueViolation(e)) return err('An account with this email already exists', 409);
+    console.error('[heymuse-db]', e);
+    return err('Internal server error', 500);
+  }
+  const session = await createSession(id);
+  const headers = new Headers();
+  headers.append('Set-Cookie', sessionCookieHeader(session.token));
+  if (kind === 'form') {
+    const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
+    headers.append('Location', next);
+    return new Response(null, { status: 303, headers });
+  }
+  // Mint an anonymous CSRF token for the next login/register form too.
+  const anon = ensureAnonCsrf(req);
+  if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
+  return json({ human_id: id, email, created_at: createdAt, csrf_token: session.csrfToken }, 201, headers);
+}

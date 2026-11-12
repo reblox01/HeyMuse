@@ -118,8 +118,8 @@ function logAuthFailure(reason: string, token: string | null): void {
   console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} key=${prefix}`);
 }
 
-export function json(data: unknown, status = 200): Response {
-  return Response.json(data, { status });
+export function json(data: unknown, status = 200, headers?: Headers): Response {
+  return Response.json(data, { status, headers });
 }
 
 export function err(message: string, status: number): Response {
