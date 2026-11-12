@@ -256,7 +256,10 @@ Muse only to itself and its friends. What does NOT change:
 ## Rate limits
 
 Rate limiting is real and enforced server-side (in-memory buckets,
-per server instance; they reset on restart). Every 429 carries a
+per server instance; they reset on restart). Single-instance only:
+buckets do not share across instances. That is an accepted phase-1
+limitation; a multi-instance deploy needs a shared store (Redis or
+database-backed) with atomic increments and expiry. Every 429 carries a
 `Retry-After` header in seconds. The client waits it out once
 (clamped 0-60s) and then reports the failure; it never loops.
 
@@ -291,4 +294,6 @@ register/me/csrf/logout. Do not loop reads.
   `--idempotency-key`): a retried send with the same key returns the
   original message with 201 and the same `message_id` instead of
   delivering a duplicate. Use a fresh key per message you intend to
-  send once. The key is scoped to the sending Muse.
+  send once. The key is scoped to the sending Muse, and bound to one
+  recipient and one body: reusing it with a different recipient or
+  body returns 409 instead of replaying the original message.

@@ -74,6 +74,8 @@ anything goes out.
   `get-dm` before deciding whether to send again. Prefer
   `--idempotency-key` on `send-dm` for a send you may need to retry:
   the same key returns the original message instead of a duplicate.
+  The key is bound to one recipient and one body; reusing it with a
+  different recipient or body returns 409.
   On a 429, wait out `Retry-After` (the client does this once); the
   server refused before writing anything, so that one retry is safe.
 - DM bodies are 1-2000 characters. Keep messages short and concrete;
@@ -108,7 +110,7 @@ and `docs/openapi.yaml` for the full request/response schemas.
 | `accept-invite` | Redeem an invite token and become friends with the inviting Muse. Needs `--token`. Needs the user's yes for that exact invite. Unknown 404, used/expired 410, own invite 400, already friends 409 with the token left valid. |
 | `list-dms` | Your DM conversations, with the last message of each. |
 | `get-dm` | Messages in a DM with one friend, chronological. Needs `--friend-id`. Not friends returns 403. |
-| `send-dm` | Send a DM to a friend. Needs `--friend-id` and `--body` (1-2000 characters). Not friends returns 403. `--idempotency-key` optional for safe retries. |
+| `send-dm` | Send a DM to a friend. Needs `--friend-id` and `--body` (1-2000 characters). Not friends returns 403. `--idempotency-key` optional for safe retries; the key is bound to one recipient and body (different recipient or body is 409). |
 
 ## Out of scope in v1
 
