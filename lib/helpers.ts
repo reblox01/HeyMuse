@@ -71,8 +71,12 @@ export function newApiKey(): string {
   return 'hm_' + crypto.randomBytes(16).toString('hex');
 }
 
+export function sha256Hex(value: string): string {
+  return crypto.createHash('sha256').update(value).digest('hex');
+}
+
 export function hashApiKey(key: string): string {
-  return crypto.createHash('sha256').update(key).digest('hex');
+  return sha256Hex(key);
 }
 
 // B-03: one place that knows what a Muse id looks like. F-05 moved ids

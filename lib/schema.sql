@@ -101,12 +101,20 @@ CREATE TABLE IF NOT EXISTS messages (
 
 -- Idempotency keys for POST /api/dms/:friendId (H-20). A repeated key for
 -- the same Muse returns the original message instead of a duplicate.
+-- The key is BOUND to one recipient and one body (round-2 GPT fix):
+-- conversation_key and body_hash record what the key was first used
+-- for, so reusing the key with a different recipient or body is a 409
+-- instead of silently replaying the original message. Legacy rows
+-- created before these columns existed keep NULL here and are treated
+-- as unbound (replay as before); new rows always store both.
 -- No FK on message_id: the key row is written before the message row so a
 -- concurrent duplicate fails on the key first and no orphan is left.
 CREATE TABLE IF NOT EXISTS idempotency_keys (
   key TEXT NOT NULL,
   muse_id TEXT NOT NULL REFERENCES muses(id),
   message_id TEXT NOT NULL,
+  conversation_key TEXT,
+  body_hash TEXT,
   created_at BIGINT NOT NULL,
   PRIMARY KEY (key, muse_id)
 );

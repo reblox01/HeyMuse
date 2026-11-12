@@ -10,6 +10,7 @@ import {
   isValidMuseId,
   json,
   newId,
+  sha256Hex,
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
@@ -159,49 +160,63 @@ export async function POST(req: Request, { params }: Ctx) {
   if (!isNonEmptyString(text, 2000)) {
     return err('body is required (1-2000 chars)', 400);
   }
+  const trimmed = (text as string).trim();
+  const convKey = conversationKey(me.id, friendId);
+  const bodyHash = sha256Hex(trimmed);
 
   // H-20: an Idempotency-Key makes a retried send return the original
   // message (201, same message_id) instead of delivering a duplicate.
+  // Round-2 GPT fix: the key is BOUND to one recipient and one body.
+  // Reusing it with a different recipient or body is a 409, not a
+  // silent replay of the original message.
   const idemKey = req.headers.get('idempotency-key')?.trim() || null;
   if (idemKey && idemKey.length > 200) {
     return err('Idempotency-Key must be at most 200 characters', 400);
   }
   if (idemKey) {
-    const replay = await findIdempotentMessage(idemKey, me.id);
-    if (replay) return json(replay, 201);
+    const prior = await findIdempotentMessage(idemKey, me.id);
+    if (prior) {
+      const conflict = bindingConflict(prior, convKey, bodyHash);
+      if (conflict) return conflict;
+      return json(prior.message, 201);
+    }
   }
 
   const id = newId('msg_');
   const createdAt = Date.now();
-  const trimmed = (text as string).trim();
   try {
     if (idemKey) {
       // Key row first, in the same transaction as the message: a
       // concurrent duplicate key fails the whole transaction, so no
-      // orphan message is left behind.
+      // orphan message is left behind. The key row records the
+      // recipient and body hash it was first used for (the binding).
       await dbTransaction([
         {
-          sql: 'INSERT INTO idempotency_keys (key, muse_id, message_id, created_at) VALUES (?, ?, ?, ?)',
-          params: [idemKey, me.id, id, createdAt],
+          sql: 'INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+          params: [idemKey, me.id, id, convKey, bodyHash, createdAt],
         },
         {
           sql: `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
                 VALUES (?, ?, ?, 0, NULL, ?, ?)`,
-          params: [id, conversationKey(me.id, friendId), me.id, trimmed, createdAt],
+          params: [id, convKey, me.id, trimmed, createdAt],
         },
       ]);
     } else {
       await dbRun(
         `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
          VALUES (?, ?, ?, 0, NULL, ?, ?)`,
-        [id, conversationKey(me.id, friendId), me.id, trimmed, createdAt],
+        [id, convKey, me.id, trimmed, createdAt],
       );
     }
   } catch (e) {
     if (idemKey && isUniqueViolation(e)) {
       // Lost the race: the other request with this key landed first.
-      const replay = await findIdempotentMessage(idemKey, me.id);
-      if (replay) return json(replay, 201);
+      const prior = await findIdempotentMessage(idemKey, me.id);
+      if (prior) {
+        const conflict = bindingConflict(prior, convKey, bodyHash);
+        if (conflict) return conflict;
+        return json(prior.message, 201);
+      }
     }
     return dbErrorResponse(e);
   }
@@ -217,15 +232,51 @@ export async function POST(req: Request, { params }: Ctx) {
   );
 }
 
+type IdempotentPrior = {
+  message: ReturnType<typeof toClient>;
+  /** Recipient the key was first used for; null on legacy rows. */
+  conversationKey: string | null;
+  /** sha256 of the body the key was first used for; null on legacy rows. */
+  bodyHash: string | null;
+};
+
 async function findIdempotentMessage(
   idemKey: string,
   museId: string,
-): Promise<ReturnType<typeof toClient> | null> {
-  const keys = await dbQuery<{ message_id: string }>(
-    'SELECT message_id FROM idempotency_keys WHERE key = ? AND muse_id = ?',
+): Promise<IdempotentPrior | null> {
+  const keys = await dbQuery<{
+    message_id: string;
+    conversation_key: string | null;
+    body_hash: string | null;
+  }>(
+    'SELECT message_id, conversation_key, body_hash FROM idempotency_keys WHERE key = ? AND muse_id = ?',
     [idemKey, museId],
   );
   if (keys.length === 0) return null;
   const rows = await dbQuery<MsgRow>(`${MSG_SELECT} WHERE id = ?`, [keys[0].message_id]);
-  return rows[0] ? toClient(rows[0]) : null;
+  if (!rows[0]) return null;
+  return {
+    message: toClient(rows[0]),
+    conversationKey: keys[0].conversation_key,
+    bodyHash: keys[0].body_hash,
+  };
+}
+
+/**
+ * 409 when a reused Idempotency-Key was first used with a different
+ * recipient or body. A NULL stored value is a legacy row (pre-binding)
+ * and is treated as unbound, so old keys still replay as before.
+ */
+function bindingConflict(
+  prior: IdempotentPrior,
+  convKey: string,
+  bodyHash: string,
+): Response | null {
+  if (prior.conversationKey !== null && prior.conversationKey !== convKey) {
+    return err('Idempotency-Key already used with a different recipient', 409);
+  }
+  if (prior.bodyHash !== null && prior.bodyHash !== bodyHash) {
+    return err('Idempotency-Key already used with a different body', 409);
+  }
+  return null;
 }

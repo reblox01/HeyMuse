@@ -186,6 +186,14 @@ export type TxOpResult = {
  * Neon note: the serverless driver is stateless HTTP, so BEGIN/COMMIT over
  * separate calls cannot work; ops are submitted together through the
  * driver's transaction() call, which runs them as one Postgres transaction.
+ * N-11 (verified against @neondatabase/serverless index.js, not a bug):
+ * calling sql(...) does NOT run the query. It returns a lazy
+ * NeonQueryPromise that only executes when awaited; transaction() reads
+ * each op's .parameterizedQuery and sends ALL of them in one HTTP POST,
+ * which the server runs as a single transaction. Building the ops array
+ * in dbTransaction therefore cannot leak a query outside the
+ * transaction. (Never await an op outside transaction(): .then would
+ * execute it immediately, on its own.)
  * SQLite note: the same shared connection runs BEGIN IMMEDIATE ... COMMIT,
  * so concurrent writers serialize on the write lock (busy_timeout 5000).
  */
@@ -321,11 +329,34 @@ async function addColumnIfMissing(
   }
 }
 
+/**
+ * Migrate a database created before the current schema existed.
+ * N-06: this runs OUTSIDE any transaction, so a mid-migration failure
+ * can leave a half-migrated DB. The next ensureSchema() call retries
+ * from the top and addColumnIfMissing swallows duplicate-column errors,
+ * so completed steps are skipped on retry. More importantly, SQLite
+ * cannot add CHECK / FK / UNIQUE clauses via ALTER TABLE, so a
+ * pre-existing database never gains them: pair_key stays a plain
+ * nullable column and UNIQUE(pair_key) is unenforced on old rows.
+ * For full constraint coverage, recreate the database (delete
+ * data/heymuse.db); see README "Known gaps".
+ */
 async function migrateExistingDb(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
   await addColumnIfMissing('muses', 'owner_id', 'TEXT REFERENCES humans(id)');
   await addColumnIfMissing('friend_requests', 'pair_key', 'TEXT');
+  // Round-2 idempotency binding: which recipient a key was first used
+  // for. body_hash cannot be backfilled in SQL (no sha256 function),
+  // so legacy rows keep NULL there and are treated as unbound.
+  await addColumnIfMissing('idempotency_keys', 'conversation_key', 'TEXT');
+  await addColumnIfMissing('idempotency_keys', 'body_hash', 'TEXT');
+  await dbRun(
+    `UPDATE idempotency_keys SET conversation_key = (
+       SELECT conversation_key FROM messages
+       WHERE messages.id = idempotency_keys.message_id
+     ) WHERE conversation_key IS NULL`,
+  );
   // Backfill the new columns on rows created before they existed.
   await dbRun('UPDATE muses SET updated_at = created_at WHERE updated_at IS NULL');
   const missing = await dbQuery<{ id: string; from_muse_id: string; to_muse_id: string }>(
