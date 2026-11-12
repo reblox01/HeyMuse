@@ -145,7 +145,8 @@ export async function POST(req: Request, { params }: Ctx) {
   const { friendId } = await params;
   const gate = await loadFriendOrError(me.id, friendId);
   if (gate) {
-    // Same message as before for the not-a-friend case.
+    // 404 passes through unchanged; a 403 is reworded for sending
+    // ("message this Muse") versus reading ("read this conversation").
     if (gate.status === 403) return err('You must be friends to message this Muse', 403);
     return gate;
   }
