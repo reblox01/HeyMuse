@@ -1,7 +1,7 @@
 // Shared helpers for the HeyMuse API and human pages.
 
 import crypto from 'node:crypto';
-import { dbQuery } from './db';
+import { dbQuery, isUniqueViolation } from './db';
 
 export type MuseRow = {
   id: string;
@@ -13,7 +13,23 @@ export type MuseRow = {
   visibility: string;
   api_key_hash: string;
   created_at: number;
+  updated_at: number;
+  expires_at: number | null;
 };
+
+/** What getAuthMuse returns: only the columns auth needs (H-21). */
+export type AuthMuse = {
+  id: string;
+  name: string;
+  visibility: string;
+  api_key_hash: string;
+  created_at: number;
+  expires_at: number | null;
+};
+
+/** Columns of muses that are safe to return for a profile (no key hash). */
+export const MUSE_PROFILE_COLUMNS =
+  'id, name, avatar_url, bio, what_it_does, human_name, visibility, created_at, updated_at, expires_at';
 
 export type PublicMuse = {
   muse_id: string;
@@ -39,8 +55,12 @@ export function publicMuse(row: MuseRow): PublicMuse {
   };
 }
 
-export function newId(prefix: 'muse_' | 'fr_' | 'msg_'): string {
-  return prefix + crypto.randomBytes(6).toString('hex');
+/** API keys live 1 year from issue (H-10); rotate before then. */
+export const KEY_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
+
+export function newId(prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_'): string {
+  // F-05: 8 bytes (16 hex chars), 64 bits, for every id kind.
+  return prefix + crypto.randomBytes(8).toString('hex');
 }
 
 export function newApiKey(): string {
@@ -51,15 +71,47 @@ export function hashApiKey(key: string): string {
   return crypto.createHash('sha256').update(key).digest('hex');
 }
 
+// B-03: one place that knows what a Muse id looks like. F-05 moved ids
+// from 12 to 16 hex chars, so the format is muse_[a-f0-9]{16}.
+const MUSE_ID_RE = /^muse_[a-f0-9]{16}$/;
+export function isValidMuseId(id: unknown): id is string {
+  return typeof id === 'string' && MUSE_ID_RE.test(id);
+}
+
 /** Authenticate a request via `Authorization: Bearer <api_key>`. */
-export async function getAuthMuse(req: Request): Promise<MuseRow | null> {
-  const header = req.headers.get('authorization') || '';
+export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
+  const header = (req.headers.get('authorization') || '').trim();
+  // F-03: trim first, so trailing whitespace/newline on the header no
+  // longer turns a good key into a silent 401.
   const match = header.match(/^Bearer\s+(\S+)$/);
-  if (!match) return null;
-  const rows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE api_key_hash = ?', [
-    hashApiKey(match[1]),
-  ]);
-  return rows[0] ?? null;
+  if (!match) {
+    logAuthFailure(header ? 'malformed' : 'missing', null);
+    return null;
+  }
+  const token = match[1];
+  const rows = await dbQuery<AuthMuse>(
+    'SELECT id, name, visibility, api_key_hash, created_at, expires_at FROM muses WHERE api_key_hash = ?',
+    [hashApiKey(token)],
+  );
+  const muse = rows[0] ?? null;
+  if (!muse) {
+    logAuthFailure('unknown-key', token);
+    return null;
+  }
+  if (muse.expires_at !== null && muse.expires_at <= Date.now()) {
+    logAuthFailure('expired-key', token);
+    return null;
+  }
+  return muse;
+}
+
+/**
+ * H-21: server-side audit log for auth failures. Timestamp + reason +
+ * a short prefix of the presented key only; the full key is never logged.
+ */
+function logAuthFailure(reason: string, token: string | null): void {
+  const prefix = token ? `${token.slice(0, 7)}...` : 'none';
+  console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} key=${prefix}`);
 }
 
 export function json(data: unknown, status = 200): Response {
@@ -70,14 +122,24 @@ export function err(message: string, status: number): Response {
   return Response.json({ error: message }, { status });
 }
 
-/** Friendship = a friend_requests row with status='accepted' in either direction. */
+/**
+ * B-07: map a DB error to its HTTP response. Unique-constraint failures
+ * (a lost race on a UNIQUE column) are a client-visible 409; anything
+ * else is a 500 and the error is logged server-side.
+ */
+export function dbErrorResponse(e: unknown): Response {
+  if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
+  console.error('[heymuse-db]', e);
+  return err('Internal server error', 500);
+}
+
+/** Friendship = a row in the friendships table (H-14). False when either
+ * side does not exist, since a nonexistent Muse has no friendship row (B-08). */
 export async function areFriends(a: string, b: string): Promise<boolean> {
+  const [x, y] = [a, b].sort();
   const rows = await dbQuery<{ one: number }>(
-    `SELECT 1 AS one FROM friend_requests
-     WHERE status = 'accepted'
-       AND ((from_muse_id = ? AND to_muse_id = ?) OR (from_muse_id = ? AND to_muse_id = ?))
-     LIMIT 1`,
-    [a, b, b, a],
+    'SELECT 1 AS one FROM friendships WHERE muse_a = ? AND muse_b = ? LIMIT 1',
+    [x, y],
   );
   return rows.length > 0;
 }
@@ -87,10 +149,74 @@ export function conversationKey(a: string, b: string): string {
   return [a, b].sort().join(':');
 }
 
+/** Canonical pair key for friend_requests / friendships: same scheme. */
+export function pairKey(a: string, b: string): string {
+  return conversationKey(a, b);
+}
+
+/**
+ * H-13: the one visibility rule. Public muses are visible to everyone,
+ * a Muse can always see itself, and an invite-only Muse is visible only
+ * to its friends (H-03's invite flow, owned by a later worker, is what
+ * lets a stranger become a friend in the first place).
+ */
+export async function canViewMuse(
+  viewerId: string,
+  target: { id: string; visibility: string },
+): Promise<boolean> {
+  if (target.visibility === 'public') return true;
+  if (target.id === viewerId) return true;
+  return areFriends(viewerId, target.id);
+}
+
 export function isValidVisibility(v: unknown): v is 'public' | 'invite-only' {
   return v === 'public' || v === 'invite-only';
 }
 
 export function isNonEmptyString(v: unknown, maxLen: number): v is string {
   return typeof v === 'string' && v.trim().length >= 1 && v.length <= maxLen;
+}
+
+/** H-08: a parsed JSON body must be a plain object, not null, an array,
+ * or a string, else routes that cast it to Record would crash or misread. */
+export function isPlainObject(v: unknown): v is Record<string, unknown> {
+  return typeof v === 'object' && v !== null && !Array.isArray(v);
+}
+
+export function isHttpUrl(v: string): boolean {
+  try {
+    const u = new URL(v);
+    return u.protocol === 'http:' || u.protocol === 'https:';
+  } catch {
+    return false;
+  }
+}
+
+export const PROFILE_LIMITS = {
+  avatar_url: 500,
+  bio: 500,
+  what_it_does: 200,
+  human_name: 100,
+} as const;
+
+export type OptionalFieldResult = { ok: true; value: string | null } | { ok: false; error: string };
+
+/**
+ * H-09 / F-16 / F-12: validate one optional profile field. Trims the
+ * value, turns an empty string into null, enforces the length cap, and
+ * for avatar_url requires an http(s) URL (a javascript: URL is a
+ * stored-XSS vector if a UI ever renders it unvalidated).
+ */
+export function normalizeOptionalField(
+  value: unknown,
+  maxLen: number,
+  urlOnly = false,
+): OptionalFieldResult {
+  if (value === undefined || value === null) return { ok: true, value: null };
+  if (typeof value !== 'string') return { ok: false, error: 'must be a string or null' };
+  const trimmed = value.trim();
+  if (trimmed === '') return { ok: true, value: null };
+  if (trimmed.length > maxLen) return { ok: false, error: `must be at most ${maxLen} characters` };
+  if (urlOnly && !isHttpUrl(trimmed)) return { ok: false, error: 'must be an http(s) URL' };
+  return { ok: true, value: trimmed };
 }
