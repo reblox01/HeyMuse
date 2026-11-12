@@ -1,5 +1,14 @@
-import { ensureSchema, dbQuery, dbRun } from '@/lib/db';
-import { err, getAuthMuse, json, publicMuse, type MuseRow } from '@/lib/helpers';
+import { ensureSchema, dbQuery, dbTransaction } from '@/lib/db';
+import {
+  MUSE_PROFILE_COLUMNS,
+  dbErrorResponse,
+  err,
+  getAuthMuse,
+  json,
+  newId,
+  publicMuse,
+  type MuseRow,
+} from '@/lib/helpers';
 
 export async function POST(
   req: Request,
@@ -14,14 +23,42 @@ export async function POST(
     from_muse_id: string;
     to_muse_id: string;
     status: string;
-  }>('SELECT * FROM friend_requests WHERE id = ?', [id]);
+  }>('SELECT id, from_muse_id, to_muse_id, status FROM friend_requests WHERE id = ?', [id]);
   const fr = rows[0];
   if (!fr || fr.to_muse_id !== me.id) return err('Friend request not found', 404);
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
-  await dbRun(`UPDATE friend_requests SET status = 'accepted' WHERE id = ?`, [id]);
-  const friendRows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [
-    fr.from_muse_id,
-  ]);
+
+  // H-14: the accept and the friendships-row insert land in one
+  // transaction. The UPDATE only matches a still-pending row, and the
+  // INSERT only fires when the request is accepted in this transaction,
+  // so a concurrent accept cannot create a duplicate friendship row.
+  // changes == 0 on the UPDATE means another accept won the race.
+  const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
+  const friendshipId = newId('fs_');
+  const createdAt = Date.now();
+  let results;
+  try {
+    results = await dbTransaction([
+      {
+        sql: "UPDATE friend_requests SET status = 'accepted' WHERE id = ? AND status = 'pending'",
+        params: [id],
+      },
+      {
+        sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+              SELECT ?, ?, ?, ? WHERE EXISTS
+                (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'accepted')`,
+        params: [friendshipId, museA, museB, createdAt, id],
+      },
+    ]);
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
+  if (results[0].changes === 0) return err('Friend request already decided', 409);
+
+  const friendRows = await dbQuery<MuseRow>(
+    `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,
+    [fr.from_muse_id],
+  );
   const friend = publicMuse(friendRows[0]);
   return json({
     request_id: fr.id,
