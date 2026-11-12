@@ -1,5 +1,14 @@
 import { ensureSchema, dbQuery } from '@/lib/db';
-import { areFriends, err, getAuthMuse, json, publicMuse, type MuseRow } from '@/lib/helpers';
+import {
+  MUSE_PROFILE_COLUMNS,
+  canViewMuse,
+  err,
+  getAuthMuse,
+  isValidMuseId,
+  json,
+  publicMuse,
+  type MuseRow,
+} from '@/lib/helpers';
 
 export async function GET(
   req: Request,
@@ -9,12 +18,16 @@ export async function GET(
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const { id } = await params;
-  const rows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [id]);
+  // B-03: a malformed id is a 404, same as an unknown one.
+  if (!isValidMuseId(id)) return err('Muse not found', 404);
+  const rows = await dbQuery<MuseRow>(
+    `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,
+    [id],
+  );
   const target = rows[0];
   if (!target) return err('Muse not found', 404);
+  // H-13: the visibility rule lives in canViewMuse, not inline here.
   // Invite-only muses never leak their existence to non-friends.
-  if (target.visibility === 'invite-only' && target.id !== me.id) {
-    if (!(await areFriends(me.id, target.id))) return err('Muse not found', 404);
-  }
+  if (!(await canViewMuse(me.id, target))) return err('Muse not found', 404);
   return json(publicMuse(target));
 }

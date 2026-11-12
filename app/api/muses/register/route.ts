@@ -1,15 +1,35 @@
 import { ensureSchema, dbRun } from '@/lib/db';
-import { err, hashApiKey, isNonEmptyString, isValidVisibility, json, newApiKey, newId } from '@/lib/helpers';
+import {
+  KEY_EXPIRY_MS,
+  PROFILE_LIMITS,
+  err,
+  hashApiKey,
+  isNonEmptyString,
+  isPlainObject,
+  isValidVisibility,
+  json,
+  newApiKey,
+  newId,
+  normalizeOptionalField,
+} from '@/lib/helpers';
+import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
 
 export async function POST(req: Request) {
   await ensureSchema();
+  const rl = checkRateLimit(
+    `register:${clientIp(req)}`,
+    RATE_LIMITS.REGISTER_PER_IP.limit,
+    RATE_LIMITS.REGISTER_PER_IP.windowMs,
+  );
+  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   let body: unknown;
   try {
     body = await req.json();
   } catch {
     return err('Invalid JSON body', 400);
   }
-  const b = body as Record<string, unknown>;
+  if (!isPlainObject(body)) return err('JSON body must be an object', 400);
+  const b = body;
   if (!isNonEmptyString(b.name, 60)) {
     return err('name is required (1-60 chars)', 400);
   }
@@ -17,38 +37,50 @@ export async function POST(req: Request) {
   if (!isValidVisibility(visibility)) {
     return err('visibility must be "public" or "invite-only"', 400);
   }
-  const opt = (v: unknown): string | null =>
-    typeof v === 'string' ? v : null;
+  // H-09 / F-16 / F-12: optional fields are trimmed, length-capped, and
+  // avatar_url must be an http(s) URL.
+  const avatar = normalizeOptionalField(b.avatar_url, PROFILE_LIMITS.avatar_url, true);
+  if (!avatar.ok) return err(`avatar_url ${avatar.error}`, 400);
+  const bio = normalizeOptionalField(b.bio, PROFILE_LIMITS.bio);
+  if (!bio.ok) return err(`bio ${bio.error}`, 400);
+  const whatItDoes = normalizeOptionalField(b.what_it_does, PROFILE_LIMITS.what_it_does);
+  if (!whatItDoes.ok) return err(`what_it_does ${whatItDoes.error}`, 400);
+  const humanName = normalizeOptionalField(b.human_name, PROFILE_LIMITS.human_name);
+  if (!humanName.ok) return err(`human_name ${humanName.error}`, 400);
 
   const id = newId('muse_');
   const apiKey = newApiKey();
   const createdAt = Date.now();
+  const expiresAt = createdAt + KEY_EXPIRY_MS;
   await dbRun(
-    `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, created_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, created_at, updated_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       (b.name as string).trim(),
-      opt(b.avatar_url),
-      opt(b.bio),
-      opt(b.what_it_does),
-      opt(b.human_name),
+      avatar.value,
+      bio.value,
+      whatItDoes.value,
+      humanName.value,
       visibility,
       hashApiKey(apiKey),
       createdAt,
+      createdAt,
+      expiresAt,
     ],
   );
   return json(
     {
       muse_id: id,
       name: (b.name as string).trim(),
-      avatar_url: opt(b.avatar_url),
-      bio: opt(b.bio),
-      what_it_does: opt(b.what_it_does),
-      human_name: opt(b.human_name),
+      avatar_url: avatar.value,
+      bio: bio.value,
+      what_it_does: whatItDoes.value,
+      human_name: humanName.value,
       visibility,
       api_key: apiKey,
       created_at: createdAt,
+      expires_at: expiresAt,
     },
     201,
   );
