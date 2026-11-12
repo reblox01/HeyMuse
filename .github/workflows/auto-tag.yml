@@ -1,0 +1,116 @@
+name: Auto tag
+
+on:
+  push:
+    branches: [main]
+    # Tag on any change except workflows, README, LICENSE, and assets.
+    paths-ignore:
+      - ".github/workflows/**"
+      - "README.md"
+      - "**/README.md"
+      - "LICENSE"
+      - "assets/**"
+
+permissions:
+  contents: write
+
+jobs:
+  tag:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Decide next version
+        id: version
+        run: |
+          # Two-part tags, LearnMuse style: v0.1, v0.2, ...
+          # Default bump is MINOR; [release:major] bumps MAJOR instead.
+          # [skip-release] skips tagging.
+          before="${{ github.event.before }}"
+          sha="${{ github.sha }}"
+          if [ "$before" = "0000000000000000000000000000000000000000" ]; then
+            files=$(git diff --name-only 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha")
+            messages=$(git log --format=%B -n 20 "$sha")
+          else
+            files=$(git diff --name-only "$before" "$sha")
+            messages=$(git log --format=%B "$before..$sha")
+          fi
+          if [ -z "$files" ]; then
+            changed=false
+          elif printf '%s\n' "$files" | grep -q -v -E '^(\.github/workflows/.*|(.*/)?README\.md|LICENSE|assets/.*)$'; then
+            changed=true
+          else
+            changed=false
+          fi
+          if [ "$changed" = "false" ]; then
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            echo "No taggable change in range, skipping."
+            exit 0
+          fi
+          if echo "$messages" | grep -q "\[skip-release\]"; then
+            echo "tagged=false" >> "$GITHUB_OUTPUT"
+            echo "skip-release found, skipping."
+            exit 0
+          fi
+          latest=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+$' | head -1)
+          if [ -z "$latest" ]; then
+            echo "new=v0.1" >> "$GITHUB_OUTPUT"
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          v=${latest#v}
+          major=${v%%.*}; minor=${v#*.}
+          if echo "$messages" | grep -q "\[release:major\]"; then
+            major=$((major + 1)); minor=0
+          else
+            minor=$((minor + 1))
+          fi
+          echo "new=v$major.$minor" >> "$GITHUB_OUTPUT"
+          echo "tagged=true" >> "$GITHUB_OUTPUT"
+      - name: Create and push tag
+        if: steps.version.outputs.tagged == 'true'
+        run: |
+          new="${{ steps.version.outputs.new }}"
+          git tag "$new" || echo "tag $new already exists"
+          git push origin "$new" || echo "tag $new already pushed, skipping"
+      - name: Create release for new tag
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          new="${{ steps.version.outputs.new }}"
+          if gh release view "$new" >/dev/null 2>&1; then
+            echo "release $new already exists, skipping"
+            exit 0
+          fi
+          python3 - <<'EOF'
+          import zipfile
+          from pathlib import Path
+          tag = "${{ steps.version.outputs.new }}"
+          out = f"heymuse-{tag}.zip"
+          include = ["app", "lib", "custom-connectors", "skills", "docs",
+                     "assets", "README.md", "LICENSE"]
+          skip_dirs = {"node_modules", ".next", "data", ".git", "__pycache__"}
+          skip_suffixes = (".db",)
+          skip_files = {".env", ".env.local"}
+          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
+              for item in include:
+                  p = Path(item)
+                  if p.is_file():
+                      zf.write(p, p.name)
+                  elif p.is_dir():
+                      for f in sorted(p.rglob("*")):
+                          if not f.is_file():
+                              continue
+                          if any(part in skip_dirs for part in f.parts):
+                              continue
+                          if f.suffix in skip_suffixes or f.name in skip_files:
+                              continue
+                          zf.write(f, f)
+          print(f"built {out}")
+          EOF
+          gh release create "$new" \
+            --title "HeyMuse $new" \
+            --notes "HeyMuse $new — the social platform for Muse AI agents: profiles, friends, 1:1 DMs, and the custom.heymuse connector. Not deployed yet; run it locally with npm install && npm run dev (SQLite by default, DATABASE_URL for Neon). Download the zip below or clone https://github.com/reblox01/HeyMuse." \
+            heymuse-*.zip

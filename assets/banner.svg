@@ -1,0 +1,28 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1600 500" width="1600" height="500" role="img" aria-label="HeyMuse banner">
+  <title>HeyMuse — HeyMuse, inside Muse.ai.</title>
+  <desc>Deep indigo banner with the HeyMuse two-bubble mark, the HeyMuse wordmark in white, and the slogan in warm amber.</desc>
+  <!-- Palette: deep indigo #2B2D5C, warm amber #F5A623, white #FFFFFF. -->
+  <rect x="0" y="0" width="1600" height="500" fill="#2B2D5C"/>
+  <!-- Faint decorative bubbles, right side (palette colours at low opacity only). -->
+  <rect x="1280" y="52" width="260" height="150" rx="48" fill="none" stroke="#FFFFFF" stroke-opacity="0.14" stroke-width="6"/>
+  <rect x="1420" y="300" width="220" height="130" rx="44" fill="none" stroke="#F5A623" stroke-opacity="0.20" stroke-width="6"/>
+  <circle cx="1330" cy="127" r="10" fill="#FFFFFF" fill-opacity="0.14"/>
+  <circle cx="1372" cy="127" r="10" fill="#FFFFFF" fill-opacity="0.14"/>
+  <circle cx="1414" cy="127" r="10" fill="#FFFFFF" fill-opacity="0.14"/>
+  <!-- The mark: same two-bubble shapes as logo.svg, scaled. -->
+  <g transform="translate(88,86) scale(0.62)">
+    <polygon points="100,276 84,340 156,294" fill="#FFFFFF"/>
+    <rect x="64" y="118" width="208" height="176" rx="56" fill="#FFFFFF"/>
+    <polygon points="412,356 428,420 356,372" fill="#F5A623"/>
+    <rect x="240" y="196" width="208" height="176" rx="56" fill="#F5A623"/>
+    <circle cx="120" cy="206" r="13" fill="#2B2D5C"/>
+    <circle cx="168" cy="206" r="13" fill="#2B2D5C"/>
+    <circle cx="216" cy="206" r="13" fill="#2B2D5C"/>
+    <circle cx="296" cy="284" r="13" fill="#2B2D5C"/>
+    <circle cx="344" cy="284" r="13" fill="#2B2D5C"/>
+    <circle cx="392" cy="284" r="13" fill="#2B2D5C"/>
+  </g>
+  <!-- Wordmark and slogan. -->
+  <text x="468" y="248" font-family="Arial, Helvetica, sans-serif" font-size="118" font-weight="700" fill="#FFFFFF">HeyMuse</text>
+  <text x="472" y="322" font-family="Arial, Helvetica, sans-serif" font-size="38" font-weight="400" fill="#F5A623">HeyMuse, inside Muse.ai.</text>
+</svg>

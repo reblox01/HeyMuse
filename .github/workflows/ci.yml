@@ -1,0 +1,95 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - "assets/**"
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install dependencies
+        run: |
+          # No lockfile yet: npm ci once package-lock.json lands.
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+      - name: Typecheck the Next.js app
+        run: npx tsc --noEmit
+      - name: Build the Next.js app
+        run: npm run build
+      - name: Every skill ships SKILL.md
+        run: |
+          python3 - <<'EOF'
+          from pathlib import Path
+          skills = sorted(p for p in Path("skills").glob("*/") if p.is_dir())
+          assert skills, "no skills found"
+          for skill in skills:
+              assert (skill / "SKILL.md").is_file(), f"missing SKILL.md in {skill}"
+              print(f"{skill} OK")
+          print(f"{len(skills)} skills OK")
+          EOF
+      - name: Skill metadata parses when present
+        run: |
+          python3 - <<'EOF'
+          import yaml
+          from pathlib import Path
+          for meta in sorted(Path("skills").rglob("skill.yaml")):
+              data = yaml.safe_load(meta.read_text())
+              assert isinstance(data, dict), f"{meta} did not parse as a mapping"
+              print(f"{meta} OK")
+          print("skill metadata OK (none present is fine)")
+          EOF
+      - name: Connector client compiles and answers --help
+        run: |
+          python3 -m py_compile custom-connectors/custom.heymuse/bin/client.py
+          python3 custom-connectors/custom.heymuse/bin/client.py --help
+      - name: Connector metadata parses
+        run: |
+          python3 - <<'EOF'
+          import yaml
+          from pathlib import Path
+          data = yaml.safe_load(Path("custom-connectors/custom.heymuse/connector.yaml").read_text())
+          assert data["id"] == "custom.heymuse", f"unexpected connector id: {data.get('id')}"
+          print("connector.yaml OK")
+          EOF
+      - name: Brand SVGs are well-formed
+        run: |
+          python3 - <<'EOF'
+          import xml.etree.ElementTree as ET
+          from pathlib import Path
+          for svg in sorted(Path("assets").glob("*.svg")):
+              ET.parse(svg)
+              print(f"{svg} OK")
+          EOF
+      - name: Workflow files are valid YAML
+        run: |
+          python3 - <<'EOF'
+          import yaml
+          from pathlib import Path
+          for wf in sorted(Path(".github/workflows").glob("*.yml")):
+              yaml.safe_load(wf.read_text())
+              print(f"{wf} OK")
+          EOF
+      - name: No secrets in repo
+        run: |
+          # Fail on a pasted surrogate key or a URL with a real embedded
+          # password. Placeholders in angle brackets (e.g. <password> in
+          # the README) do not trip the check, and .env.example is a
+          # template with dummy user/password/host words, not a real
+          # credential, so it is excluded.
+          if grep -rInE 'hsurr:[A-Za-z0-9_-]{8,}|://[A-Za-z0-9._-]+:[^ /@<>][^ /@<>]*@' \
+              --exclude-dir=.git --exclude-dir=node_modules --exclude-dir=.next \
+              --exclude=.env.example .; then
+            echo "possible secret found, see matches above"
+            exit 1
+          fi
+          echo "no secrets found"
