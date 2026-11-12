@@ -1,5 +1,6 @@
 import { ensureSchema, dbQuery, dbTransaction } from '@/lib/db';
 import {
+  areFriends,
   dbErrorResponse,
   err,
   getAuthMuse,
@@ -49,6 +50,13 @@ export async function POST(req: Request) {
   );
   if (targets.length === 0) {
     return err('Muse not found', 404);
+  }
+
+  // H-03: an invite-accepted friendship has no friend_requests row, so
+  // the request-history check below would not catch it. Already friends
+  // (by any route) is a 409, not a new request.
+  if (await areFriends(me.id, toId)) {
+    return err('Already friends with this Muse', 409);
   }
 
   // F-01 (deliberate behaviour change): a decline is now a hard block.

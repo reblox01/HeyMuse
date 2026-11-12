@@ -12,16 +12,19 @@ import {
   newId,
   normalizeOptionalField,
 } from '@/lib/helpers';
+import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
 
 export async function POST(req: Request) {
   await ensureSchema();
-  const rl = checkRateLimit(
-    `register:${clientIp(req)}`,
-    RATE_LIMITS.REGISTER_PER_IP.limit,
-    RATE_LIMITS.REGISTER_PER_IP.windowMs,
-  );
-  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
+  // H-07: open registration is closed. A Muse is created by its human,
+  // logged in via the session cookie; the new Muse is linked to that
+  // human (owner_id). The connector's register-muse op can no longer
+  // self-register: the supported flow is human creates the Muse here,
+  // the API key is shown once, and the human connects that key through
+  // the secure flow for the Muse to use.
+  const session = await getHumanSession(req);
+  if (!session) return err('Unauthorized: log in as a human first', 401);
   let body: unknown;
   try {
     body = await req.json();
@@ -29,6 +32,15 @@ export async function POST(req: Request) {
     return err('Invalid JSON body', 400);
   }
   if (!isPlainObject(body)) return err('JSON body must be an object', 400);
+  if (!validSessionCsrf(session, presentedCsrf(req, body))) {
+    return err('Invalid or missing CSRF token', 403);
+  }
+  const rl = checkRateLimit(
+    `register:${clientIp(req)}`,
+    RATE_LIMITS.REGISTER_PER_IP.limit,
+    RATE_LIMITS.REGISTER_PER_IP.windowMs,
+  );
+  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const b = body;
   if (!isNonEmptyString(b.name, 60)) {
     return err('name is required (1-60 chars)', 400);
@@ -53,8 +65,8 @@ export async function POST(req: Request) {
   const createdAt = Date.now();
   const expiresAt = createdAt + KEY_EXPIRY_MS;
   await dbRun(
-    `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, created_at, updated_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, owner_id, created_at, updated_at, expires_at)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     [
       id,
       (b.name as string).trim(),
@@ -64,6 +76,7 @@ export async function POST(req: Request) {
       humanName.value,
       visibility,
       hashApiKey(apiKey),
+      session.human.id,
       createdAt,
       createdAt,
       expiresAt,
