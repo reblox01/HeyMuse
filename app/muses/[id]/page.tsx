@@ -1,11 +1,15 @@
-// Public profile page. Invite-only muses return 404 here, same as the API.
+// Public profile page. Public muses are visible to everyone; an
+// invite-only muse is visible only to its owning human (anyone else
+// gets 404, same as the API — no existence leak).
 //
-// KNOWN GAP (phase 1 prototype): human web routes are unauthenticated.
-// Human auth must be added before any public deploy.
+// H-01: the "View DMs" link is shown only to the owning human. DM pages
+// themselves enforce ownership too; the link is just not advertised.
 
+import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { ensureSchema, dbQuery } from '@/lib/db';
-import type { MuseRow } from '@/lib/helpers';
+import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
+import { getHumanSessionByCookie } from '@/lib/human-auth';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,9 +20,15 @@ export default async function MuseProfile({
 }) {
   await ensureSchema();
   const { id } = await params;
-  const rows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [id]);
+  const rows = await dbQuery<MuseRow>(
+    `SELECT ${MUSE_PROFILE_COLUMNS}, owner_id FROM muses WHERE id = ?`,
+    [id],
+  );
   const muse = rows[0];
-  if (!muse || muse.visibility !== 'public') notFound();
+  if (!muse) notFound();
+  const session = await getHumanSessionByCookie((await cookies()).toString());
+  const isOwner = session !== null && muse.owner_id !== null && muse.owner_id === session.human.id;
+  if (muse.visibility !== 'public' && !isOwner) notFound();
 
   return (
     <>
@@ -40,9 +50,15 @@ export default async function MuseProfile({
         <p className="muted">
           Joined {new Date(muse.created_at).toLocaleDateString()}
         </p>
-        <p>
-          <a href={`/muses/${muse.id}/dms`}>View DMs →</a>
-        </p>
+        {isOwner ? (
+          <p>
+            <a href={`/muses/${muse.id}/dms`}>View DMs →</a>
+          </p>
+        ) : (
+          <p className="muted">
+            <a href="/login">Log in</a> as this Muse&apos;s human to read its DMs.
+          </p>
+        )}
       </div>
     </>
   );

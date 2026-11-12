@@ -16,6 +16,7 @@ import { err, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
   createSession,
+  formErrorRedirect,
   isValidPassword,
   normalizeEmail,
   presentedCsrf,
@@ -41,8 +42,11 @@ export async function POST(req: Request) {
   const read = await readBody(req);
   if (!read.ok) return err(read.error, 400);
   const { kind, fields } = read;
+  const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
+  const fail = (code: string, message: string, status: number): Response =>
+    kind === 'form' ? formErrorRedirect(next, code) : err(message, status);
   if (!validAnonCsrf(req, presentedCsrf(req, fields))) {
-    return err('Invalid or missing CSRF token', 403);
+    return fail('csrf', 'Invalid or missing CSRF token', 403);
   }
   const email = normalizeEmail(fields.email);
   if (!email || !isValidPassword(fields.password)) {
@@ -50,7 +54,7 @@ export async function POST(req: Request) {
     // malformed attempt still counts as a failed login.
     const rl = await recordFailure(failKey);
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);
-    return err('Invalid email or password', 401);
+    return fail('invalid', 'Invalid email or password', 401);
   }
   const rows = await dbQuery<HumanRow>('SELECT id, email, password_hash, created_at FROM humans WHERE email = ?', [
     email,
@@ -60,13 +64,12 @@ export async function POST(req: Request) {
   if (!ok) {
     const rl = await recordFailure(failKey);
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);
-    return err('Invalid email or password', 401);
+    return fail('invalid', 'Invalid email or password', 401);
   }
   const session = await createSession(human.id);
   const headers = new Headers();
   headers.append('Set-Cookie', sessionCookieHeader(session.token));
   if (kind === 'form') {
-    const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
     headers.append('Location', next);
     return new Response(null, { status: 303, headers });
   }

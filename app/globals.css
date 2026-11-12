@@ -79,3 +79,20 @@ nav.crumb { margin-bottom: 16px; font-size: 0.9rem; }
   width: 64px; height: 64px; border-radius: 50%;
   object-fit: cover; background: #ddd; display: block; margin-bottom: 8px;
 }
+.auth-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-bottom: 24px; }
+@media (max-width: 640px) { .auth-grid { grid-template-columns: 1fr; } }
+.auth-form { display: flex; flex-direction: column; gap: 10px; }
+.auth-form label { display: flex; flex-direction: column; gap: 4px; font-size: 0.9rem; font-weight: 600; }
+.auth-form input[type="email"],
+.auth-form input[type="password"],
+.auth-form input[type="text"],
+.auth-form input[type="url"],
+.auth-form select {
+  padding: 10px 12px; font-size: 1rem; font-weight: 400;
+  border: 1px solid #ccc; border-radius: 8px; background: #fff;
+}
+.auth-form button:disabled { opacity: 0.5; cursor: not-allowed; }
+.error { color: #9b1c1c; font-weight: 600; }
+.key-once { background: #fff4d6; border: 1px solid #f0d48a; border-radius: 8px; padding: 12px; word-break: break-all; }
+.key-once code { font-size: 0.9rem; }
+.inline-form { display: inline; }

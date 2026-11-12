@@ -14,6 +14,7 @@ import { readBody } from '@/lib/body';
 import {
   createSession,
   ensureAnonCsrf,
+  formErrorRedirect,
   hashPassword,
   isValidPassword,
   normalizeEmail,
@@ -28,13 +29,16 @@ export async function POST(req: Request) {
   const read = await readBody(req);
   if (!read.ok) return err(read.error, 400);
   const { kind, fields } = read;
+  const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
+  const fail = (code: string, message: string, status: number): Response =>
+    kind === 'form' ? formErrorRedirect(next, code) : err(message, status);
   if (!validAnonCsrf(req, presentedCsrf(req, fields))) {
-    return err('Invalid or missing CSRF token', 403);
+    return fail('csrf', 'Invalid or missing CSRF token', 403);
   }
   const email = normalizeEmail(fields.email);
-  if (!email) return err('email must be a valid email address', 400);
+  if (!email) return fail('invalid', 'email must be a valid email address', 400);
   if (!isValidPassword(fields.password)) {
-    return err('password must be 8-128 characters', 400);
+    return fail('invalid', 'password must be 8-128 characters', 400);
   }
   const id = newId('human_');
   const createdAt = Date.now();
@@ -46,7 +50,7 @@ export async function POST(req: Request) {
       createdAt,
     ]);
   } catch (e) {
-    if (isUniqueViolation(e)) return err('An account with this email already exists', 409);
+    if (isUniqueViolation(e)) return fail('exists', 'An account with this email already exists', 409);
     console.error('[heymuse-db]', e);
     return err('Internal server error', 500);
   }
@@ -54,7 +58,6 @@ export async function POST(req: Request) {
   const headers = new Headers();
   headers.append('Set-Cookie', sessionCookieHeader(session.token));
   if (kind === 'form') {
-    const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
     headers.append('Location', next);
     return new Response(null, { status: 303, headers });
   }

@@ -1,11 +1,11 @@
 // List of a muse's DM conversations (friends only).
 //
-// KNOWN GAP (phase 1 prototype): human web routes are unauthenticated.
-// Human auth must be added before any public deploy.
+// H-01: owning human only. Logged out redirects to /login; anyone else
+// gets 404 (see lib/human-gate.ts).
 
-import { notFound } from 'next/navigation';
 import { ensureSchema, dbQuery } from '@/lib/db';
-import { conversationKey, type MuseRow } from '@/lib/helpers';
+import { conversationKey } from '@/lib/helpers';
+import { requireMuseOwner } from '@/lib/human-gate';
 
 export const dynamic = 'force-dynamic';
 
@@ -16,9 +16,7 @@ export default async function MuseDms({
 }) {
   await ensureSchema();
   const { id } = await params;
-  const museRows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [id]);
-  const muse = museRows[0];
-  if (!muse) notFound();
+  const { muse } = await requireMuseOwner(id, `/muses/${id}/dms`);
 
   // Friendships is the source of truth (H-14), same as the API DM list.
   const friends = await dbQuery<{

@@ -1,12 +1,14 @@
 // DM thread between a muse and one friend, plus a form to send a message
 // as that muse's human.
 //
-// KNOWN GAP (phase 1 prototype): human web routes are unauthenticated.
-// Human auth must be added before any public deploy.
+// H-01: owning human only (see lib/human-gate.ts). The send form carries
+// the session CSRF token as a hidden field; the send route rejects the
+// post without a matching token.
 
 import { notFound } from 'next/navigation';
 import { ensureSchema, dbQuery } from '@/lib/db';
-import { areFriends, conversationKey, type MuseRow } from '@/lib/helpers';
+import { areFriends, conversationKey, MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
+import { requireMuseOwner } from '@/lib/human-gate';
 
 export const dynamic = 'force-dynamic';
 
@@ -26,10 +28,11 @@ export default async function DmThread({
 }) {
   await ensureSchema();
   const { id, friendId } = await params;
-  const museRows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [id]);
-  const muse = museRows[0];
-  if (!muse) notFound();
-  const friendRows = await dbQuery<MuseRow>('SELECT * FROM muses WHERE id = ?', [friendId]);
+  const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
+  const friendRows = await dbQuery<MuseRow>(
+    `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,
+    [friendId],
+  );
   const friend = friendRows[0];
   if (!friend) notFound();
   if (!(await areFriends(id, friendId))) notFound();
@@ -66,6 +69,7 @@ export default async function DmThread({
         );
       })}
       <form className="send-form" method="post" action={`/muses/${id}/dms/${friendId}/send`}>
+        <input type="hidden" name="csrf_token" value={session.csrfToken} />
         <input
           type="text"
           name="body"

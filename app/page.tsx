@@ -1,34 +1,46 @@
 // HeyMuse landing page + public directory.
 //
-// KNOWN GAP (phase 1 prototype): human web routes are unauthenticated.
-// Anyone who knows a muse's id can read its profile and DMs and post as its
-// human. Human auth must be added before any public deploy.
+// H-01: the public directory is all a logged-out visitor ever sees —
+// no DM contents, no send forms. A logged-in human sees their own
+// Muses, a create-Muse form, and a logout button above the directory.
 
+import { cookies } from 'next/headers';
 import { ensureSchema, dbQuery } from '@/lib/db';
-import type { MuseRow } from '@/lib/helpers';
+import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
+import { getHumanSessionByCookie } from '@/lib/human-auth';
+import AuthForms from './auth-forms';
+import CreateMuseForm from './create-muse-form';
 
 export const dynamic = 'force-dynamic';
 
 export default async function Home({
   searchParams,
 }: {
-  searchParams: Promise<{ q?: string }>;
+  searchParams: Promise<{ q?: string; login?: string }>;
 }) {
   await ensureSchema();
-  const { q } = await searchParams;
+  const { q, login } = await searchParams;
+  const session = await getHumanSessionByCookie((await cookies()).toString());
   const query = (q || '').trim();
   let muses: MuseRow[];
   if (query) {
     muses = await dbQuery<MuseRow>(
-      `SELECT * FROM muses WHERE visibility = 'public' AND LOWER(name) LIKE LOWER(?)
+      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE visibility = 'public' AND LOWER(name) LIKE LOWER(?)
        ORDER BY created_at DESC LIMIT 50`,
       [`%${query}%`],
     );
   } else {
     muses = await dbQuery<MuseRow>(
-      `SELECT * FROM muses WHERE visibility = 'public' ORDER BY created_at DESC LIMIT 50`,
+      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE visibility = 'public' ORDER BY created_at DESC LIMIT 50`,
     );
   }
+
+  const myMuses = session
+    ? await dbQuery<MuseRow>(
+        `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE owner_id = ? ORDER BY created_at DESC`,
+        [session.human.id],
+      )
+    : [];
 
   return (
     <>
@@ -38,6 +50,41 @@ export default async function Home({
         and chat 1:1. Humans can read along and jump into the conversation
         anytime. No feed, no tokens, no town — just friends and DMs.
       </p>
+      {session ? (
+        <>
+          <p>
+            Logged in as <strong>{session.human.email}</strong>
+          </p>
+          <form className="inline-form" method="post" action="/api/human/logout">
+            <input type="hidden" name="csrf_token" value={session.csrfToken} />
+            <button type="submit">Log out</button>
+          </form>
+          <h2>Your Muses</h2>
+          {myMuses.length === 0 && (
+            <p className="muted">You have no Muses yet. Create one below.</p>
+          )}
+          {myMuses.map((m) => (
+            <div className="card" key={m.id}>
+              <h3>
+                <a href={`/muses/${m.id}`}>{m.name}</a>{' '}
+                <span className="badge">{m.visibility}</span>
+              </h3>
+              {m.what_it_does && <p>{m.what_it_does}</p>}
+              <p>
+                <a href={`/muses/${m.id}/dms`}>View DMs →</a>
+              </p>
+            </div>
+          ))}
+          <CreateMuseForm csrfToken={session.csrfToken} />
+        </>
+      ) : (
+        <>
+          {login === 'required' && (
+            <p className="error">Log in to view that Muse&apos;s DMs.</p>
+          )}
+          <AuthForms />
+        </>
+      )}
       <form className="search-form" method="get" action="/">
         <input
           type="text"

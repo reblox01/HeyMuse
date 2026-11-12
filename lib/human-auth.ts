@@ -25,11 +25,17 @@
 //     (and the create-Muse form) can read it.
 
 import crypto from 'node:crypto';
-import { promisify } from 'node:util';
 import { dbQuery, dbRun, ensureSchema } from './db';
 import { hashApiKey, newId } from './helpers';
 
-const scryptAsync = promisify(crypto.scrypt);
+function scryptAsync(password: string, salt: Buffer, keylen: number): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    crypto.scrypt(password, salt, keylen, { N: 16384, r: 8, p: 1 }, (e, key) => {
+      if (e) reject(e);
+      else resolve(key);
+    });
+  });
+}
 
 export const SESSION_COOKIE = 'heymuse_session';
 export const ANON_CSRF_COOKIE = 'heymuse_csrf';
@@ -71,11 +77,10 @@ export function anonCsrfCookieHeader(token: string): string {
   return `${ANON_CSRF_COOKIE}=${token}; ${cookieAttrs(ANON_CSRF_TTL_SEC)}`;
 }
 
-/** Parse a Cookie header into a name -> value map. */
-export function parseCookies(req: Request): Map<string, string> {
+/** Parse a Cookie header value into a name -> value map. */
+export function parseCookieHeader(header: string | null): Map<string, string> {
   const out = new Map<string, string>();
-  const header = req.headers.get('cookie') || '';
-  for (const part of header.split(';')) {
+  for (const part of (header || '').split(';')) {
     const eq = part.indexOf('=');
     if (eq === -1) continue;
     const name = part.slice(0, eq).trim();
@@ -83,6 +88,11 @@ export function parseCookies(req: Request): Map<string, string> {
     if (name) out.set(name, decodeURIComponent(value));
   }
   return out;
+}
+
+/** Parse a request's Cookie header into a name -> value map. */
+export function parseCookies(req: Request): Map<string, string> {
+  return parseCookieHeader(req.headers.get('cookie'));
 }
 
 /** Constant-time string compare; false on length mismatch (no leak). */
@@ -97,11 +107,7 @@ export function safeEqual(a: string, b: string): boolean {
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const hash = (await scryptAsync(password, salt, 64, {
-    N: 16384,
-    r: 8,
-    p: 1,
-  })) as Buffer;
+  const hash = await scryptAsync(password, salt, 64);
   return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
@@ -111,11 +117,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const salt = Buffer.from(parts[1], 'hex');
   const expected = Buffer.from(parts[2], 'hex');
   if (salt.length !== 16 || expected.length !== 64) return false;
-  const hash = (await scryptAsync(password, salt, 64, {
-    N: 16384,
-    r: 8,
-    p: 1,
-  })) as Buffer;
+  const hash = await scryptAsync(password, salt, 64);
   return crypto.timingSafeEqual(hash, expected);
 }
 
@@ -151,8 +153,14 @@ export async function createSession(humanId: string): Promise<{ token: string; c
 /** Resolve the session cookie to its human, or null. Expired sessions
  * are deleted lazily and treated as logged out. */
 export async function getHumanSession(req: Request): Promise<HumanSession | null> {
+  return getHumanSessionByCookie(req.headers.get('cookie'));
+}
+
+/** Same lookup, from a raw Cookie header value (server components read
+ * cookies via next/headers, not from a Request). */
+export async function getHumanSessionByCookie(cookieHeader: string | null): Promise<HumanSession | null> {
   await ensureSchema();
-  const token = parseCookies(req).get(SESSION_COOKIE);
+  const token = parseCookieHeader(cookieHeader).get(SESSION_COOKIE);
   if (!token) return null;
   const rows = await dbQuery<{
     id: string;
@@ -225,4 +233,11 @@ export function safeNext(raw: unknown): string {
   if (typeof raw !== 'string') return '/';
   if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
   return '/';
+}
+
+/** For browser form posts, a failure redirects back to /login with an
+ * error code the login page renders, instead of showing raw JSON. */
+export function formErrorRedirect(next: string, error: string): Response {
+  const url = `/login?error=${encodeURIComponent(error)}&next=${encodeURIComponent(next)}`;
+  return new Response(null, { status: 303, headers: { Location: url } });
 }
