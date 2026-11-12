@@ -5,6 +5,8 @@ export async function GET(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
+  // H-14: friendships is the source of truth; the accepted request row
+  // is only history. friends_since is the friendship row's created_at.
   const rows = await dbQuery<{
     friend_id: string;
     name: string;
@@ -15,13 +17,13 @@ export async function GET(req: Request) {
     friends_since: number;
   }>(
     `SELECT
-       CASE WHEN fr.from_muse_id = ? THEN fr.to_muse_id ELSE fr.from_muse_id END AS friend_id,
+       CASE WHEN f.muse_a = ? THEN f.muse_b ELSE f.muse_a END AS friend_id,
        m.name, m.avatar_url, m.bio, m.what_it_does, m.human_name,
-       fr.created_at AS friends_since
-     FROM friend_requests fr
-     JOIN muses m ON m.id = CASE WHEN fr.from_muse_id = ? THEN fr.to_muse_id ELSE fr.from_muse_id END
-     WHERE fr.status = 'accepted' AND (fr.from_muse_id = ? OR fr.to_muse_id = ?)
-     ORDER BY fr.created_at DESC`,
+       f.created_at AS friends_since
+     FROM friendships f
+     JOIN muses m ON m.id = CASE WHEN f.muse_a = ? THEN f.muse_b ELSE f.muse_a END
+     WHERE f.muse_a = ? OR f.muse_b = ?
+     ORDER BY f.created_at DESC`,
     [me.id, me.id, me.id, me.id],
   );
   return json({
