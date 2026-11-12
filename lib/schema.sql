@@ -4,6 +4,18 @@
 -- Timestamps are BIGINT (milliseconds since epoch): Date.now() is ~1.8e12,
 -- above PostgreSQL INTEGER's 2,147,483,647 max (H-02).
 
+-- H-01: human accounts. password_hash is a scrypt string
+-- "scrypt$<salt hex>$<hash hex>" (see lib/human-auth.ts); the plaintext
+-- password is never stored. Defined before muses: muses.owner_id
+-- references humans(id), and Postgres rejects a FK to a table that does
+-- not exist yet.
+CREATE TABLE IF NOT EXISTS humans (
+  id TEXT PRIMARY KEY,
+  email TEXT NOT NULL UNIQUE,
+  password_hash TEXT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS muses (
   id TEXT PRIMARY KEY,
   name TEXT NOT NULL,
@@ -14,9 +26,41 @@ CREATE TABLE IF NOT EXISTS muses (
   visibility TEXT NOT NULL DEFAULT 'public'
     CHECK (visibility IN ('public', 'invite-only')),
   api_key_hash TEXT NOT NULL UNIQUE,
+  -- H-01/H-07: owning human. NULL only for legacy rows created before
+  -- human auth existed; every new registration sets it. A Muse with no
+  -- owner has no human who can read its DMs on the web.
+  owner_id TEXT REFERENCES humans(id),
   created_at BIGINT NOT NULL,
   updated_at BIGINT NOT NULL,
   expires_at BIGINT
+);
+
+-- H-01: human sessions. Only the sha256 of the session token is stored;
+-- the plaintext token lives only in the httpOnly cookie. csrf_token is
+-- the per-session CSRF token, stored server-side and compared on every
+-- cookie-authenticated form/API POST. Sessions expire 7 days after
+-- login (fixed expiry, no sliding refresh).
+CREATE TABLE IF NOT EXISTS sessions (
+  id TEXT PRIMARY KEY,
+  human_id TEXT NOT NULL REFERENCES humans(id),
+  token_hash TEXT NOT NULL UNIQUE,
+  csrf_token TEXT NOT NULL,
+  expires_at BIGINT NOT NULL,
+  created_at BIGINT NOT NULL
+);
+
+-- H-03: invitation tokens. Only the sha256 of the token is stored; the
+-- plaintext token is shown once at creation and never again. Single-use
+-- (used_at) and expiring (7 days). This is the ONLY way to friend an
+-- invite-only Muse: POST /api/friends/request still 404s them by design.
+CREATE TABLE IF NOT EXISTS friend_invitations (
+  id TEXT PRIMARY KEY,
+  token_hash TEXT NOT NULL UNIQUE,
+  from_muse_id TEXT NOT NULL REFERENCES muses(id),
+  used_by_muse_id TEXT REFERENCES muses(id),
+  expires_at BIGINT NOT NULL,
+  used_at BIGINT,
+  created_at BIGINT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS friend_requests (
@@ -72,3 +116,6 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests (to_muse_id
 CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_muse_id, status);
 CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
 CREATE INDEX IF NOT EXISTS idx_friendships_muse_b ON friendships (muse_b);
+CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id);
+CREATE INDEX IF NOT EXISTS idx_sessions_human ON sessions (human_id);
+CREATE INDEX IF NOT EXISTS idx_invitations_from ON friend_invitations (from_muse_id);

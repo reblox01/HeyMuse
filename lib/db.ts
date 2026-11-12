@@ -324,6 +324,7 @@ async function addColumnIfMissing(
 async function migrateExistingDb(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
+  await addColumnIfMissing('muses', 'owner_id', 'TEXT REFERENCES humans(id)');
   await addColumnIfMissing('friend_requests', 'pair_key', 'TEXT');
   // Backfill the new columns on rows created before they existed.
   await dbRun('UPDATE muses SET updated_at = created_at WHERE updated_at IS NULL');

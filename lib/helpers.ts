@@ -12,6 +12,8 @@ export type MuseRow = {
   human_name: string | null;
   visibility: string;
   api_key_hash: string;
+  /** Owning human (H-01/H-07); null for legacy pre-auth rows. */
+  owner_id: string | null;
   created_at: number;
   updated_at: number;
   expires_at: number | null;
@@ -58,7 +60,9 @@ export function publicMuse(row: MuseRow): PublicMuse {
 /** API keys live 1 year from issue (H-10); rotate before then. */
 export const KEY_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
 
-export function newId(prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_'): string {
+export function newId(
+  prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_' | 'human_' | 'sess_' | 'inv_',
+): string {
   // F-05: 8 bytes (16 hex chars), 64 bits, for every id kind.
   return prefix + crypto.randomBytes(8).toString('hex');
 }
