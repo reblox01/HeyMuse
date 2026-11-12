@@ -1,9 +1,19 @@
 // POST /api/invites/accept — redeem an invitation token (H-03).
 //
 // Body: { token }. The accepting Muse becomes friends with the inviting
-// Muse directly, in one transaction: the token is marked used and the
-// friendships row is inserted together, so a concurrent double-redeem
-// cannot create two friendships or reuse the token.
+// Muse directly, in one transaction: the token is claimed and the
+// friendships row is inserted together.
+//
+// The claim is conditional and claim-specific (round-2 fix for GPT N-01
+// and Claude N-01/N-02): the UPDATE only matches a still-unused,
+// still-unexpired row, and the INSERT only fires when THIS request
+// claimed the token (used_by_muse_id = caller). The old
+// SELECT...WHERE EXISTS (used_at IS NOT NULL) proved nothing about
+// this request: a concurrent loser saw the winner's used_at and
+// inserted a second friendship from the same token. The claim result
+// is checked as changes !== 1 (Claude N-02): on Neon a non-numeric
+// rowCount reports -1, which must count as "did not claim", not fall
+// through as a success.
 //
 // Status codes (picked):
 //   404 — no invitation matches this token (unknown token; the hash is
@@ -65,10 +75,15 @@ export async function POST(req: Request) {
     return err('Already friends with this Muse', 409);
   }
 
-  // Mark used + insert friendship in one transaction. The UPDATE only
-  // matches a still-unused row (changes == 0 means a concurrent redeem
-  // won); the INSERT only fires when this transaction marked the token
-  // used, mirroring the friend-request accept pattern.
+  // Claim the token and insert the friendship in one transaction.
+  // The UPDATE only matches a still-unused row that has not expired
+  // yet (GPT N-04: expiry is part of the claim, not just the
+  // pre-check above, so expiry cannot race the redemption). The
+  // INSERT only fires when THIS transaction claimed the token: the
+  // EXISTS predicate checks used_by_muse_id = caller, so a concurrent
+  // loser whose UPDATE matched 0 rows inserts nothing. changes !== 1
+  // means the claim lost (0) or the rowCount is unknown (-1 on Neon);
+  // either way no friendship was created by this request, so 410.
   const [museA, museB] = [me.id, invite.from_muse_id].sort();
   const friendshipId = newId('fs_');
   const now = Date.now();
@@ -76,20 +91,20 @@ export async function POST(req: Request) {
   try {
     results = await dbTransaction([
       {
-        sql: 'UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ? WHERE id = ? AND used_at IS NULL',
-        params: [now, me.id, invite.id],
+        sql: 'UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ? WHERE id = ? AND used_at IS NULL AND expires_at > ?',
+        params: [now, me.id, invite.id, now],
       },
       {
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
               SELECT ?, ?, ?, ? WHERE EXISTS
-                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_at IS NOT NULL)`,
-        params: [friendshipId, museA, museB, now, invite.id],
+                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ?)`,
+        params: [friendshipId, museA, museB, now, invite.id, me.id],
       },
     ]);
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[0].changes === 0) return err('Invitation already used or expired', 410);
+  if (results[0].changes !== 1) return err('Invitation already used or expired', 410);
   return json(
     {
       friendship_id: friendshipId,

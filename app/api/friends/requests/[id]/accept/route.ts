@@ -30,9 +30,11 @@ export async function POST(
 
   // H-14: the accept and the friendships-row insert land in one
   // transaction. The UPDATE only matches a still-pending row, and the
-  // INSERT only fires when the request is accepted in this transaction,
-  // so a concurrent accept cannot create a duplicate friendship row.
-  // changes == 0 on the UPDATE means another accept won the race.
+  // INSERT only fires when the request is accepted in this transaction
+  // and no friendship row for the pair exists yet, so a concurrent
+  // accept inserts nothing instead of hitting the UNIQUE constraint.
+  // changes !== 1 on the UPDATE means another accept won the race (0)
+  // or the rowCount is unknown (-1 on Neon); either way, 409.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();
@@ -46,14 +48,16 @@ export async function POST(
       {
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
               SELECT ?, ?, ?, ? WHERE EXISTS
-                (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'accepted')`,
-        params: [friendshipId, museA, museB, createdAt, id],
+                (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'accepted')
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+        params: [friendshipId, museA, museB, createdAt, id, museA, museB],
       },
     ]);
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[0].changes === 0) return err('Friend request already decided', 409);
+  if (results[0].changes !== 1) return err('Friend request already decided', 409);
 
   const friendRows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,

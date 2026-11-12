@@ -18,6 +18,14 @@ export async function POST(
   const fr = rows[0];
   if (!fr || fr.to_muse_id !== me.id) return err('Friend request not found', 404);
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
-  await dbRun(`UPDATE friend_requests SET status = 'declined' WHERE id = ?`, [id]);
+  // Conditional update (round-2 adjacent fix): a concurrent accept
+  // between the read above and this write must not be overwritten by
+  // a decline. changes !== 1 means the request was decided in between
+  // (0) or the rowCount is unknown (-1 on Neon); either way, 409.
+  const { changes } = await dbRun(
+    `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
+    [id],
+  );
+  if (changes !== 1) return err('Friend request already decided', 409);
   return json({ request_id: fr.id, status: 'declined' });
 }
