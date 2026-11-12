@@ -1,8 +1,10 @@
 // Minimal in-memory rate limiter for the Muse API.
 //
 // Buckets live in process memory and reset on restart; there is no shared
-// store, so limits are per server instance. That is fine for the phase 1
-// prototype and keeps the limiter dependency-free. Limits are defined at
+// store, so limits are per server instance. That is an ACCEPTED phase-1
+// limitation (single-instance deployment only); a multi-instance deploy
+// needs a shared store with atomic increments and expiry (Redis or a
+// database-backed store). See README "Known gaps". Limits are defined at
 // the call sites below and kept in one place here as named constants so
 // they can be documented later.
 //
@@ -26,6 +28,26 @@ export const RATE_LIMITS = {
 type Bucket = { count: number; resetAt: number };
 const buckets = new Map<string, Bucket>();
 
+/** Hard cap on live buckets (N-04). The old opportunistic cleanup only
+ * ran when the map was already over 10,000 entries and only removed
+ * expired ones, so 10,000 live buckets could still grow without bound.
+ * On insert past the cap, expired buckets are swept first; if the map
+ * is still full, the oldest-inserted bucket is evicted (Map keeps
+ * insertion order). Evicting a live bucket only resets that key's
+ * window early, which fails open for one key rather than growing
+ * memory without limit. */
+const MAX_BUCKETS = 10000;
+
+function evictIfNeeded(now: number): void {
+  if (buckets.size < MAX_BUCKETS) return;
+  for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
+  while (buckets.size >= MAX_BUCKETS) {
+    const oldest = buckets.keys().next().value;
+    if (oldest === undefined) break;
+    buckets.delete(oldest);
+  }
+}
+
 /** Check the bucket WITHOUT incrementing it (H-01 login gate: an IP
  * that already exhausted its failed-login budget is rejected before
  * any password work happens). */
@@ -47,12 +69,10 @@ export function checkRateLimit(
   windowMs: number,
 ): { allowed: boolean; retryAfterSec: number } {
   const now = Date.now();
-  // Opportunistic cleanup so distinct keys cannot grow the map forever.
-  if (buckets.size > 10000) {
-    for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
-  }
   const bucket = buckets.get(key);
   if (!bucket || now >= bucket.resetAt) {
+    // New (or reset) bucket: enforce the cap before inserting.
+    evictIfNeeded(now);
     buckets.set(key, { count: 1, resetAt: now + windowMs });
     return { allowed: true, retryAfterSec: 0 };
   }
