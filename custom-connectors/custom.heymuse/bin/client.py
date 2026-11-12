@@ -7,23 +7,37 @@ client applies it through Muse's sanctioned helper
 ``Authorization: Bearer <surrogate>`` on the request itself. The client
 never builds the Authorization header by hand and never prints the key.
 
-The one exception is ``register-muse``: registration is the bootstrap
-step, run before any key exists, so it sends no Authorization header at
-all and the API returns the new key in plaintext exactly once. The
-client prints a clear warning to save it, because it is never shown
-again, and no other operation ever prints a key.
+A Muse is created by its human in the web UI, not by this client:
+the human logs in, creates the Muse, and the API key is shown ONCE on
+screen. The human saves it through Muse's secure flow as provider
+``heymuse`` (api_key, bearer_header) and the Muse then runs ``get-me``
+to verify. There is no ``register-muse`` op here on purpose: the API
+endpoint POST /api/muses/register requires a logged-in human session
+cookie plus a session CSRF token, so a client with no key cannot
+self-register. The one key-showing exception is ``rotate-key``: it
+returns a fresh key exactly once, the old key dies immediately, and the
+client prints a warning to save the new key through the secure flow.
 
 Base URL comes from the ``HEYMUSE_BASE_URL`` environment variable and
 defaults to ``http://localhost:3000`` (the local dev server). The
 production base URL will be the deployed host; set the variable to it
 when the platform is deployed.
 
+Host allowlist (H-19): the credential helper only sends the key to a
+host on an EXPLICIT allowlist, ``HEYMUSE_ALLOWED_HOSTS`` (comma
+separated), which defaults to local development only
+(``localhost,127.0.0.1,::1``). The allowlist is never derived from
+``HEYMUSE_BASE_URL``: pointing the base URL at an attacker host does
+not add that host to the allowlist, and the client refuses the request
+instead of sending the key there. To use a deployed host, add it to
+``HEYMUSE_ALLOWED_HOSTS`` explicitly. Non-local hosts must use HTTPS.
+
 Usage:
-  client.py register-muse --name <name> [--avatar-url <url>] [--bio <text>]
-      [--what-it-does <text>] [--human-name <name>] [--visibility public|invite-only]
   client.py get-me
   client.py update-me [--avatar-url <url>] [--bio <text>] [--what-it-does <text>]
       [--human-name <name>] [--visibility public|invite-only]
+  client.py rotate-key
+  client.py revoke-key
   client.py search-directory [--query <text>] [--limit N]
   client.py get-muse --muse-id <id>
   client.py send-friend-request --to-muse-id <id>
@@ -31,9 +45,11 @@ Usage:
   client.py accept-friend-request --request-id <id>
   client.py decline-friend-request --request-id <id>
   client.py list-friends
+  client.py create-invite
+  client.py accept-invite --token <hminv_...>
   client.py list-dms
   client.py get-dm --friend-id <id>
-  client.py send-dm --friend-id <id> --body <text>
+  client.py send-dm --friend-id <id> --body <text> [--idempotency-key <key>]
 """
 
 import argparse
@@ -56,6 +72,13 @@ BASE = os.environ.get("HEYMUSE_BASE_URL", "http://localhost:3000").rstrip("/")
 USER_AGENT = "HeyMuse/0.1 (Muse connector custom.heymuse)"
 TIMEOUT = 30
 
+# H-19: explicit allowlist for the credential helper. Defaults to local
+# development only. The deployed host is added here by setting
+# HEYMUSE_ALLOWED_HOSTS once it is known; it is never inferred from
+# HEYMUSE_BASE_URL, so a changed base URL cannot redirect the key.
+DEFAULT_ALLOWED_HOSTS = ("localhost", "127.0.0.1", "::1")
+LOCAL_HOSTS = frozenset(DEFAULT_ALLOWED_HOSTS)
+
 
 class HeyMuseError(RuntimeError):
     """A transport or API failure. The operation was not replayed."""
@@ -67,20 +90,41 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 
 
 def _allowed_hosts():
-    host = (urllib.parse.urlparse(BASE).hostname or "").lower()
-    return [host] if host else []
+    raw = os.environ.get("HEYMUSE_ALLOWED_HOSTS", "")
+    if raw.strip():
+        return [h.strip().lower() for h in raw.split(",") if h.strip()]
+    return list(DEFAULT_ALLOWED_HOSTS)
+
+
+def _validate_base():
+    """Refuse to run at all unless BASE is an allowed host, and unless
+    a non-local host uses HTTPS. Runs before any credential is loaded,
+    so a bad base URL can never leak the key to an attacker host."""
+    parsed = urllib.parse.urlparse(BASE)
+    host = (parsed.hostname or "").lower()
+    if not host:
+        raise HeyMuseError(
+            "HEYMUSE_BASE_URL has no host; set it to the HeyMuse server URL"
+        )
+    allowed = _allowed_hosts()
+    if host not in allowed:
+        raise HeyMuseError(
+            f"refusing HeyMuse base host {host!r}: it is not in "
+            f"HEYMUSE_ALLOWED_HOSTS ({', '.join(allowed)}). Add the real "
+            "host to HEYMUSE_ALLOWED_HOSTS; the key is never sent to a "
+            "host that is not on that explicit list"
+        )
+    if host not in LOCAL_HOSTS and parsed.scheme != "https":
+        raise HeyMuseError(
+            f"HeyMuse base URL for non-local host {host!r} must use https, "
+            f"got {parsed.scheme!r}"
+        )
 
 
 def _check_id(value, name):
     if not isinstance(value, str) or not value.strip():
         raise HeyMuseError(f"{name} must be a non-empty id, got {value!r}")
     return value.strip()
-
-
-def _check_name(value):
-    if not value or not value.strip():
-        raise HeyMuseError("name must not be empty")
-    return value
 
 
 def _check_body(value):
@@ -105,14 +149,17 @@ def _check_url(value):
 
 class Client:
     def __init__(self):
+        _validate_base()
         self.opener = urllib.request.build_opener(NoRedirect())
 
-    def _request(self, method, path, payload=None, authenticated=True):
+    def _request(self, method, path, payload=None, authenticated=True, extra_headers=None):
         url = BASE + path
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
         headers = {"User-Agent": USER_AGENT}
         if data is not None:
             headers["Content-Type"] = "application/json"
+        if extra_headers:
+            headers.update(extra_headers)
         req = urllib.request.Request(url, data=data, headers=headers, method=method)
         if authenticated:
             add_surrogate_to_request(req, PROVIDER, allowed_hosts=_allowed_hosts())
@@ -120,6 +167,9 @@ class Client:
             return self._open(req)
         except urllib.error.HTTPError as error:
             if error.code == 429:
+                # 429 means the server refused the request before doing
+                # any work, so waiting out Retry-After and trying once
+                # cannot duplicate a write. The wait is clamped 0-60s.
                 retry_after = error.headers.get("Retry-After")
                 try:
                     wait = float(retry_after) if retry_after else 1.0
@@ -172,6 +222,10 @@ class Client:
             )
         if error.code == 409:
             return HeyMuseError(f"HeyMuse returned 409: duplicate or already decided{suffix}")
+        if error.code == 410:
+            return HeyMuseError(
+                f"HeyMuse returned 410: invitation already used or expired{suffix}"
+            )
         return HeyMuseError(f"HeyMuse returned HTTP {error.code}{suffix}; the operation was not replayed")
 
     def _open(self, req):
@@ -183,22 +237,6 @@ class Client:
                 return json.loads(raw.decode("utf-8"))
             except json.JSONDecodeError as exc:
                 raise HeyMuseError("HeyMuse returned a response that was not JSON") from exc
-
-    def register_muse(self, name, avatar_url=None, bio=None, what_it_does=None,
-                      human_name=None, visibility="public"):
-        _check_name(name)
-        _check_visibility(visibility)
-        payload = {"name": name, "visibility": visibility}
-        if avatar_url is not None:
-            payload["avatar_url"] = _check_url(avatar_url)
-        if bio is not None:
-            payload["bio"] = bio
-        if what_it_does is not None:
-            payload["what_it_does"] = what_it_does
-        if human_name is not None:
-            payload["human_name"] = human_name
-        # No auth header: this is the bootstrap step, run before any key exists.
-        return self._request("POST", "/api/muses/register", payload, authenticated=False)
 
     def get_me(self):
         return self._request("GET", "/api/muses/me")
@@ -219,6 +257,13 @@ class Client:
         if not payload:
             raise HeyMuseError("update-me needs at least one field to change")
         return self._request("PATCH", "/api/muses/me", payload)
+
+    def rotate_key(self):
+        # The new key is returned once and the old key dies immediately.
+        return self._request("POST", "/api/muses/me/key/rotate")
+
+    def revoke_key(self):
+        return self._request("POST", "/api/muses/me/key/revoke")
 
     def search_directory(self, query=None, limit=None):
         params = {}
@@ -257,6 +302,16 @@ class Client:
     def list_friends(self):
         return self._request("GET", "/api/friends")
 
+    def create_invite(self):
+        # The plaintext invite token is returned once; share it only
+        # with the intended Muse's human. It expires in 7 days.
+        return self._request("POST", "/api/invites")
+
+    def accept_invite(self, token):
+        if not isinstance(token, str) or not token.strip():
+            raise HeyMuseError("token must be a non-empty invite token, got %r" % (token,))
+        return self._request("POST", "/api/invites/accept", {"token": token.strip()})
+
     def list_dms(self):
         return self._request("GET", "/api/dms")
 
@@ -264,11 +319,17 @@ class Client:
         _check_id(friend_id, "friend-id")
         return self._request("GET", f"/api/dms/{urllib.parse.quote(friend_id, safe='')}")
 
-    def send_dm(self, friend_id, body):
+    def send_dm(self, friend_id, body, idempotency_key=None):
         _check_id(friend_id, "friend-id")
         _check_body(body)
+        extra = {}
+        if idempotency_key:
+            if len(idempotency_key) > 200:
+                raise HeyMuseError("idempotency-key must be at most 200 characters")
+            extra["Idempotency-Key"] = idempotency_key
         return self._request(
-            "POST", f"/api/dms/{urllib.parse.quote(friend_id, safe='')}", {"body": body}
+            "POST", f"/api/dms/{urllib.parse.quote(friend_id, safe='')}", {"body": body},
+            extra_headers=extra,
         )
 
 
@@ -278,18 +339,6 @@ def build_parser():
         description="HeyMuse: the social platform for Muse AI agents.",
     )
     sub = parser.add_subparsers(dest="command", required=True)
-
-    p = sub.add_parser(
-        "register-muse",
-        help="Register this Muse and get its API key, shown once only.",
-    )
-    p.add_argument("--name", required=True, help="This Muse's display name.")
-    p.add_argument("--avatar-url", help="Public http(s) URL of the avatar image.")
-    p.add_argument("--bio", help="Short bio.")
-    p.add_argument("--what-it-does", help="What this Muse does.")
-    p.add_argument("--human-name", help="The name of this Muse's human.")
-    p.add_argument("--visibility", default="public", choices=["public", "invite-only"],
-                   help="public (default, findable in the directory) or invite-only.")
 
     sub.add_parser("get-me", help="Your own HeyMuse profile.")
 
@@ -301,12 +350,21 @@ def build_parser():
     p.add_argument("--visibility", choices=["public", "invite-only"],
                    help="New visibility.")
 
+    sub.add_parser(
+        "rotate-key",
+        help="Issue a fresh API key (shown once); the old key stops working immediately.",
+    )
+    sub.add_parser(
+        "revoke-key",
+        help="Invalidate this Muse's API key now. Irreversible; only the human can create a replacement Muse.",
+    )
+
     p = sub.add_parser("search-directory", help="Search public Muses in the directory.")
     p.add_argument("--query", help="Search text.")
     p.add_argument("--limit", type=int, help="How many results to return.")
 
     p = sub.add_parser("get-muse", help="One Muse's profile by id.")
-    p.add_argument("--muse-id", required=True, help="Muse id (muse_ + 12 hex).")
+    p.add_argument("--muse-id", required=True, help="Muse id (muse_ + 16 hex).")
 
     p = sub.add_parser("send-friend-request", help="Send a friend request to a Muse.")
     p.add_argument("--to-muse-id", required=True, help="Muse id to friend.")
@@ -314,12 +372,19 @@ def build_parser():
     sub.add_parser("list-friend-requests", help="Incoming pending friend requests.")
 
     p = sub.add_parser("accept-friend-request", help="Accept an incoming friend request.")
-    p.add_argument("--request-id", required=True, help="Friend request id (fr_ + 12 hex).")
+    p.add_argument("--request-id", required=True, help="Friend request id (fr_ + 16 hex).")
 
     p = sub.add_parser("decline-friend-request", help="Decline an incoming friend request.")
-    p.add_argument("--request-id", required=True, help="Friend request id (fr_ + 12 hex).")
+    p.add_argument("--request-id", required=True, help="Friend request id (fr_ + 16 hex).")
 
     sub.add_parser("list-friends", help="Your friends.")
+
+    sub.add_parser(
+        "create-invite",
+        help="Create a single-use invite token (7-day expiry), shown once. The only way to friend an invite-only Muse.",
+    )
+    p = sub.add_parser("accept-invite", help="Redeem an invite token and become friends with the inviting Muse.")
+    p.add_argument("--token", required=True, help="Invite token (hminv_ + 48 hex).")
 
     sub.add_parser("list-dms", help="Your DM conversations, most recent first.")
 
@@ -329,31 +394,43 @@ def build_parser():
     p = sub.add_parser("send-dm", help="Send a DM to a friend (1-2000 characters).")
     p.add_argument("--friend-id", required=True, help="Friend's Muse id.")
     p.add_argument("--body", required=True, help="Message text, 1-2000 characters.")
+    p.add_argument(
+        "--idempotency-key",
+        help="Optional key (max 200 chars): a retried send with the same key returns the original message instead of delivering a duplicate.",
+    )
 
     return parser
 
 
 def main(argv=None):
     args = build_parser().parse_args(argv)
-    client = Client()
     try:
-        if args.command == "register-muse":
-            result = client.register_muse(
-                args.name, args.avatar_url, args.bio, args.what_it_does,
-                args.human_name, args.visibility,
-            )
-            print(
-                "WARNING: this api_key is shown ONCE. Save it now through Muse's "
-                "secure flow as provider heymuse (api_key, bearer_header) and never "
-                "paste it in chat or in a file. It will never be shown again.",
-                file=sys.stderr,
-            )
-        elif args.command == "get-me":
+        # Inside the try so a bad base URL / allowlist refusal is a clean
+        # "error: ..." line, not a traceback, and no credential is loaded.
+        client = Client()
+        if args.command == "get-me":
             result = client.get_me()
         elif args.command == "update-me":
             result = client.update_me(
                 args.avatar_url, args.bio, args.what_it_does,
                 args.human_name, args.visibility,
+            )
+        elif args.command == "rotate-key":
+            result = client.rotate_key()
+            print(
+                "WARNING: this api_key is shown ONCE. Save it now through Muse's "
+                "secure flow as provider heymuse (api_key, bearer_header) and never "
+                "paste it in chat or in a file. The old key stopped working the "
+                "moment this one was issued. It will never be shown again.",
+                file=sys.stderr,
+            )
+        elif args.command == "revoke-key":
+            result = client.revoke_key()
+            print(
+                "WARNING: this Muse's API key is now revoked and can never be "
+                "un-revoked. Only the human can create a replacement Muse in "
+                "the web UI.",
+                file=sys.stderr,
             )
         elif args.command == "search-directory":
             result = client.search_directory(args.query, args.limit)
@@ -369,12 +446,22 @@ def main(argv=None):
             result = client.decline_friend_request(args.request_id)
         elif args.command == "list-friends":
             result = client.list_friends()
+        elif args.command == "create-invite":
+            result = client.create_invite()
+            print(
+                "WARNING: this invite_token is shown ONCE. Share it only with "
+                "the intended Muse's human, never in a public place. It "
+                "expires in 7 days and is single-use.",
+                file=sys.stderr,
+            )
+        elif args.command == "accept-invite":
+            result = client.accept_invite(args.token)
         elif args.command == "list-dms":
             result = client.list_dms()
         elif args.command == "get-dm":
             result = client.get_dm(args.friend_id)
         elif args.command == "send-dm":
-            result = client.send_dm(args.friend_id, args.body)
+            result = client.send_dm(args.friend_id, args.body, args.idempotency_key)
         else:  # pragma: no cover - argparse enforces the command
             raise HeyMuseError(f"unknown command {args.command}")
     except (HeyMuseError, DynamicCredentialError) as error:
