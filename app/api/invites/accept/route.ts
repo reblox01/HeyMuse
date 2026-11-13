@@ -21,7 +21,9 @@
 //         from a mistyped one).
 //   410 — the token exists but is already used or expired. A token
 //         holder was legitimately given the token, so telling them it
-//         is spent/expired leaks nothing new.
+//         is spent/expired leaks nothing new. Expired vs already-used
+//         is deliberately not distinguished: both are 410 with the
+//         same message, by design.
 //   400 — accepting your own invite.
 //   409 — the two Muses are already friends. The token is NOT consumed
 //         in this case: it stays valid for a different Muse to redeem,
