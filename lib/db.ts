@@ -57,6 +57,11 @@ function getNeon() {
  * of those constructs is copied through verbatim.
  * R4-02: an E'...' string consumes BOTH the E and the opening quote,
  * so the quote is never misread as a closing quote on the next pass.
+ * R4-03: the plain JSONB `?` operator (data ? 'key') is kept as an
+ * operator, not a placeholder. The scanner tracks whether a value or
+ * an operator is expected next: after a value (identifier, literal,
+ * closing bracket) a `?` followed by something that can start a value
+ * is the operator; where a value is expected it is a placeholder.
  */
 function toPostgres(sqlText: string): string {
   let out = '';
@@ -66,6 +71,29 @@ function toPostgres(sqlText: string): string {
   // Inside an E'...' string: a backslash escapes the next char.
   let inSingleEscape = false;
   let inDouble = false;
+  // True when the next token must be a value (start of statement, or
+  // after an operator, comma, open bracket, or a keyword that takes a
+  // value). False when an operator is expected (after a value).
+  let expectValue = true;
+  // Keywords after which a `?` is a placeholder, not the JSONB `?`
+  // operator: they introduce a value position. Any other identifier
+  // ends a value, so a following `?` may be the operator.
+  const VALUE_KEYWORDS = new Set([
+    'SELECT', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'VALUES', 'SET',
+    'RETURNING', 'ON', 'WHEN', 'THEN', 'ELSE', 'CASE', 'HAVING',
+    'BETWEEN', 'LIKE', 'ILIKE', 'IS', 'DISTINCT', 'ALL', 'UNION',
+    'EXCEPT', 'INTERSECT', 'LIMIT', 'OFFSET',
+  ]);
+  // The next non-space char can start a value (right-hand side of the
+  // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
+  const startsValue = (j: number): boolean => {
+    while (j < sqlText.length && /\s/.test(sqlText[j])) j++;
+    if (j >= sqlText.length) return false;
+    const c = sqlText[j];
+    return (
+      c === "'" || c === '"' || c === '(' || c === '?' || c === '$' || /[A-Za-z_0-9]/.test(c)
+    );
+  };
   while (i < sqlText.length) {
     const ch = sqlText[i];
     const next = sqlText[i + 1];
@@ -89,6 +117,7 @@ function toPostgres(sqlText: string): string {
         }
         inSingle = false;
         inSingleEscape = false;
+        expectValue = false;
       }
       i++;
       continue;
@@ -102,6 +131,7 @@ function toPostgres(sqlText: string): string {
           continue;
         }
         inDouble = false;
+        expectValue = false;
       }
       i++;
       continue;
@@ -172,6 +202,7 @@ function toPostgres(sqlText: string): string {
           out += tag;
           i += tag.length;
         }
+        expectValue = false;
         continue;
       }
       out += ch;
@@ -183,11 +214,59 @@ function toPostgres(sqlText: string): string {
       if (next === '|' || next === '&') {
         out += ch + next;
         i += 2;
+        expectValue = true;
+        continue;
+      }
+      // R4-03: the plain JSONB `?` operator (data ? 'key'). After a
+      // value, a `?` followed by something that can start a value is
+      // the operator; anywhere a value is expected it is a placeholder.
+      if (!expectValue && startsValue(i + 1)) {
+        out += ch;
+        i++;
+        expectValue = true;
         continue;
       }
       out += `$${++n}`;
       i++;
+      expectValue = false;
       continue;
+    }
+    if (/\s/.test(ch)) {
+      // Whitespace never changes value/operator position: without
+      // this, the space in `data ? 'k'` reset expectValue to true
+      // and the operator was mistranslated as a placeholder.
+      out += ch;
+      i++;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      // Identifier or keyword: scan the whole word so a keyword check
+      // sees `SELECT`, not `S`, and a following `?` is judged against
+      // the finished token.
+      let j = i;
+      while (j < sqlText.length && /[A-Za-z0-9_]/.test(sqlText[j])) j++;
+      const word = sqlText.slice(i, j);
+      out += word;
+      expectValue = VALUE_KEYWORDS.has(word.toUpperCase());
+      i = j;
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      // Numeric literal: a value, so a following `?` may be an operator.
+      let j = i;
+      while (j < sqlText.length && /[A-Za-z0-9_.]/.test(sqlText[j])) j++;
+      out += sqlText.slice(i, j);
+      expectValue = false;
+      i = j;
+      continue;
+    }
+    if (ch === ')' || ch === ']') {
+      // A closing bracket ends a value.
+      expectValue = false;
+    } else {
+      // Any other punctuation (operators, comma, open bracket, `;`,
+      // `.`, `:`) introduces a value position.
+      expectValue = true;
     }
     out += ch;
     i++;
