@@ -218,12 +218,25 @@ export async function POST(req: Request, { params }: Ctx) {
   } catch (e) {
     if (idemKey && isUniqueViolation(e)) {
       // Lost the race: the other request with this key landed first.
-      const prior = await findIdempotentMessage(idemKey, me.id);
+      // Its message row may not be committed yet, so retry the lookup
+      // a few times before giving up, instead of returning a bare
+      // 409 for a message that was in fact delivered.
+      let prior: IdempotentPrior | null = null;
+      for (let attempt = 0; attempt < 3 && !prior; attempt++) {
+        prior = await findIdempotentMessage(idemKey, me.id);
+        if (!prior && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
       if (prior) {
         const conflict = bindingConflict(prior, convKey, bodyHash);
         if (conflict) return conflict;
         return json(prior.message, 201);
       }
+      // The key is in use but the original message never became
+      // visible: tell the client to retry the same request, rather
+      // than reporting a duplicate delivery.
+      return err('Idempotency-Key already in use; retry the same request', 409);
     }
     return dbErrorResponse(e);
   }
