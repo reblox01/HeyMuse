@@ -51,18 +51,34 @@ function getNeon() {
  * string literal, a double-quoted identifier, or a comment is left alone.
  * (No current query has a `?` in a literal, but the translator no longer
  * depends on that staying true.)
+ * L10: the scanner also knows dollar-quoted strings ($tag$...$tag$),
+ * E'...' escape strings (backslash escapes inside), and the JSONB
+ * operators ?| and ?& (operators, not placeholders). A `?` inside any
+ * of those constructs is copied through verbatim.
  */
 function toPostgres(sqlText: string): string {
   let out = '';
   let i = 0;
   let n = 0;
   let inSingle = false;
+  // Inside an E'...' string: a backslash escapes the next char.
+  let inSingleEscape = false;
   let inDouble = false;
   while (i < sqlText.length) {
     const ch = sqlText[i];
     const next = sqlText[i + 1];
     if (inSingle) {
       out += ch;
+      if (inSingleEscape && ch === '\\') {
+        // Backslash escape: consume the next char verbatim.
+        if (i + 1 < sqlText.length) {
+          out += sqlText[i + 1];
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
       if (ch === "'") {
         if (next === "'") {
           out += next;
@@ -70,6 +86,7 @@ function toPostgres(sqlText: string): string {
           continue;
         }
         inSingle = false;
+        inSingleEscape = false;
       }
       i++;
       continue;
@@ -105,6 +122,21 @@ function toPostgres(sqlText: string): string {
       }
       continue;
     }
+    // E'...' escape string: an E/e immediately before a quote, not part
+    // of an identifier (the previous char is not a name char, so e.g.
+    // `nameE'...'` is not misread; in valid SQL an escape string only
+    // follows whitespace, punctuation, or an operator).
+    if (
+      (ch === 'E' || ch === 'e') &&
+      next === "'" &&
+      !/[A-Za-z0-9_$]/.test(sqlText[i - 1] ?? '')
+    ) {
+      inSingle = true;
+      inSingleEscape = true;
+      out += ch;
+      i++;
+      continue;
+    }
     if (ch === "'") {
       inSingle = true;
       out += ch;
@@ -117,7 +149,37 @@ function toPostgres(sqlText: string): string {
       i++;
       continue;
     }
+    if (ch === '$') {
+      // Dollar-quoted string: $tag$ ... $tag$, tag may be empty ($$).
+      // A lone $ that does not open a valid tag is just a character.
+      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
+      if (m) {
+        const tag = m[0];
+        out += tag;
+        i += tag.length;
+        // Copy verbatim through the matching close tag (a `?` inside
+        // is data, not a placeholder). Unterminated: copy to the end
+        // and let Postgres report the error.
+        while (i < sqlText.length && !sqlText.startsWith(tag, i)) {
+          out += sqlText[i++];
+        }
+        if (i < sqlText.length) {
+          out += tag;
+          i += tag.length;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
     if (ch === '?') {
+      // JSONB operators ?| and ?& are operators, not placeholders.
+      if (next === '|' || next === '&') {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
       out += `$${++n}`;
       i++;
       continue;
@@ -155,6 +217,33 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
   }
   const info = getSqlite().prepare(sqlText).run(...params);
   return { changes: Number(info.changes) };
+}
+
+/**
+ * L11: a database-busy failure, typed so routes can map it to 503
+ * (retryable) instead of a bare 500. node:sqlite reports it as
+ * errcode 5 with message 'database is locked'; other SQLite drivers
+ * use code 'SQLITE_BUSY'. Thrown by dbTransaction() when BEGIN
+ * IMMEDIATE (or a statement inside the transaction) cannot get the
+ * write lock even after busy_timeout. Routes should catch this via
+ * isSqliteBusy() and answer 503; it must never be swallowed.
+ */
+export class SqliteBusyError extends Error {
+  readonly code = 'SQLITE_BUSY' as const;
+  constructor(message = 'Database is busy, retry shortly') {
+    super(message);
+    this.name = 'SqliteBusyError';
+  }
+}
+
+/** True when the error is (or wraps) a SQLite busy/locked failure. */
+export function isSqliteBusy(err: unknown): boolean {
+  if (err instanceof SqliteBusyError) return true;
+  const code = (err as { code?: unknown; errcode?: unknown } | null)?.code;
+  const errcode = (err as { code?: unknown; errcode?: unknown } | null)?.errcode;
+  if (code === 'SQLITE_BUSY' || errcode === 5) return true;
+  const msg = String((err as { message?: unknown } | null)?.message ?? '');
+  return msg.includes('SQLITE_BUSY') || msg.includes('database is locked');
 }
 
 /** True when the error is a unique-constraint violation on either backend. */
@@ -196,20 +285,52 @@ export type TxOpResult = {
  * execute it immediately, on its own.)
  * SQLite note: the same shared connection runs BEGIN IMMEDIATE ... COMMIT,
  * so concurrent writers serialize on the write lock (busy_timeout 5000).
+ * L11: if the lock still cannot be taken, dbTransaction() throws
+ * SqliteBusyError; routes should map it to 503 via isSqliteBusy().
  */
 export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
   if (usingNeon()) {
     const sql = getNeon();
     const queries = ops.map((op) => sql(toPostgres(op.sql), op.params ?? []));
     const results = await sql.transaction(queries, { fullResults: true });
-    return results.map((r: { rowCount?: number; rows?: Record<string, unknown>[] }) => ({
-      changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
-      rows: r.rows ?? [],
-    }));
+    // L9: the driver is trusted to return one result per op, but callers
+    // index results[i] blindly, so verify the shape here instead of
+    // letting a short/long result list silently misalign the ops.
+    if (!Array.isArray(results) || results.length !== ops.length) {
+      throw new Error(
+        `dbTransaction: Neon returned ${Array.isArray(results) ? results.length : 'a non-array'} result(s) for ${ops.length} op(s); refusing to map them to ops`,
+      );
+    }
+    return results.map(
+      (r: { rowCount?: number; rows?: Record<string, unknown>[] }, idx: number) => {
+        if (r === null || r === undefined || typeof r !== 'object') {
+          throw new Error(`dbTransaction: Neon result ${idx} is not an object`);
+        }
+        if (typeof r.rowCount !== 'number' && !Array.isArray(r.rows)) {
+          throw new Error(
+            `dbTransaction: Neon result ${idx} has neither a numeric rowCount nor rows`,
+          );
+        }
+        return {
+          // -1 means "rowCount unknown on Neon", NOT "zero rows changed".
+          // Callers that depend on the affected-row count (e.g. a lost
+          // race detected via changes === 0) must verify the resulting
+          // state instead of trusting changes when it is -1.
+          changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
+          rows: Array.isArray(r.rows) ? r.rows : [],
+        };
+      },
+    );
   }
   const db = getSqlite();
-  db.exec('BEGIN IMMEDIATE');
+  // L11: BEGIN IMMEDIATE runs INSIDE the try, so a SQLITE_BUSY failure
+  // becomes a typed SqliteBusyError (routes map it to 503) instead of a
+  // bare 500. ROLLBACK runs only if BEGIN succeeded; if BEGIN itself
+  // failed there is no transaction to roll back.
+  let began = false;
   try {
+    db.exec('BEGIN IMMEDIATE');
+    began = true;
     const out: TxOpResult[] = [];
     for (const op of ops) {
       const stmt = db.prepare(op.sql);
@@ -224,10 +345,17 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
     db.exec('COMMIT');
     return out;
   } catch (e) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // Already rolled back / no transaction active; report the real error.
+    if (began) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back / no transaction active; report the real error.
+      }
+    }
+    if (isSqliteBusy(e)) {
+      throw new SqliteBusyError(
+        'Database is busy (could not take the write lock), retry shortly',
+      );
     }
     throw e;
   }
@@ -239,6 +367,11 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
  * is data, not a comment. Handles the SQL '' escape for a quote in a
  * string. The schema file has no `;` inside a string, so ensureSchema
  * can still split statements on `;` after stripping.
+ *
+ * I4: an unterminated block comment or string literal THROWS instead of
+ * silently dropping the rest of the input. This only runs on
+ * lib/schema.sql at startup, so throwing fails startup loudly rather
+ * than half-applying the schema.
  */
 export function stripSqlComments(sqlText: string): string {
   let out = '';
@@ -292,12 +425,28 @@ export function stripSqlComments(sqlText: string): string {
     }
     if (ch === '/' && next === '*') {
       i += 2;
-      while (i < sqlText.length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) i++;
+      let closed = false;
+      while (i < sqlText.length) {
+        if (sqlText[i] === '*' && sqlText[i + 1] === '/') {
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('stripSqlComments: unterminated block comment (/* without closing */)');
+      }
       i += 2;
       continue;
     }
     out += ch;
     i++;
+  }
+  if (inSingle) {
+    throw new Error("stripSqlComments: unterminated single-quoted string literal");
+  }
+  if (inDouble) {
+    throw new Error('stripSqlComments: unterminated double-quoted identifier');
   }
   return out;
 }
