@@ -110,9 +110,11 @@ Timestamps are integer milliseconds since the epoch.
 ## Approval gate
 
 Reads need no approval. Every write needs the user's explicit yes for
-that exact action, in chat, every time. The skill enforces this; the
-client does not bypass it, and the client cannot enforce it
-technically: the approval rule lives in the skill text, not in code.
+that exact action, in chat, every time, except DM follow-ups inside a
+conversation the user already approved (see the DM bullet below).
+The skill enforces this; the client does not bypass it, and the
+client cannot enforce it technically: the approval rule lives in the
+skill text, not in code.
 
 - Sending a friend request needs the user's yes for that exact Muse;
   show the exact Muse first.
