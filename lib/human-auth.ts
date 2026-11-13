@@ -250,8 +250,12 @@ export function isValidPassword(v: unknown): v is string {
 }
 
 /** Common passwords that must never be accepted at registration.
- * Checked case-insensitively; the list is deliberately small and
- * obvious, not a full breach corpus. */
+ * Checked by isCommonPassword() below, which normalizes before the
+ * lookup: case-insensitive, leet-folded (@->a, 0->o, 1->l/i, 3->e,
+ * $->s, ...) and with trailing digits stripped, so digit-suffixed
+ * and leet variants of a listed password ('letmein1', 'P@ssw0rd',
+ * 'p@ssw0rd1', 'letmein123') are rejected too. The list itself stays
+ * deliberately small and obvious, not a full breach corpus. */
 const COMMON_PASSWORDS = new Set([
   'password',
   'password1',
@@ -279,6 +283,54 @@ const COMMON_PASSWORDS = new Set([
   'superman',
   'michael',
 ]);
+
+/** Leet-speak substitutions for the common-password check. '1' is
+ * handled separately (it folds to both 'l' and 'i') because both
+ * readings occur in the wild. */
+const LEET_FOLD: Record<string, string> = {
+  '@': 'a',
+  '0': 'o',
+  '3': 'e',
+  $: 's',
+  '!': 'i',
+  '4': 'a',
+  '5': 's',
+  '7': 't',
+};
+
+function leetFold(v: string, oneFold: 'l' | 'i'): string {
+  let out = '';
+  for (const ch of v) {
+    if (ch === '1') out += oneFold;
+    else out += LEET_FOLD[ch] ?? ch;
+  }
+  return out;
+}
+
+function stripTrailingDigits(v: string): string {
+  return v.replace(/\d+$/, '');
+}
+
+/** True when the lowercased password is a listed common password
+ * under normalization. Checks the password as typed, with trailing
+ * digits stripped ('letmein123' -> 'letmein'), and each of those
+ * leet-folded ('P@ssw0rd' -> 'password', 'p@ssw0rd1' -> 'password'),
+ * '1' tried as both 'l' and 'i'. Only EXACT matches count, so a
+ * strong password that merely contains a common word
+ * ('M0nkeyBusiness!') still passes; the fold can only reject a
+ * password that normalizes to a listed word in full. */
+function isCommonPassword(lower: string): boolean {
+  const bases = [lower, stripTrailingDigits(lower)];
+  for (const base of bases) {
+    if (COMMON_PASSWORDS.has(base)) return true;
+    for (const one of ['l', 'i'] as const) {
+      const folded = leetFold(base, one);
+      if (COMMON_PASSWORDS.has(folded)) return true;
+      if (COMMON_PASSWORDS.has(stripTrailingDigits(folded))) return true;
+    }
+  }
+  return false;
+}
 
 /** True when the password contains a strictly sequential run of 6+
  * digits or letters, ascending or descending (12345678, abcdefgh,
@@ -321,7 +373,7 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
   if (typeof v !== 'string') return false;
   if (v.length < 8 || v.length > 128) return false;
   const lower = v.toLowerCase();
-  if (COMMON_PASSWORDS.has(lower)) return false;
+  if (isCommonPassword(lower)) return false;
   if (/^(.)\1+$/.test(v)) return false;
   if (email) {
     const local = email.split('@')[0]?.toLowerCase();
