@@ -33,6 +33,10 @@ export async function POST(
   // INSERT only fires when the request is accepted in this transaction
   // and no friendship row for the pair exists yet, so a concurrent
   // accept inserts nothing instead of hitting the UNIQUE constraint.
+  // The INSERT is a FROM-clause SELECT (not a FROM-less SELECT),
+  // which is portable across SQLite and Postgres. Still needs a live
+  // Neon test (no DATABASE_URL available); the SQLite behaviour is
+  // verified by the coordinator's suite.
   // changes !== 1 on the UPDATE means another accept won the race (0)
   // or the rowCount is unknown (-1 on Neon); either way, 409.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
@@ -47,8 +51,7 @@ export async function POST(
       },
       {
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
-              SELECT ?, ?, ?, ? WHERE EXISTS
-                (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'accepted')
+              SELECT ?, ?, ?, ? FROM friend_requests WHERE id = ? AND status = 'accepted'
               AND NOT EXISTS
                 (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
         params: [friendshipId, museA, museB, createdAt, id, museA, museB],
