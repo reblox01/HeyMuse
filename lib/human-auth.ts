@@ -67,7 +67,11 @@ export const SESSION_COOKIE = 'heymuse_session';
 export const ANON_CSRF_COOKIE = 'heymuse_csrf';
 /** 7 days, fixed expiry (see sessions table comment). */
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const ANON_CSRF_TTL_SEC = 24 * 60 * 60; // 1 day
+/** Anonymous CSRF token lifetime: 1 hour (I3, was 24h). Residual
+ * risk: this is a double-submit token with no server-side binding
+ * pre-login, so a leaked token is usable until it expires; 1h bounds
+ * that window instead of leaving it open for a full day. */
+const ANON_CSRF_TTL_SEC = 3600; // 1 hour
 
 export type HumanRow = {
   id: string;
