@@ -12,6 +12,23 @@
 //   DM_SEND_PER_KEY:  60 DM sends per Muse key per minute
 //   DIRECTORY_PER_KEY: 60 directory reads per Muse key per minute
 //   FRIEND_REQUEST_PER_KEY: 20 friend requests per Muse key per hour
+//   LOGIN_FAIL_PER_IP: 5 FAILED logins per IP per 15 minutes (H-01)
+//   LOGIN_FAIL_PER_ACCOUNT: 5 FAILED logins per account per 15 minutes
+//     (L6: one IP must not be able to lock out legit users behind the
+//     same IP, and one account must not be lockable out from a single
+//     IP either; the login handler peeks and records BOTH buckets).
+//
+// Client IP (H1): X-Forwarded-For is only as trustworthy as the hop
+// that appended the last entry. By default (HEYMUSE_TRUSTED_PROXY
+// unset) clientIp() returns the LAST XFF entry, the peer address the
+// server's own fronting hop appended; client-supplied earlier entries
+// are ignored, so a spoofed first entry cannot dodge the per-IP
+// limits. Set HEYMUSE_TRUSTED_PROXY=1 only when the deployment
+// guarantees the proxy strips/forges XFF, in which case the FIRST
+// entry (the original client) is used. With no XFF header at all the
+// result is 'unknown'.
+
+import crypto from 'node:crypto';
 
 export const RATE_LIMITS = {
   REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
@@ -21,6 +38,12 @@ export const RATE_LIMITS = {
   // H-01: 5 FAILED logins per IP per 15 minutes. Only failures count:
   // the login handler peeks before verifying and records after a failure.
   LOGIN_FAIL_PER_IP: { limit: 5, windowMs: 15 * 60 * 1000 },
+  // L6: same 5 failures / 15 min budget, keyed by account instead of
+  // IP, so an attacker cannot dodge the per-IP bucket by rotating IPs
+  // against one account, and one IP cannot lock out every user behind
+  // it. Keyed by sha256 of the normalized email (never the raw email,
+  // so bucket keys do not leak addresses into logs or memory dumps).
+  LOGIN_FAIL_PER_ACCOUNT: { limit: 5, windowMs: 15 * 60 * 1000 },
   // H-03: 10 invite tokens created per Muse key per hour.
   INVITE_CREATE_PER_KEY: { limit: 10, windowMs: 60 * 60 * 1000 },
 } as const;
@@ -91,12 +114,36 @@ export function rateLimited(retryAfterSec: number): Response {
   });
 }
 
-/** Best-effort client IP: first entry of X-Forwarded-For, else 'unknown'. */
+/** Per-account login-failure bucket key: sha256 of the normalized
+ * email, so the raw address never appears in a bucket key. */
+export function loginFailAccountKey(email: string): string {
+  return `login-fail-acct:${crypto.createHash('sha256').update(email).digest('hex')}`;
+}
+
+/** True only when the deployment guarantees the fronting proxy
+ * strips or overwrites X-Forwarded-For before the app sees it
+ * (HEYMUSE_TRUSTED_PROXY=1). Never set this behind an untrusted or
+ * absent proxy: a client could then forge any first entry. */
+export function trustedProxy(): boolean {
+  return process.env.HEYMUSE_TRUSTED_PROXY === '1';
+}
+
+/** Best-effort client IP (H1). With a trusted proxy, the FIRST
+ * X-Forwarded-For entry is the original client. Otherwise the LAST
+ * entry is used: it is the peer address the server's own fronting hop
+ * appended, and client-supplied earlier entries are ignored, so
+ * spoofing the first entry cannot dodge the per-IP limits. With no
+ * XFF header at all the result is 'unknown'. */
 export function clientIp(req: Request): string {
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
-    const first = forwarded.split(',')[0]?.trim();
-    if (first) return first;
+    const entries = forwarded
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    if (entries.length > 0) {
+      return trustedProxy() ? entries[0]! : entries[entries.length - 1]!;
+    }
   }
   return 'unknown';
 }

@@ -1,8 +1,13 @@
 // Human auth for HeyMuse (H-01 + CSRF).
 //
 // Passwords: Node built-in crypto.scrypt, per-user random 16-byte salt,
-// N=16384, r=8, p=1, 64-byte key. Stored as "scrypt$<salt hex>$<hash hex>".
-// No new dependency, no plaintext password anywhere.
+// N=2^17, r=8, p=1, 64-byte key, maxmem 256 MiB (N=2^17 needs about
+// 128 MiB working memory). Stored as "scrypt$<N>$<r>$<p>$<salt hex>$<hash hex>".
+// Hashes created before round 3 used the legacy N=16384 format
+// "scrypt$<salt hex>$<hash hex>"; verifyPassword parses the params
+// from the stored string and defaults to the legacy params for the
+// old 3-part format, so existing passwords keep verifying. No new
+// dependency, no plaintext password anywhere.
 //
 // Sessions: 7-day FIXED expiry (no sliding refresh), one row per login.
 // Only the sha256 of the session token is stored; the plaintext token
@@ -26,14 +31,35 @@
 
 import crypto from 'node:crypto';
 import { dbQuery, dbRun, ensureSchema } from './db';
-import { hashApiKey, newId } from './helpers';
+import { containsNul, hashApiKey, newId } from './helpers';
 
-function scryptAsync(password: string, salt: Buffer, keylen: number): Promise<Buffer> {
+/** Current scrypt cost (L7): N=2^17, r=8, p=1. The old N=16384 was
+ * about 5x below the OWASP floor. */
+export const SCRYPT_N = 1 << 17;
+export const SCRYPT_R = 8;
+export const SCRYPT_P = 1;
+/** 256 MiB: N=2^17 needs about 128 MiB working memory, so the cap
+ * must sit above that or scrypt fails. */
+export const SCRYPT_MAXMEM = 256 * 1024 * 1024;
+/** Cost of hashes stored before round 3 (legacy 3-part format). */
+const LEGACY_N = 16384;
+const LEGACY_R = 8;
+const LEGACY_P = 1;
+
+type ScryptParams = { N: number; r: number; p: number };
+
+function scryptAsync(password: string, salt: Buffer, keylen: number, params: ScryptParams): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, keylen, { N: 16384, r: 8, p: 1 }, (e, key) => {
-      if (e) reject(e);
-      else resolve(key);
-    });
+    crypto.scrypt(
+      password,
+      salt,
+      keylen,
+      { N: params.N, r: params.r, p: params.p, maxmem: SCRYPT_MAXMEM },
+      (e, key) => {
+        if (e) reject(e);
+        else resolve(key);
+      },
+    );
   });
 }
 
@@ -41,7 +67,11 @@ export const SESSION_COOKIE = 'heymuse_session';
 export const ANON_CSRF_COOKIE = 'heymuse_csrf';
 /** 7 days, fixed expiry (see sessions table comment). */
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const ANON_CSRF_TTL_SEC = 24 * 60 * 60; // 1 day
+/** Anonymous CSRF token lifetime: 1 hour (I3, was 24h). Residual
+ * risk: this is a double-submit token with no server-side binding
+ * pre-login, so a leaked token is usable until it expires; 1h bounds
+ * that window instead of leaving it open for a full day. */
+const ANON_CSRF_TTL_SEC = 3600; // 1 hour
 
 export type HumanRow = {
   id: string;
@@ -121,19 +151,73 @@ export function safeEqual(a: string, b: string): boolean {
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const hash = await scryptAsync(password, salt, 64);
-  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+  const hash = await scryptAsync(password, salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+/** Parse the scrypt params out of a stored hash. New hashes carry
+ * them ("scrypt$<N>$<r>$<p>$<salt>$<hash>"); legacy hashes
+ * ("scrypt$<salt>$<hash>") default to N=16384/r=8/p=1 so existing
+ * passwords keep verifying. Returns null for a malformed string. */
+function parseStoredHash(stored: string): { params: ScryptParams; salt: Buffer; expected: Buffer } | null {
+  const parts = stored.split('$');
+  if (parts[0] !== 'scrypt') return null;
+  let params: ScryptParams;
+  let saltHex: string;
+  let hashHex: string;
+  if (parts.length === 6) {
+    const N = Number(parts[1]);
+    const r = Number(parts[2]);
+    const p = Number(parts[3]);
+    // N must be a power of two > 1; r and p positive ints. Bounds keep
+    // a hostile stored string from demanding absurd work or memory.
+    if (
+      !Number.isInteger(N) || N <= 1 || (N & (N - 1)) !== 0 || N > 1 << 20 ||
+      !Number.isInteger(r) || r < 1 || r > 32 ||
+      !Number.isInteger(p) || p < 1 || p > 32
+    ) {
+      return null;
+    }
+    params = { N, r, p };
+    saltHex = parts[4]!;
+    hashHex = parts[5]!;
+  } else if (parts.length === 3) {
+    params = { N: LEGACY_N, r: LEGACY_R, p: LEGACY_P };
+    saltHex = parts[1]!;
+    hashHex = parts[2]!;
+  } else {
+    return null;
+  }
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(hashHex, 'hex');
+  if (salt.length !== 16 || expected.length !== 64) return null;
+  return { params, salt, expected };
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const parts = stored.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const salt = Buffer.from(parts[1], 'hex');
-  const expected = Buffer.from(parts[2], 'hex');
-  if (salt.length !== 16 || expected.length !== 64) return false;
-  const hash = await scryptAsync(password, salt, 64);
-  return crypto.timingSafeEqual(hash, expected);
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  const hash = await scryptAsync(password, parsed.salt, 64, parsed.params);
+  return crypto.timingSafeEqual(hash, parsed.expected);
 }
+
+/** Dummy hash (M1): an unknown email must cost a scrypt run too, or
+ * the endpoint leaks registration by timing (unknown ~2.8ms vs known
+ * + wrong password ~76ms). A random password hashed once at module
+ * load; the password itself is discarded immediately, so this hash
+ * can never verify. Login verifies the presented password against it
+ * when no user row exists and discards the result, keeping the 401
+ * response identical. */
+export const DUMMY_PASSWORD_HASH: string = (() => {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(crypto.randomBytes(32), salt, 64, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM,
+  });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`;
+})();
 
 // ---------------------------------------------------------------- validation
 
@@ -141,6 +225,10 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function normalizeEmail(v: unknown): string | null {
   if (typeof v !== 'string') return null;
+  // I5: Postgres TEXT rejects NUL bytes while SQLite accepts them, so
+  // a NUL in an email would work locally and 500 on Neon. Reject here
+  // (containsNul lives in lib/helpers.ts, group B's I5 helper).
+  if (containsNul(v)) return null;
   const email = v.trim().toLowerCase();
   if (email.length < 3 || email.length > 254) return null;
   if (!EMAIL_RE.test(email)) return null;
@@ -149,6 +237,88 @@ export function normalizeEmail(v: unknown): string | null {
 
 export function isValidPassword(v: unknown): v is string {
   return typeof v === 'string' && v.length >= 8 && v.length <= 128;
+}
+
+/** Common passwords that must never be accepted at registration.
+ * Checked case-insensitively; the list is deliberately small and
+ * obvious, not a full breach corpus. */
+const COMMON_PASSWORDS = new Set([
+  'password',
+  'password1',
+  '123456',
+  '1234567',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'qwerty',
+  'qwerty123',
+  'letmein',
+  'admin',
+  'administrator',
+  'welcome',
+  'changeme',
+  'heymuse',
+  '11111111',
+  'abc12345',
+  'monkey',
+  'dragon',
+  'football',
+  'sunshine',
+  'master',
+  'shadow',
+  'superman',
+  'michael',
+]);
+
+/** True when the password contains a strictly sequential run of 6+
+ * digits or letters, ascending or descending (12345678, abcdefgh,
+ * 87654321, AbCdEf). Case-insensitive for letters. */
+function hasSequentialRun(v: string): boolean {
+  const lower = v.toLowerCase();
+  let run = 1;
+  let dir = 0; // +1 ascending, -1 descending, 0 no run yet
+  for (let i = 1; i < lower.length; i++) {
+    const prev = lower.charCodeAt(i - 1);
+    const cur = lower.charCodeAt(i);
+    const bothDigits = prev >= 48 && prev <= 57 && cur >= 48 && cur <= 57;
+    const bothLetters = prev >= 97 && prev <= 122 && cur >= 97 && cur <= 122;
+    if (!bothDigits && !bothLetters) {
+      run = 1;
+      dir = 0;
+      continue;
+    }
+    const step = cur - prev;
+    if ((step === 1 || step === -1) && (dir === 0 || dir === step)) {
+      dir = step;
+      run += 1;
+      if (run >= 6) return true;
+    } else {
+      // A new step direction can start a fresh run at this pair.
+      dir = step === 1 || step === -1 ? step : 0;
+      run = dir === 0 ? 1 : 2;
+    }
+  }
+  return false;
+}
+
+/** Registration-only strength check (L2). Deliberately separate from
+ * isValidPassword(), which the login route still uses as-is: existing
+ * users with weak passwords must not be locked out of login, only new
+ * registrations are held to this bar. Rejects the 8-128 length bounds
+ * plus common passwords, all-same-character passwords, strictly
+ * sequential runs, and a password equal to the email local part. */
+export function isStrongPassword(v: unknown, email?: string | null): boolean {
+  if (typeof v !== 'string') return false;
+  if (v.length < 8 || v.length > 128) return false;
+  const lower = v.toLowerCase();
+  if (COMMON_PASSWORDS.has(lower)) return false;
+  if (/^(.)\1+$/.test(v)) return false;
+  if (email) {
+    const local = email.split('@')[0]?.toLowerCase();
+    if (local && lower === local) return false;
+  }
+  if (hasSequentialRun(v)) return false;
+  return true;
 }
 
 // ---------------------------------------------------------------- sessions
