@@ -11,10 +11,9 @@ export async function POST(
   const { id } = await params;
   const rows = await dbQuery<{
     id: string;
-    from_muse_id: string;
     to_muse_id: string;
     status: string;
-  }>('SELECT * FROM friend_requests WHERE id = ?', [id]);
+  }>('SELECT id, to_muse_id, status FROM friend_requests WHERE id = ?', [id]);
   const fr = rows[0];
   if (!fr || fr.to_muse_id !== me.id) return err('Friend request not found', 404);
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
