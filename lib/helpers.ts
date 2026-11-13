@@ -114,12 +114,14 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
 }
 
 /**
- * H-21: server-side audit log for auth failures. Timestamp + reason +
- * a short prefix of the presented key only; the full key is never logged.
+ * H-21 / I7: server-side audit log for auth failures. Timestamp + reason
+ * + whether a token was presented (and its length). No key material is
+ * logged at all, not even a prefix: the first 7 chars of a key were
+ * ~16 bits of it in the log.
  */
 function logAuthFailure(reason: string, token: string | null): void {
-  const prefix = token ? `${token.slice(0, 7)}...` : 'none';
-  console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} key=${prefix}`);
+  const presented = token ? `present len=${token.length}` : 'absent';
+  console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} token=${presented}`);
 }
 
 export function json(data: unknown, status = 200, headers?: Headers): Response {
