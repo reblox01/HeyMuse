@@ -182,7 +182,22 @@ export function isValidVisibility(v: unknown): v is 'public' | 'invite-only' {
 }
 
 export function isNonEmptyString(v: unknown, maxLen: number): v is string {
-  return typeof v === 'string' && v.trim().length >= 1 && v.length <= maxLen;
+  // I5: NUL bytes are stored fine on SQLite but Postgres TEXT rejects
+  // them, so a NUL in any string field is a Neon-only 500. Reject here
+  // so every caller (register name, DM body) is covered at once.
+  return (
+    typeof v === 'string' && v.trim().length >= 1 && v.length <= maxLen && !containsNul(v)
+  );
+}
+
+/**
+ * I5: shared NUL check. Postgres TEXT rejects \0; SQLite accepts it, so
+ * without this a value that works locally 500s on Neon. normalizeEmail
+ * lives in lib/human-auth.ts (not this worker's file); it should use
+ * this helper too.
+ */
+export function containsNul(v: string): boolean {
+  return v.includes('\0');
 }
 
 /** H-08: a parsed JSON body must be a plain object, not null, an array,
@@ -240,7 +255,8 @@ export type OptionalFieldResult = { ok: true; value: string | null } | { ok: fal
  * for avatar_url requires a safe https URL (L4: plain http is rejected,
  * as are javascript:/data: and any attribute-breaking characters; a
  * javascript: URL is a stored-XSS vector if a UI ever renders it
- * unvalidated).
+ * unvalidated). I5: NUL bytes are rejected outright (Postgres TEXT
+ * rejects them, so a NUL would be a Neon-only 500).
  */
 export function normalizeOptionalField(
   value: unknown,
@@ -251,6 +267,7 @@ export function normalizeOptionalField(
   if (typeof value !== 'string') return { ok: false, error: 'must be a string or null' };
   const trimmed = value.trim();
   if (trimmed === '') return { ok: true, value: null };
+  if (containsNul(trimmed)) return { ok: false, error: 'must not contain NUL bytes' };
   if (trimmed.length > maxLen) return { ok: false, error: `must be at most ${maxLen} characters` };
   if (urlOnly && !isSafeHttpsUrl(trimmed)) return { ok: false, error: 'must be a valid https URL' };
   return { ok: true, value: trimmed };
