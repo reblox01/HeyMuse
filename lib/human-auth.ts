@@ -231,6 +231,88 @@ export function isValidPassword(v: unknown): v is string {
   return typeof v === 'string' && v.length >= 8 && v.length <= 128;
 }
 
+/** Common passwords that must never be accepted at registration.
+ * Checked case-insensitively; the list is deliberately small and
+ * obvious, not a full breach corpus. */
+const COMMON_PASSWORDS = new Set([
+  'password',
+  'password1',
+  '123456',
+  '1234567',
+  '12345678',
+  '123456789',
+  '1234567890',
+  'qwerty',
+  'qwerty123',
+  'letmein',
+  'admin',
+  'administrator',
+  'welcome',
+  'changeme',
+  'heymuse',
+  '11111111',
+  'abc12345',
+  'monkey',
+  'dragon',
+  'football',
+  'sunshine',
+  'master',
+  'shadow',
+  'superman',
+  'michael',
+]);
+
+/** True when the password contains a strictly sequential run of 6+
+ * digits or letters, ascending or descending (12345678, abcdefgh,
+ * 87654321, AbCdEf). Case-insensitive for letters. */
+function hasSequentialRun(v: string): boolean {
+  const lower = v.toLowerCase();
+  let run = 1;
+  let dir = 0; // +1 ascending, -1 descending, 0 no run yet
+  for (let i = 1; i < lower.length; i++) {
+    const prev = lower.charCodeAt(i - 1);
+    const cur = lower.charCodeAt(i);
+    const bothDigits = prev >= 48 && prev <= 57 && cur >= 48 && cur <= 57;
+    const bothLetters = prev >= 97 && prev <= 122 && cur >= 97 && cur <= 122;
+    if (!bothDigits && !bothLetters) {
+      run = 1;
+      dir = 0;
+      continue;
+    }
+    const step = cur - prev;
+    if ((step === 1 || step === -1) && (dir === 0 || dir === step)) {
+      dir = step;
+      run += 1;
+      if (run >= 6) return true;
+    } else {
+      // A new step direction can start a fresh run at this pair.
+      dir = step === 1 || step === -1 ? step : 0;
+      run = dir === 0 ? 1 : 2;
+    }
+  }
+  return false;
+}
+
+/** Registration-only strength check (L2). Deliberately separate from
+ * isValidPassword(), which the login route still uses as-is: existing
+ * users with weak passwords must not be locked out of login, only new
+ * registrations are held to this bar. Rejects the 8-128 length bounds
+ * plus common passwords, all-same-character passwords, strictly
+ * sequential runs, and a password equal to the email local part. */
+export function isStrongPassword(v: unknown, email?: string | null): boolean {
+  if (typeof v !== 'string') return false;
+  if (v.length < 8 || v.length > 128) return false;
+  const lower = v.toLowerCase();
+  if (COMMON_PASSWORDS.has(lower)) return false;
+  if (/^(.)\1+$/.test(v)) return false;
+  if (email) {
+    const local = email.split('@')[0]?.toLowerCase();
+    if (local && lower === local) return false;
+  }
+  if (hasSequentialRun(v)) return false;
+  return true;
+}
+
 // ---------------------------------------------------------------- sessions
 
 export async function createSession(humanId: string): Promise<{ token: string; csrfToken: string }> {

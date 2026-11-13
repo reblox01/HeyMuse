@@ -16,6 +16,7 @@ import {
   ensureAnonCsrf,
   formErrorRedirect,
   hashPassword,
+  isStrongPassword,
   isValidPassword,
   normalizeEmail,
   presentedCsrf,
@@ -39,6 +40,15 @@ export async function POST(req: Request) {
   if (!email) return fail('invalid', 'email must be a valid email address', 400);
   if (!isValidPassword(fields.password)) {
     return fail('invalid', 'password must be 8-128 characters', 400);
+  }
+  // L2: registration-only strength bar. Login still uses
+  // isValidPassword() alone, so existing weak passwords keep working.
+  if (!isStrongPassword(fields.password, email)) {
+    return fail(
+      'invalid',
+      'password is too weak: use a password that is not a common password, not one repeated character, not a simple sequence like 12345678, and not your email name',
+      400,
+    );
   }
   const id = newId('human_');
   const createdAt = Date.now();
