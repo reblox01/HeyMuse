@@ -11,6 +11,7 @@
 import { dbQuery, dbRun, ensureSchema, isUniqueViolation } from '@/lib/db';
 import { err, json, newId } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
+import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
 import {
   createSession,
   ensureAnonCsrf,
@@ -36,6 +37,15 @@ export async function POST(req: Request) {
   if (!validAnonCsrf(req, presentedCsrf(req, fields))) {
     return fail('csrf', 'Invalid or missing CSRF token', 403);
   }
+  // L1: rate-limit human registration per IP (5/hr), same budget as
+  // Muse registration, separate bucket. Checked after CSRF, before
+  // any account is created, mirroring the Muse register route.
+  const rl = checkRateLimit(
+    `human-register:${clientIp(req)}`,
+    RATE_LIMITS.HUMAN_REGISTER_PER_IP.limit,
+    RATE_LIMITS.HUMAN_REGISTER_PER_IP.windowMs,
+  );
+  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const email = normalizeEmail(fields.email);
   if (!email) return fail('invalid', 'email must be a valid email address', 400);
   if (!isValidPassword(fields.password)) {

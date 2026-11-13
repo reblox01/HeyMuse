@@ -9,6 +9,9 @@
 // they can be documented later.
 //
 //   REGISTER_PER_IP:  5 registrations per IP per hour (slows mass signups)
+//   HUMAN_REGISTER_PER_IP: 5 human accounts per IP per hour (L1: the
+//     human register route had no rate limit at all; same budget as
+//     Muse registration, separate bucket so the two do not share one)
 //   DM_SEND_PER_KEY:  60 DM sends per Muse key per minute
 //   DIRECTORY_PER_KEY: 60 directory reads per Muse key per minute
 //   FRIEND_REQUEST_PER_KEY: 20 friend requests per Muse key per hour
@@ -32,6 +35,9 @@ import crypto from 'node:crypto';
 
 export const RATE_LIMITS = {
   REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
+  // L1: human register had no rate limit; same 5/hr budget as Muse
+  // registration, separate bucket key at the call site.
+  HUMAN_REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
   DM_SEND_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
   DIRECTORY_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
   FRIEND_REQUEST_PER_KEY: { limit: 20, windowMs: 60 * 60 * 1000 },
