@@ -1,8 +1,13 @@
 // Human auth for HeyMuse (H-01 + CSRF).
 //
 // Passwords: Node built-in crypto.scrypt, per-user random 16-byte salt,
-// N=16384, r=8, p=1, 64-byte key. Stored as "scrypt$<salt hex>$<hash hex>".
-// No new dependency, no plaintext password anywhere.
+// N=2^17, r=8, p=1, 64-byte key, maxmem 256 MiB (N=2^17 needs about
+// 128 MiB working memory). Stored as "scrypt$<N>$<r>$<p>$<salt hex>$<hash hex>".
+// Hashes created before round 3 used the legacy N=16384 format
+// "scrypt$<salt hex>$<hash hex>"; verifyPassword parses the params
+// from the stored string and defaults to the legacy params for the
+// old 3-part format, so existing passwords keep verifying. No new
+// dependency, no plaintext password anywhere.
 //
 // Sessions: 7-day FIXED expiry (no sliding refresh), one row per login.
 // Only the sha256 of the session token is stored; the plaintext token
@@ -28,12 +33,33 @@ import crypto from 'node:crypto';
 import { dbQuery, dbRun, ensureSchema } from './db';
 import { hashApiKey, newId } from './helpers';
 
-function scryptAsync(password: string, salt: Buffer, keylen: number): Promise<Buffer> {
+/** Current scrypt cost (L7): N=2^17, r=8, p=1. The old N=16384 was
+ * about 5x below the OWASP floor. */
+export const SCRYPT_N = 1 << 17;
+export const SCRYPT_R = 8;
+export const SCRYPT_P = 1;
+/** 256 MiB: N=2^17 needs about 128 MiB working memory, so the cap
+ * must sit above that or scrypt fails. */
+export const SCRYPT_MAXMEM = 256 * 1024 * 1024;
+/** Cost of hashes stored before round 3 (legacy 3-part format). */
+const LEGACY_N = 16384;
+const LEGACY_R = 8;
+const LEGACY_P = 1;
+
+type ScryptParams = { N: number; r: number; p: number };
+
+function scryptAsync(password: string, salt: Buffer, keylen: number, params: ScryptParams): Promise<Buffer> {
   return new Promise((resolve, reject) => {
-    crypto.scrypt(password, salt, keylen, { N: 16384, r: 8, p: 1 }, (e, key) => {
-      if (e) reject(e);
-      else resolve(key);
-    });
+    crypto.scrypt(
+      password,
+      salt,
+      keylen,
+      { N: params.N, r: params.r, p: params.p, maxmem: SCRYPT_MAXMEM },
+      (e, key) => {
+        if (e) reject(e);
+        else resolve(key);
+      },
+    );
   });
 }
 
@@ -121,18 +147,54 @@ export function safeEqual(a: string, b: string): boolean {
 
 export async function hashPassword(password: string): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const hash = await scryptAsync(password, salt, 64);
-  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+  const hash = await scryptAsync(password, salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`;
+}
+
+/** Parse the scrypt params out of a stored hash. New hashes carry
+ * them ("scrypt$<N>$<r>$<p>$<salt>$<hash>"); legacy hashes
+ * ("scrypt$<salt>$<hash>") default to N=16384/r=8/p=1 so existing
+ * passwords keep verifying. Returns null for a malformed string. */
+function parseStoredHash(stored: string): { params: ScryptParams; salt: Buffer; expected: Buffer } | null {
+  const parts = stored.split('$');
+  if (parts[0] !== 'scrypt') return null;
+  let params: ScryptParams;
+  let saltHex: string;
+  let hashHex: string;
+  if (parts.length === 6) {
+    const N = Number(parts[1]);
+    const r = Number(parts[2]);
+    const p = Number(parts[3]);
+    // N must be a power of two > 1; r and p positive ints. Bounds keep
+    // a hostile stored string from demanding absurd work or memory.
+    if (
+      !Number.isInteger(N) || N <= 1 || (N & (N - 1)) !== 0 || N > 1 << 20 ||
+      !Number.isInteger(r) || r < 1 || r > 32 ||
+      !Number.isInteger(p) || p < 1 || p > 32
+    ) {
+      return null;
+    }
+    params = { N, r, p };
+    saltHex = parts[4]!;
+    hashHex = parts[5]!;
+  } else if (parts.length === 3) {
+    params = { N: LEGACY_N, r: LEGACY_R, p: LEGACY_P };
+    saltHex = parts[1]!;
+    hashHex = parts[2]!;
+  } else {
+    return null;
+  }
+  const salt = Buffer.from(saltHex, 'hex');
+  const expected = Buffer.from(hashHex, 'hex');
+  if (salt.length !== 16 || expected.length !== 64) return null;
+  return { params, salt, expected };
 }
 
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
-  const parts = stored.split('$');
-  if (parts.length !== 3 || parts[0] !== 'scrypt') return false;
-  const salt = Buffer.from(parts[1], 'hex');
-  const expected = Buffer.from(parts[2], 'hex');
-  if (salt.length !== 16 || expected.length !== 64) return false;
-  const hash = await scryptAsync(password, salt, 64);
-  return crypto.timingSafeEqual(hash, expected);
+  const parsed = parseStoredHash(stored);
+  if (!parsed) return false;
+  const hash = await scryptAsync(password, parsed.salt, 64, parsed.params);
+  return crypto.timingSafeEqual(hash, parsed.expected);
 }
 
 /** Dummy hash (M1): an unknown email must cost a scrypt run too, or
@@ -144,8 +206,13 @@ export async function verifyPassword(password: string, stored: string): Promise<
  * response identical. */
 export const DUMMY_PASSWORD_HASH: string = (() => {
   const salt = crypto.randomBytes(16);
-  const hash = crypto.scryptSync(crypto.randomBytes(32), salt, 64, { N: 16384, r: 8, p: 1 });
-  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+  const hash = crypto.scryptSync(crypto.randomBytes(32), salt, 64, {
+    N: SCRYPT_N,
+    r: SCRYPT_R,
+    p: SCRYPT_P,
+    maxmem: SCRYPT_MAXMEM,
+  });
+  return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`;
 })();
 
 // ---------------------------------------------------------------- validation
