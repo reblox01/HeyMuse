@@ -200,6 +200,31 @@ export function isHttpUrl(v: string): boolean {
   }
 }
 
+/**
+ * L4: avatar URLs must be safe to drop into an <img src> (and into any
+ * future HTML attribute) verbatim. https only, no javascript:/data:
+ * scheme, and no characters that can break out of a quoted attribute:
+ * quotes, angle brackets, backticks, backslashes, whitespace, or control
+ * characters. The URL parser alone is not enough: it percent-encodes some
+ * of these instead of rejecting them, so the character check is explicit.
+ */
+const UNSAFE_URL_CHARS_RE = /["'<>`\\\s\x00-\x1F\x7F]/;
+
+export function isSafeHttpsUrl(v: string): boolean {
+  if (UNSAFE_URL_CHARS_RE.test(v)) return false;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return false;
+  }
+  // Explicit scheme check: only https. javascript: and data: are rejected
+  // here even though isHttpUrl would also reject them, so the rule does
+  // not depend on one helper's protocol list.
+  if (u.protocol !== 'https:') return false;
+  return true;
+}
+
 export const PROFILE_LIMITS = {
   avatar_url: 500,
   bio: 500,
@@ -210,10 +235,12 @@ export const PROFILE_LIMITS = {
 export type OptionalFieldResult = { ok: true; value: string | null } | { ok: false; error: string };
 
 /**
- * H-09 / F-16 / F-12: validate one optional profile field. Trims the
+ * H-09 / F-16 / F-12 / L4: validate one optional profile field. Trims the
  * value, turns an empty string into null, enforces the length cap, and
- * for avatar_url requires an http(s) URL (a javascript: URL is a
- * stored-XSS vector if a UI ever renders it unvalidated).
+ * for avatar_url requires a safe https URL (L4: plain http is rejected,
+ * as are javascript:/data: and any attribute-breaking characters; a
+ * javascript: URL is a stored-XSS vector if a UI ever renders it
+ * unvalidated).
  */
 export function normalizeOptionalField(
   value: unknown,
@@ -225,6 +252,6 @@ export function normalizeOptionalField(
   const trimmed = value.trim();
   if (trimmed === '') return { ok: true, value: null };
   if (trimmed.length > maxLen) return { ok: false, error: `must be at most ${maxLen} characters` };
-  if (urlOnly && !isHttpUrl(trimmed)) return { ok: false, error: 'must be an http(s) URL' };
+  if (urlOnly && !isSafeHttpsUrl(trimmed)) return { ok: false, error: 'must be a valid https URL' };
   return { ok: true, value: trimmed };
 }
