@@ -12,13 +12,15 @@
 // email costs the same as for a known one, so the endpoint does not
 // leak whether an email is registered (both are 401).
 
-import { dbQuery, ensureSchema } from '@/lib/db';
+import { dbQuery, dbRun, ensureSchema } from '@/lib/db';
 import { err, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
   createSession,
   DUMMY_PASSWORD_HASH,
   formErrorRedirect,
+  hashPassword,
+  isLegacyPasswordHash,
   isValidPassword,
   normalizeEmail,
   presentedCsrf,
@@ -83,6 +85,20 @@ export async function POST(req: Request) {
     const rl = await recordFailure(ipFailKey, acctFailKey);
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);
     return fail('invalid', 'Invalid email or password', 401);
+  }
+  // M1 follow-up: opportunistically upgrade a legacy (N=16384) hash to
+  // the current params on a successful login, so legacy accounts stop
+  // verifying faster than unknown emails. Best-effort: a failed
+  // re-hash must never fail the login.
+  if (isLegacyPasswordHash(human.password_hash)) {
+    try {
+      await dbRun('UPDATE humans SET password_hash = ? WHERE id = ?', [
+        await hashPassword(fields.password as string),
+        human.id,
+      ]);
+    } catch (e) {
+      console.warn('[heymuse-auth] failed to re-hash legacy password', e);
+    }
   }
   const session = await createSession(human.id);
   const headers = new Headers();

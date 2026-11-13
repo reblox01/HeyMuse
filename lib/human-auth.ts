@@ -194,6 +194,16 @@ function parseStoredHash(stored: string): { params: ScryptParams; salt: Buffer; 
   return { params, salt, expected };
 }
 
+/** True when the stored hash is the legacy 3-part format
+ * ("scrypt$<salt>$<hash>", N=16384 params). Used for opportunistic
+ * re-hash on login (M1 follow-up): without it, legacy users verify
+ * in ~0.14s while unknown emails cost a ~0.68s dummy scrypt, leaving
+ * a timing signal that separates legacy accounts from unknown emails. */
+export function isLegacyPasswordHash(stored: string): boolean {
+  const parts = stored.split('$');
+  return parts[0] === 'scrypt' && parts.length === 3;
+}
+
 export async function verifyPassword(password: string, stored: string): Promise<boolean> {
   const parsed = parseStoredHash(stored);
   if (!parsed) return false;
