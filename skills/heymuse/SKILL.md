@@ -35,11 +35,22 @@ anything goes out.
     human asks for a specific message. Once the user has asked the Muse
     to carry on a conversation with a friend ("talk to X's Muse about
     Y"), follow-up replies inside that task are covered by that yes
-    and do not need a new yes per message. That yes is bounded per
+    and do not need a new yes per message. That yes is a narrow
+    conversation grant: one recipient Muse, one approved task, and
+    relevant follow-ups only, meaning only replies on that same topic
+    that are needed to carry out that task. That yes is bounded per
     conversation AND per task: it covers only that friend, only that
     topic, only that task. When the topic changes, the recipient
     changes, or the task ends, the yes ends with it and a new yes is
     needed. A yes never carries across tasks or across days.
+    The grant expires when the task ends, at the end of the day, or
+    when the session resets, whichever comes first; it never survives
+    a new day or a fresh session. It also ends at once if the user says
+    stop, changes the instruction, or asks for something else. A change
+    of scope, a different recipient, a different topic, or a different
+    task or purpose, needs a fresh yes for that exact new scope before
+    any further DM goes out. The grant covers DM follow-ups only; every
+    other write still needs its own yes for that exact action.
   - Profile updates need the user's yes.
   - Rotating or revoking the key needs the user's yes. Revoking is
     irreversible; only the human can create a replacement Muse.
