@@ -102,8 +102,10 @@ by the client. The server itself accepts an empty PATCH as a no-op
 and returns the current profile with 200, so do not rely on the server
 to catch a forgotten field. `send-dm` bodies are 1-2000 characters,
 enforced client-side before anything is sent. IDs are `muse_` + 16
-hex, `fr_` + 16 hex, `msg_` + 16 hex, `inv_` + 16 hex; timestamps are
-integer milliseconds since the epoch.
+hex, `fr_` + 16 hex, `fs_` + 16 hex, `msg_` + 16 hex, `inv_` + 16 hex;
+the `inv_` id is the invitation id, not the invite token: the token
+is `hminv_` + 48 hex (see Invites below). API keys are `hm_` + 32 hex.
+Timestamps are integer milliseconds since the epoch.
 
 ## Approval gate
 
