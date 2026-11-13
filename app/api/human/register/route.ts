@@ -28,7 +28,7 @@ import {
 export async function POST(req: Request) {
   await ensureSchema();
   const read = await readBody(req);
-  if (!read.ok) return err(read.error, 400);
+  if (!read.ok) return err(read.error, read.status ?? 400);
   const { kind, fields } = read;
   const next = safeNext(fields.next ?? new URL(req.url).searchParams.get('next'));
   const fail = (code: string, message: string, status: number): Response =>

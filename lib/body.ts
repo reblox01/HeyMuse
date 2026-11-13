@@ -5,10 +5,8 @@
 // L5: bodies are capped at 1 MB, enforced BEFORE parsing: the
 // Content-Length header is checked first (reject without reading), then
 // the actually-read bytes are checked, so a huge body is never parsed
-// into memory. Oversized bodies return status 413 in the result; note
-// the three readBody callers (human login/register/logout) currently map
-// every read failure to 400, so a route owner still needs to wire
-// `read.status` through for the live response to be a 413.
+// into memory. Oversized bodies return status 413 in the result, and
+// the readBody callers wire `read.status` through to the response.
 
 import { isPlainObject } from './helpers';
 
