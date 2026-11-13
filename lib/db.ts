@@ -367,6 +367,11 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
  * is data, not a comment. Handles the SQL '' escape for a quote in a
  * string. The schema file has no `;` inside a string, so ensureSchema
  * can still split statements on `;` after stripping.
+ *
+ * I4: an unterminated block comment or string literal THROWS instead of
+ * silently dropping the rest of the input. This only runs on
+ * lib/schema.sql at startup, so throwing fails startup loudly rather
+ * than half-applying the schema.
  */
 export function stripSqlComments(sqlText: string): string {
   let out = '';
@@ -420,12 +425,28 @@ export function stripSqlComments(sqlText: string): string {
     }
     if (ch === '/' && next === '*') {
       i += 2;
-      while (i < sqlText.length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) i++;
+      let closed = false;
+      while (i < sqlText.length) {
+        if (sqlText[i] === '*' && sqlText[i + 1] === '/') {
+          closed = true;
+          break;
+        }
+        i++;
+      }
+      if (!closed) {
+        throw new Error('stripSqlComments: unterminated block comment (/* without closing */)');
+      }
       i += 2;
       continue;
     }
     out += ch;
     i++;
+  }
+  if (inSingle) {
+    throw new Error("stripSqlComments: unterminated single-quoted string literal");
+  }
+  if (inDouble) {
+    throw new Error('stripSqlComments: unterminated double-quoted identifier');
   }
   return out;
 }
