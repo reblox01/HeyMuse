@@ -1,0 +1,201 @@
+// Unit tests for toPostgres() (lib/db.ts), the `?` -> $1, $2, ... scanner.
+// Fix round 4: R4-02 (E-string desync), R4-03 (plain JSONB `?` operator),
+// R4-08 (dollar-quote lexical boundary).
+//
+// The repo has no test runner, so this file is a self-running harness:
+// it imports the real toPostgres from lib/db.ts, runs the cases below,
+// prints a per-case PASS/FAIL line and a summary, and exits non-zero
+// if any case fails.
+//
+// How to run (offline, from the repo root):
+//   1. Compile with the TypeScript from the npm cache (no install needed
+//      in the repo; typescript is a devDependency but node_modules is
+//      not present in this worktree):
+//        /tmp/tsc-probe/node_modules/.bin/tsc -p /tmp/heymuse-r4-test/tsconfig.json
+//      The /tmp/heymuse-r4-test/tsconfig.json compiles lib/db.ts and this
+//      file into /tmp/heymuse-r4-test/out/heymuse-r4-scanner/{lib,tests},
+//      with a stub @neondatabase/serverless module (index.d.ts + index.js)
+//      that only satisfies the import; the tests never call neon(), they
+//      only call toPostgres(). The tsconfig also pulls in
+//      /tmp/heymuse-r4-test/shims.d.ts, minimal ambient declarations for
+//      the node: builtins, because @types/node is not installed here.
+//      (The stub is needed because the real driver is not installed;
+//      a plain `npm install` in the repo provides the real one.)
+//   2. node /tmp/heymuse-r4-test/out/heymuse-r4-scanner/tests/to-postgres.test.js
+//
+// If the /tmp harness is gone, recreate it: a tsconfig with
+// module/moduleResolution NodeNext, outDir <dir>/out, rootDir /tmp,
+// a stub package under <dir>/node_modules/@neondatabase/serverless
+// whose index.js exports a neon() that throws if called, and a
+// shims.d.ts with ambient declarations for node:crypto, node:fs,
+// node:path, node:sqlite, node:assert/strict, @neondatabase/serverless,
+// plus a global `process` declaration.
+
+import assert from 'node:assert/strict';
+import { toPostgres } from '../lib/db.js';
+
+const cases: Array<[name: string, input: string, expected: string]> = [
+  // R4-02: E-strings. The `?` inside stays; the `?` after is $1.
+  ['E-string keeps ? inside', "SELECT E'a?b', ?", "SELECT E'a?b', $1"],
+  [
+    'E-string backslash-escaped quote',
+    "SELECT E'a\\'?b', ?",
+    "SELECT E'a\\'?b', $1",
+  ],
+  [
+    'E-string doubled quote',
+    "SELECT E'a''?b', ?",
+    "SELECT E'a''?b', $1",
+  ],
+  ['lowercase e-string', "SELECT e'a?b', ?", "SELECT e'a?b', $1"],
+  [
+    'two E-strings',
+    "SELECT E'a?b', E'c?d', ?",
+    "SELECT E'a?b', E'c?d', $1",
+  ],
+  [
+    'E-string escaped backslash before ?',
+    "SELECT E'\\\\?a', ?",
+    "SELECT E'\\\\?a', $1",
+  ],
+  [
+    'E after identifier is not an E-string',
+    "SELECT nameE'a?b', ?",
+    "SELECT nameE'a?b', $1",
+  ],
+
+  // R4-03: plain JSONB `?` operator stays an operator.
+  ['JSONB ? operator', "SELECT data ? 'key' FROM t", "SELECT data ? 'key' FROM t"],
+  [
+    'JSONB ? operator, no space',
+    "SELECT data?'key', ?",
+    "SELECT data?'key', $1",
+  ],
+  [
+    'JSONB ? operator plus placeholder',
+    "SELECT data ? 'k', x FROM t WHERE y = ?",
+    "SELECT data ? 'k', x FROM t WHERE y = $1",
+  ],
+  [
+    'JSONB ? operator twice',
+    "SELECT data ? 'k' FROM t WHERE data ? 'j'",
+    "SELECT data ? 'k' FROM t WHERE data ? 'j'",
+  ],
+  [
+    'JSONB ? with placeholder right operand',
+    'SELECT data ? ? FROM t',
+    'SELECT data ? $1 FROM t',
+  ],
+  [
+    'JSONB ? inside parens',
+    "SELECT (data ? 'k') FROM t",
+    "SELECT (data ? 'k') FROM t",
+  ],
+  [
+    'JSONB ? in CASE, placeholders in branches',
+    "SELECT CASE WHEN data ? 'k' THEN ? ELSE ? END FROM t",
+    "SELECT CASE WHEN data ? 'k' THEN $1 ELSE $2 END FROM t",
+  ],
+  [
+    'JSONB ? then AND placeholder',
+    "SELECT data ? 'k' AND x = ?",
+    "SELECT data ? 'k' AND x = $1",
+  ],
+
+  // ?| and ?& still operators (pre-existing behaviour).
+  ['JSONB ?| operator', "SELECT data ?| 'k' FROM t", "SELECT data ?| 'k' FROM t"],
+  ['JSONB ?& operator', "SELECT data ?& 'k' FROM t", "SELECT data ?& 'k' FROM t"],
+
+  // Plain strings, quoted identifiers, comments: ? untouched inside.
+  ['? inside plain string', "SELECT 'a?b', ?", "SELECT 'a?b', $1"],
+  [
+    '? inside plain string with doubled quote',
+    "SELECT 'it''s ?', ?",
+    "SELECT 'it''s ?', $1",
+  ],
+  [
+    '? inside double-quoted identifier',
+    'SELECT "we?ird" FROM t WHERE x = ?',
+    'SELECT "we?ird" FROM t WHERE x = $1',
+  ],
+  [
+    '? inside line comment',
+    'SELECT * FROM t -- comment ?\nWHERE x = ?',
+    'SELECT * FROM t -- comment ?\nWHERE x = $1',
+  ],
+  ['? inside block comment', 'SELECT /* ? */ ?, ?', 'SELECT /* ? */ $1, $2'],
+
+  // Dollar-quoted strings: ? untouched inside.
+  ['? inside $$ string', 'SELECT $$a?b$$, ?', 'SELECT $$a?b$$, $1'],
+  ['? inside $tag$ string', 'SELECT $tag$?x$tag$, ?', 'SELECT $tag$?x$tag$, $1'],
+  [
+    '? that looks like an operator inside $$ string',
+    'SELECT $body$ ? $body$, ?',
+    'SELECT $body$ ? $body$, $1',
+  ],
+
+  // R4-08: dollar-quote lexical boundary.
+  [
+    'identifier with $tag$ inside stays intact',
+    'SELECT foo$tag$bar, ?',
+    'SELECT foo$tag$bar, $1',
+  ],
+  [
+    'identifier with $tag$ inside, placeholder later',
+    'SELECT foo$tag$bar FROM t WHERE x = ?',
+    'SELECT foo$tag$bar FROM t WHERE x = $1',
+  ],
+  [
+    'real $tag$ string still protects ? after a foo$tag$bar identifier',
+    'SELECT foo$tag$bar, $tag$?x$tag$, ?',
+    'SELECT foo$tag$bar, $tag$?x$tag$, $1',
+  ],
+
+  // Regression: ordinary placeholders translate in order.
+  ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
+  [
+    'two placeholders in order',
+    'SELECT * FROM t WHERE a = ? AND b = ?',
+    'SELECT * FROM t WHERE a = $1 AND b = $2',
+  ],
+  [
+    'INSERT VALUES placeholders',
+    'INSERT INTO t (a, b) VALUES (?, ?)',
+    'INSERT INTO t (a, b) VALUES ($1, $2)',
+  ],
+  [
+    'IN list placeholders',
+    'SELECT * FROM t WHERE x IN (?, ?, ?)',
+    'SELECT * FROM t WHERE x IN ($1, $2, $3)',
+  ],
+  ['placeholder with cast', 'SELECT ?::text', 'SELECT $1::text'],
+  [
+    'literal $1 in input is data, not counted, so ? becomes $1',
+    'SELECT $1, ?',
+    'SELECT $1, $1',
+  ],
+  [
+    'real app query shape',
+    'SELECT 1 AS one FROM friendships WHERE muse_a = ? AND muse_b = ? LIMIT 1',
+    'SELECT 1 AS one FROM friendships WHERE muse_a = $1 AND muse_b = $2 LIMIT 1',
+  ],
+];
+
+let passed = 0;
+let failed = 0;
+for (const [name, input, expected] of cases) {
+  try {
+    assert.strictEqual(toPostgres(input), expected);
+    passed++;
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}`);
+    console.log(`  input:    ${JSON.stringify(input)}`);
+    console.log(`  expected: ${JSON.stringify(expected)}`);
+    console.log(`  actual:   ${JSON.stringify(toPostgres(input))}`);
+    console.log(`  ${(e as Error).message.split('\n')[0]}`);
+  }
+}
+console.log(`\n${passed} passed, ${failed} failed, ${cases.length} total`);
+process.exitCode = failed === 0 ? 0 : 1;

@@ -65,7 +65,7 @@ function getNeon() {
  * R4-08: a $tag$ is only a dollar-quote start when the previous char
  * cannot be part of an identifier, so foo$tag$bar stays one identifier.
  */
-function toPostgres(sqlText: string): string {
+export function toPostgres(sqlText: string): string {
   let out = '';
   let i = 0;
   let n = 0;
