@@ -55,6 +55,8 @@ function getNeon() {
  * E'...' escape strings (backslash escapes inside), and the JSONB
  * operators ?| and ?& (operators, not placeholders). A `?` inside any
  * of those constructs is copied through verbatim.
+ * R4-02: an E'...' string consumes BOTH the E and the opening quote,
+ * so the quote is never misread as a closing quote on the next pass.
  */
 function toPostgres(sqlText: string): string {
   let out = '';
@@ -126,6 +128,9 @@ function toPostgres(sqlText: string): string {
     // of an identifier (the previous char is not a name char, so e.g.
     // `nameE'...'` is not misread; in valid SQL an escape string only
     // follows whitespace, punctuation, or an operator).
+    // R4-02: consume BOTH the E and the opening quote. Copying only the
+    // E left the quote to be read as a closing quote on the next pass,
+    // desyncing the string and translating the `?` inside it.
     if (
       (ch === 'E' || ch === 'e') &&
       next === "'" &&
@@ -133,8 +138,8 @@ function toPostgres(sqlText: string): string {
     ) {
       inSingle = true;
       inSingleEscape = true;
-      out += ch;
-      i++;
+      out += ch + next;
+      i += 2;
       continue;
     }
     if (ch === "'") {
