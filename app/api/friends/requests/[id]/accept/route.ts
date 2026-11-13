@@ -41,6 +41,27 @@ export async function POST(
   // so 409. changes === -1 means the rowCount is unknown (Neon):
   // verify with a follow-up read (R3-03) instead of failing, since a
   // successful accept could otherwise get a false 409.
+  //
+  // R4-04 (NOT FIXED, documented): that follow-up read verifies by
+  // STATE ONLY (status = 'accepted' AND a friendship row exists). It
+  // cannot attribute the accept to THIS request the way invite-accept
+  // does (used_by_muse_id = caller): friend_requests has no
+  // decided-by / decided-at column, and friendships records no actor
+  // and no source request id. A concurrent loser whose UPDATE matched
+  // 0 rows can therefore read the winner's accepted status plus
+  // friendship row and report a phantom success. Checking the
+  // friendship row's id against this request's generated friendshipId
+  // was considered and REJECTED as attribution: it is not clean,
+  // because when the pair is already friends via an invite (the
+  // friendship pre-dates this request), this request's own INSERT
+  // legitimately inserts nothing, so the id never matches and a
+  // successful accept would get a false 409. A real fix needs a schema
+  // change (e.g. decided_by_muse_id on friend_requests, or request_id
+  // on friendships) plus the migration in lib/db.ts; that is out of
+  // scope for this round, so the state-only check stays and this gap
+  // stays open. The phantom is low-impact: the loser is the same
+  // recipient Muse re-accepting, and the end state it reports
+  // (friends, request accepted) is true.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();
@@ -69,6 +90,14 @@ export async function POST(
     // the friendship row exists; otherwise the 409 below stands. On
     // SQLite changes is always 0 or 1, so this path never triggers
     // there.
+    //
+    // R4-04: this is STATE-ONLY verification, NOT attribution to this
+    // request (see the note above the transaction). If a concurrent
+    // accept won, this read sees the winner's status and friendship
+    // row and reports success for the loser too (phantom success).
+    // Kept deliberately: the alternative (friendship id == this
+    // request's friendshipId) false-409s a legitimate accept when
+    // the friendship already existed via an invite.
     const check = await dbQuery<{ status: string }>(
       'SELECT status FROM friend_requests WHERE id = ?',
       [id],

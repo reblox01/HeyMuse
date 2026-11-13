@@ -23,6 +23,22 @@ export async function POST(
   // between, so 409. changes === -1 means the rowCount is unknown
   // (Neon): verify with a follow-up read (R3-03) instead of failing,
   // since a successful decline could otherwise get a false 409.
+  //
+  // R4-04 (NOT FIXED, documented): that follow-up read verifies by
+  // STATE ONLY (status = 'declined'). There is NOTHING to attribute a
+  // decline to: the UPDATE writes status only, friend_requests has no
+  // decided-by / decided-at column, and a decline creates no second
+  // row at all (unlike accept's friendship row, and unlike
+  // invite-accept's used_by_muse_id, which is what makes attribution
+  // possible there). A concurrent loser (the same recipient Muse
+  // declining twice) whose UPDATE matched 0 rows reads the winner's
+  // 'declined' status and reports a phantom success. No per-request
+  // marker exists to check against, so clean attribution needs a
+  // schema change (decided_by_muse_id / decided_at on
+  // friend_requests); out of scope for this round, the state-only
+  // check stays and this gap stays open. The phantom is low-impact:
+  // the loser is the same recipient, and the end state it reports
+  // (request declined) is true.
   const { changes } = await dbRun(
     `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
     [id],
@@ -31,6 +47,11 @@ export async function POST(
   if (!declined && changes === -1) {
     // On SQLite changes is always 0 or 1, so this path only triggers
     // on Neon.
+    //
+    // R4-04: STATE-ONLY verification, NOT attribution (see the note
+    // above). A concurrent loser reads the winner's 'declined' status
+    // and reports success too (phantom success). There is no marker
+    // to check instead; the state check stays.
     const check = await dbQuery<{ status: string }>(
       'SELECT status FROM friend_requests WHERE id = ?',
       [id],
