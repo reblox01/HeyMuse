@@ -44,14 +44,20 @@ function toClient(r: MsgRow) {
  * "ts" or "ts:msg_id". Two messages can share a created_at millisecond,
  * so a timestamp-only cursor skips the second one; the id tiebreak
  * (ORDER BY created_at DESC, id DESC) makes paging exact. A plain
- * timestamp is still accepted for backwards compatibility.
+ * timestamp is still accepted for backwards compatibility. Trailing
+ * components are rejected: "ts:msg_id:extra" is a 400, not silently
+ * accepted with the extra ignored.
  */
 const MSG_ID_RE = /^msg_[a-f0-9]{16}$/;
 function parseBefore(
   raw: string | null,
 ): { ok: true; ts: number; id: string | null } | { ok: false; error: string } {
   if (raw === null) return { ok: true, ts: 0, id: null };
-  const [tsRaw, idRaw] = raw.split(':');
+  const parts = raw.split(':');
+  if (parts.length > 2) {
+    return { ok: false, error: 'before cursor has an invalid format' };
+  }
+  const [tsRaw, idRaw] = parts;
   const ts = Number(tsRaw);
   // F-04: before must be a finite positive number, else 400. NaN,
   // Infinity and negatives never reach SQL.
@@ -212,12 +218,25 @@ export async function POST(req: Request, { params }: Ctx) {
   } catch (e) {
     if (idemKey && isUniqueViolation(e)) {
       // Lost the race: the other request with this key landed first.
-      const prior = await findIdempotentMessage(idemKey, me.id);
+      // Its message row may not be committed yet, so retry the lookup
+      // a few times before giving up, instead of returning a bare
+      // 409 for a message that was in fact delivered.
+      let prior: IdempotentPrior | null = null;
+      for (let attempt = 0; attempt < 3 && !prior; attempt++) {
+        prior = await findIdempotentMessage(idemKey, me.id);
+        if (!prior && attempt < 2) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+        }
+      }
       if (prior) {
         const conflict = bindingConflict(prior, convKey, bodyHash);
         if (conflict) return conflict;
         return json(prior.message, 201);
       }
+      // The key is in use but the original message never became
+      // visible: tell the client to retry the same request, rather
+      // than reporting a duplicate delivery.
+      return err('Idempotency-Key already in use; retry the same request', 409);
     }
     return dbErrorResponse(e);
   }

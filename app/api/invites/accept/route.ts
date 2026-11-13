@@ -11,9 +11,10 @@
 // SELECT...WHERE EXISTS (used_at IS NOT NULL) proved nothing about
 // this request: a concurrent loser saw the winner's used_at and
 // inserted a second friendship from the same token. The claim result
-// is checked as changes !== 1 (Claude N-02): on Neon a non-numeric
-// rowCount reports -1, which must count as "did not claim", not fall
-// through as a success.
+// is checked as changes === 1 (Claude N-02): on Neon a non-numeric
+// rowCount reports -1, which is verified with a follow-up read
+// (R3-03) instead of counting as "did not claim" or falling through
+// as a success.
 //
 // Status codes (picked):
 //   404 — no invitation matches this token (unknown token; the hash is
@@ -21,7 +22,9 @@
 //         from a mistyped one).
 //   410 — the token exists but is already used or expired. A token
 //         holder was legitimately given the token, so telling them it
-//         is spent/expired leaks nothing new.
+//         is spent/expired leaks nothing new. Expired vs already-used
+//         is deliberately not distinguished: both are 410 with the
+//         same message, by design.
 //   400 — accepting your own invite.
 //   409 — the two Muses are already friends. The token is NOT consumed
 //         in this case: it stays valid for a different Muse to redeem,
@@ -81,9 +84,11 @@ export async function POST(req: Request) {
   // pre-check above, so expiry cannot race the redemption). The
   // INSERT only fires when THIS transaction claimed the token: the
   // EXISTS predicate checks used_by_muse_id = caller, so a concurrent
-  // loser whose UPDATE matched 0 rows inserts nothing. changes !== 1
-  // means the claim lost (0) or the rowCount is unknown (-1 on Neon);
-  // either way no friendship was created by this request, so 410.
+  // loser whose UPDATE matched 0 rows inserts nothing. changes === 0
+  // means the claim lost, so 410. changes === -1 means the rowCount
+  // is unknown (Neon): verify the claim with a follow-up read
+  // (R3-03) instead of failing, since a successful claim could
+  // otherwise get a false 410.
   const [museA, museB] = [me.id, invite.from_muse_id].sort();
   const friendshipId = newId('fs_');
   const now = Date.now();
@@ -104,7 +109,26 @@ export async function POST(req: Request) {
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[0].changes !== 1) return err('Invitation already used or expired', 410);
+  let claimed = results[0].changes === 1;
+  if (!claimed && results[0].changes === -1) {
+    // Neon reports an unknown rowCount (-1): verify with a follow-up
+    // read. If this request claimed the token, the friendship row is
+    // there too (same transaction); if either is missing, the claim
+    // did not happen and the 410 below stands. On SQLite changes is
+    // always 0 or 1, so this path never triggers there.
+    const check = await dbQuery<{ used_by_muse_id: string | null }>(
+      'SELECT used_by_muse_id FROM friend_invitations WHERE id = ?',
+      [invite.id],
+    );
+    if (check[0]?.used_by_muse_id === me.id) {
+      const fs = await dbQuery<{ id: string }>(
+        'SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?',
+        [museA, museB],
+      );
+      claimed = fs.length > 0;
+    }
+  }
+  if (!claimed) return err('Invitation already used or expired', 410);
   return json(
     {
       friendship_id: friendshipId,

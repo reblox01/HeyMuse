@@ -12,14 +12,6 @@ import {
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
-type FriendRequestRow = {
-  id: string;
-  from_muse_id: string;
-  to_muse_id: string;
-  status: string;
-  created_at: number;
-};
-
 export async function POST(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
@@ -63,8 +55,8 @@ export async function POST(req: Request) {
   // The old code updated a declined row back to pending, so an adversarial
   // Muse could re-request forever. Any declined row between the pair, in
   // either direction, refuses a new request with 409.
-  const existing = await dbQuery<FriendRequestRow>(
-    'SELECT * FROM friend_requests WHERE pair_key = ?',
+  const existing = await dbQuery<{ status: string }>(
+    'SELECT status FROM friend_requests WHERE pair_key = ?',
     [pairKey(me.id, toId)],
   );
   for (const row of existing) {
