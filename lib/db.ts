@@ -51,18 +51,34 @@ function getNeon() {
  * string literal, a double-quoted identifier, or a comment is left alone.
  * (No current query has a `?` in a literal, but the translator no longer
  * depends on that staying true.)
+ * L10: the scanner also knows dollar-quoted strings ($tag$...$tag$),
+ * E'...' escape strings (backslash escapes inside), and the JSONB
+ * operators ?| and ?& (operators, not placeholders). A `?` inside any
+ * of those constructs is copied through verbatim.
  */
 function toPostgres(sqlText: string): string {
   let out = '';
   let i = 0;
   let n = 0;
   let inSingle = false;
+  // Inside an E'...' string: a backslash escapes the next char.
+  let inSingleEscape = false;
   let inDouble = false;
   while (i < sqlText.length) {
     const ch = sqlText[i];
     const next = sqlText[i + 1];
     if (inSingle) {
       out += ch;
+      if (inSingleEscape && ch === '\\') {
+        // Backslash escape: consume the next char verbatim.
+        if (i + 1 < sqlText.length) {
+          out += sqlText[i + 1];
+          i += 2;
+        } else {
+          i++;
+        }
+        continue;
+      }
       if (ch === "'") {
         if (next === "'") {
           out += next;
@@ -70,6 +86,7 @@ function toPostgres(sqlText: string): string {
           continue;
         }
         inSingle = false;
+        inSingleEscape = false;
       }
       i++;
       continue;
@@ -105,6 +122,21 @@ function toPostgres(sqlText: string): string {
       }
       continue;
     }
+    // E'...' escape string: an E/e immediately before a quote, not part
+    // of an identifier (the previous char is not a name char, so e.g.
+    // `nameE'...'` is not misread; in valid SQL an escape string only
+    // follows whitespace, punctuation, or an operator).
+    if (
+      (ch === 'E' || ch === 'e') &&
+      next === "'" &&
+      !/[A-Za-z0-9_$]/.test(sqlText[i - 1] ?? '')
+    ) {
+      inSingle = true;
+      inSingleEscape = true;
+      out += ch;
+      i++;
+      continue;
+    }
     if (ch === "'") {
       inSingle = true;
       out += ch;
@@ -117,7 +149,37 @@ function toPostgres(sqlText: string): string {
       i++;
       continue;
     }
+    if (ch === '$') {
+      // Dollar-quoted string: $tag$ ... $tag$, tag may be empty ($$).
+      // A lone $ that does not open a valid tag is just a character.
+      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
+      if (m) {
+        const tag = m[0];
+        out += tag;
+        i += tag.length;
+        // Copy verbatim through the matching close tag (a `?` inside
+        // is data, not a placeholder). Unterminated: copy to the end
+        // and let Postgres report the error.
+        while (i < sqlText.length && !sqlText.startsWith(tag, i)) {
+          out += sqlText[i++];
+        }
+        if (i < sqlText.length) {
+          out += tag;
+          i += tag.length;
+        }
+        continue;
+      }
+      out += ch;
+      i++;
+      continue;
+    }
     if (ch === '?') {
+      // JSONB operators ?| and ?& are operators, not placeholders.
+      if (next === '|' || next === '&') {
+        out += ch + next;
+        i += 2;
+        continue;
+      }
       out += `$${++n}`;
       i++;
       continue;
