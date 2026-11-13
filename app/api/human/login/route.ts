@@ -6,11 +6,15 @@
 // a JSON post returns { human_id, email, csrf_token }.
 //
 // Rate limit (H-01 + L6): 5 FAILED logins per IP per 15 minutes AND
-// 5 FAILED logins per account per 15 minutes. Both buckets are peeked
-// before verifying and recorded only after a failure, so successful
-// logins never consume either. A wrong password for an unknown
-// email costs the same as for a known one, so the endpoint does not
-// leak whether an email is registered (both are 401).
+// 5 FAILED logins per account per 15 minutes. The password is
+// verified FIRST and the buckets are consulted only on the FAILURE
+// path, so a correct password still logs in from a burned IP (or
+// against a burned account budget from a fresh IP) and a success
+// consumes neither bucket. On failure both buckets are peeked, 429
+// if either is exhausted, otherwise the failure is recorded in both
+// and the answer is 401. A wrong password for an unknown email costs
+// the same as for a known one, so the endpoint does not leak whether
+// an email is registered (both are 401).
 
 import { dbQuery, dbRun, ensureSchema } from '@/lib/db';
 import { err, json } from '@/lib/helpers';
@@ -36,12 +40,10 @@ export async function POST(req: Request) {
   await ensureSchema();
   const ip = clientIp(req);
   const ipFailKey = `login-fail:${ip}`;
-  const peek = peekRateLimit(
-    ipFailKey,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
-  );
-  if (!peek.allowed) return rateLimited(peek.retryAfterSec);
+  // R4-1: NO peek before verifying. The old code peeked the per-IP
+  // bucket (and the per-account bucket) before verifyPassword, so a
+  // correct password from a burned IP got 429. The buckets are
+  // consulted only on the failure path, in recordFailure() below.
 
   const read = await readBody(req);
   if (!read.ok) return err(read.error, read.status ?? 400);
@@ -61,15 +63,11 @@ export async function POST(req: Request) {
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);
     return fail('invalid', 'Invalid email or password', 401);
   }
-  // L6: peek the per-account bucket before verifying, so an account
-  // whose failure budget is exhausted is rejected even from a fresh IP.
+  // R4-1: no per-account peek before verifying either. The account
+  // bucket is consulted only after a failed verification, in
+  // recordFailure() below, so a burned account budget cannot lock a
+  // correct password out.
   const acctFailKey = loginFailAccountKey(email);
-  const acctPeek = peekRateLimit(
-    acctFailKey,
-    RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
-    RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
-  );
-  if (!acctPeek.allowed) return rateLimited(acctPeek.retryAfterSec);
   const rows = await dbQuery<HumanRow>('SELECT id, email, password_hash, created_at FROM humans WHERE email = ?', [
     email,
   ]);
@@ -115,9 +113,29 @@ export async function POST(req: Request) {
 }
 
 /** Record one failed login in the per-IP bucket and, when the email
- * parsed, in the per-account bucket too. Returns the first exhausted
+ * parsed, in the per-account bucket too. Peeks BOTH buckets first and
+ * returns the first exhausted one (if any) so the caller can answer
+ * 429 without consuming the other bucket; only when both have budget
+ * is the failure recorded in each. Returns the first exhausted
  * bucket (if any) so the caller can answer 429. */
 async function recordFailure(ipFailKey: string, acctFailKey: string | null) {
+  const ipPeek = peekRateLimit(
+    ipFailKey,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
+  );
+  if (!ipPeek.allowed) return ipPeek;
+  if (acctFailKey) {
+    const acctPeek = peekRateLimit(
+      acctFailKey,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
+    );
+    if (!acctPeek.allowed) return acctPeek;
+  }
+  // Both buckets have budget (the peeks above just proved it, so both
+  // recordings below succeed barring a concurrent failure racing us,
+  // in which case the 429 it returns is still the correct answer).
   const ipRl = checkRateLimit(
     ipFailKey,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
