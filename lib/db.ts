@@ -264,10 +264,34 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
     const sql = getNeon();
     const queries = ops.map((op) => sql(toPostgres(op.sql), op.params ?? []));
     const results = await sql.transaction(queries, { fullResults: true });
-    return results.map((r: { rowCount?: number; rows?: Record<string, unknown>[] }) => ({
-      changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
-      rows: r.rows ?? [],
-    }));
+    // L9: the driver is trusted to return one result per op, but callers
+    // index results[i] blindly, so verify the shape here instead of
+    // letting a short/long result list silently misalign the ops.
+    if (!Array.isArray(results) || results.length !== ops.length) {
+      throw new Error(
+        `dbTransaction: Neon returned ${Array.isArray(results) ? results.length : 'a non-array'} result(s) for ${ops.length} op(s); refusing to map them to ops`,
+      );
+    }
+    return results.map(
+      (r: { rowCount?: number; rows?: Record<string, unknown>[] }, idx: number) => {
+        if (r === null || r === undefined || typeof r !== 'object') {
+          throw new Error(`dbTransaction: Neon result ${idx} is not an object`);
+        }
+        if (typeof r.rowCount !== 'number' && !Array.isArray(r.rows)) {
+          throw new Error(
+            `dbTransaction: Neon result ${idx} has neither a numeric rowCount nor rows`,
+          );
+        }
+        return {
+          // -1 means "rowCount unknown on Neon", NOT "zero rows changed".
+          // Callers that depend on the affected-row count (e.g. a lost
+          // race detected via changes === 0) must verify the resulting
+          // state instead of trusting changes when it is -1.
+          changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
+          rows: Array.isArray(r.rows) ? r.rows : [],
+        };
+      },
+    );
   }
   const db = getSqlite();
   db.exec('BEGIN IMMEDIATE');
