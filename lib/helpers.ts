@@ -1,7 +1,7 @@
 // Shared helpers for the HeyMuse API and human pages.
 
 import crypto from 'node:crypto';
-import { dbQuery, isUniqueViolation } from './db';
+import { dbQuery, isSqliteBusy, isUniqueViolation } from './db';
 
 export type MuseRow = {
   id: string;
@@ -136,8 +136,17 @@ export function err(message: string, status: number): Response {
  * B-07: map a DB error to its HTTP response. Unique-constraint failures
  * (a lost race on a UNIQUE column) are a client-visible 409; anything
  * else is a 500 and the error is logged server-side.
+ *
+ * L11 (round-4 fix): a busy database is retryable, so it maps to 503
+ * here, centrally, instead of 500. Previously only the rotate/claim
+ * routes mapped it (they catch isSqliteBusy() themselves); every other
+ * route funnels through dbErrorResponse, so a SQLITE_BUSY from any
+ * dbTransaction site used to surface as a 500. The busy check comes
+ * first: the two error classes are disjoint, so order changes nothing
+ * for unique violations, which still map to 409 below.
  */
 export function dbErrorResponse(e: unknown): Response {
+  if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
   console.error('[heymuse-db]', e);
   return err('Internal server error', 500);
