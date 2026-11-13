@@ -62,6 +62,8 @@ function getNeon() {
  * an operator is expected next: after a value (identifier, literal,
  * closing bracket) a `?` followed by something that can start a value
  * is the operator; where a value is expected it is a placeholder.
+ * R4-08: a $tag$ is only a dollar-quote start when the previous char
+ * cannot be part of an identifier, so foo$tag$bar stays one identifier.
  */
 function toPostgres(sqlText: string): string {
   let out = '';
@@ -187,7 +189,12 @@ function toPostgres(sqlText: string): string {
     if (ch === '$') {
       // Dollar-quoted string: $tag$ ... $tag$, tag may be empty ($$).
       // A lone $ that does not open a valid tag is just a character.
-      const m = /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
+      // R4-08: only a dollar-quote start when the previous char cannot
+      // be part of an identifier, so foo$tag$bar stays one identifier
+      // instead of being misread as foo + a $tag$... string.
+      const m =
+        !/[A-Za-z0-9_$]/.test(sqlText[i - 1] ?? '') &&
+        /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
       if (m) {
         const tag = m[0];
         out += tag;
@@ -242,9 +249,10 @@ function toPostgres(sqlText: string): string {
     if (/[A-Za-z_]/.test(ch)) {
       // Identifier or keyword: scan the whole word so a keyword check
       // sees `SELECT`, not `S`, and a following `?` is judged against
-      // the finished token.
+      // the finished token. `$` is a name char, so foo$tag$bar scans
+      // as one identifier and never reaches the dollar-quote branch.
       let j = i;
-      while (j < sqlText.length && /[A-Za-z0-9_]/.test(sqlText[j])) j++;
+      while (j < sqlText.length && /[A-Za-z0-9_$]/.test(sqlText[j])) j++;
       const word = sqlText.slice(i, j);
       out += word;
       expectValue = VALUE_KEYWORDS.has(word.toUpperCase());
