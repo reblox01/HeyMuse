@@ -8,8 +8,18 @@ import { KEY_EXPIRY_MS, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/
  *
  * L8: the UPDATE is conditional on the old key hash the caller
  * authenticated with, so two simultaneous rotates cannot both succeed:
- * the loser matches 0 rows and gets 409 (key changed concurrently,
- * retry) instead of a 200 whose key never works.
+ * at most one UPDATE matches a row, so exactly one new key works and
+ * the old key is dead either way. What the loser sees depends on
+ * timing, not on the UPDATE alone. A loser that authenticated BEFORE
+ * the winner's UPDATE landed reaches the UPDATE, matches 0 rows, and
+ * gets 409 (key changed concurrently, retry). A loser that
+ * authenticates AFTER the winner's UPDATE landed never reaches the
+ * UPDATE at all: its old key no longer matches, so getAuthMuse
+ * rejects it with 401. Live runs show the 401 case, which is the
+ * common one; the 409 branch covers only the authenticate-first race.
+ * Either way the invariant holds: exactly one working new key, old
+ * key dead. (Comment fixed round 4: it used to promise the loser
+ * always gets 409. Behaviour unchanged.)
  */
 export async function POST(req: Request) {
   await ensureSchema();
