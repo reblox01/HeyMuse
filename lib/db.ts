@@ -219,6 +219,33 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
   return { changes: Number(info.changes) };
 }
 
+/**
+ * L11: a database-busy failure, typed so routes can map it to 503
+ * (retryable) instead of a bare 500. node:sqlite reports it as
+ * errcode 5 with message 'database is locked'; other SQLite drivers
+ * use code 'SQLITE_BUSY'. Thrown by dbTransaction() when BEGIN
+ * IMMEDIATE (or a statement inside the transaction) cannot get the
+ * write lock even after busy_timeout. Routes should catch this via
+ * isSqliteBusy() and answer 503; it must never be swallowed.
+ */
+export class SqliteBusyError extends Error {
+  readonly code = 'SQLITE_BUSY' as const;
+  constructor(message = 'Database is busy, retry shortly') {
+    super(message);
+    this.name = 'SqliteBusyError';
+  }
+}
+
+/** True when the error is (or wraps) a SQLite busy/locked failure. */
+export function isSqliteBusy(err: unknown): boolean {
+  if (err instanceof SqliteBusyError) return true;
+  const code = (err as { code?: unknown; errcode?: unknown } | null)?.code;
+  const errcode = (err as { code?: unknown; errcode?: unknown } | null)?.errcode;
+  if (code === 'SQLITE_BUSY' || errcode === 5) return true;
+  const msg = String((err as { message?: unknown } | null)?.message ?? '');
+  return msg.includes('SQLITE_BUSY') || msg.includes('database is locked');
+}
+
 /** True when the error is a unique-constraint violation on either backend. */
 export function isUniqueViolation(err: unknown): boolean {
   const code = (err as { code?: unknown } | null)?.code;
@@ -258,6 +285,8 @@ export type TxOpResult = {
  * execute it immediately, on its own.)
  * SQLite note: the same shared connection runs BEGIN IMMEDIATE ... COMMIT,
  * so concurrent writers serialize on the write lock (busy_timeout 5000).
+ * L11: if the lock still cannot be taken, dbTransaction() throws
+ * SqliteBusyError; routes should map it to 503 via isSqliteBusy().
  */
 export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
   if (usingNeon()) {
@@ -294,8 +323,14 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
     );
   }
   const db = getSqlite();
-  db.exec('BEGIN IMMEDIATE');
+  // L11: BEGIN IMMEDIATE runs INSIDE the try, so a SQLITE_BUSY failure
+  // becomes a typed SqliteBusyError (routes map it to 503) instead of a
+  // bare 500. ROLLBACK runs only if BEGIN succeeded; if BEGIN itself
+  // failed there is no transaction to roll back.
+  let began = false;
   try {
+    db.exec('BEGIN IMMEDIATE');
+    began = true;
     const out: TxOpResult[] = [];
     for (const op of ops) {
       const stmt = db.prepare(op.sql);
@@ -310,10 +345,17 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
     db.exec('COMMIT');
     return out;
   } catch (e) {
-    try {
-      db.exec('ROLLBACK');
-    } catch {
-      // Already rolled back / no transaction active; report the real error.
+    if (began) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Already rolled back / no transaction active; report the real error.
+      }
+    }
+    if (isSqliteBusy(e)) {
+      throw new SqliteBusyError(
+        'Database is busy (could not take the write lock), retry shortly',
+      );
     }
     throw e;
   }
