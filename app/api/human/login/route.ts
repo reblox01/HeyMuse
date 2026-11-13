@@ -17,6 +17,7 @@ import { err, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
   createSession,
+  DUMMY_PASSWORD_HASH,
   formErrorRedirect,
   isValidPassword,
   normalizeEmail,
@@ -71,7 +72,13 @@ export async function POST(req: Request) {
     email,
   ]);
   const human = rows[0] ?? null;
-  const ok = human ? await verifyPassword(fields.password as string, human.password_hash) : false;
+  // M1: always run scrypt, even for an unknown email, so the timing
+  // does not reveal whether the email is registered. The dummy hash
+  // can never verify, so the result is discarded and the 401 below
+  // is identical either way.
+  const ok = human
+    ? await verifyPassword(fields.password as string, human.password_hash)
+    : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH);
   if (!ok) {
     const rl = await recordFailure(ipFailKey, acctFailKey);
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);

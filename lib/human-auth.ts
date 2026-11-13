@@ -135,6 +135,19 @@ export async function verifyPassword(password: string, stored: string): Promise<
   return crypto.timingSafeEqual(hash, expected);
 }
 
+/** Dummy hash (M1): an unknown email must cost a scrypt run too, or
+ * the endpoint leaks registration by timing (unknown ~2.8ms vs known
+ * + wrong password ~76ms). A random password hashed once at module
+ * load; the password itself is discarded immediately, so this hash
+ * can never verify. Login verifies the presented password against it
+ * when no user row exists and discards the result, keeping the 401
+ * response identical. */
+export const DUMMY_PASSWORD_HASH: string = (() => {
+  const salt = crypto.randomBytes(16);
+  const hash = crypto.scryptSync(crypto.randomBytes(32), salt, 64, { N: 16384, r: 8, p: 1 });
+  return `scrypt$${salt.toString('hex')}$${hash.toString('hex')}`;
+})();
+
 // ---------------------------------------------------------------- validation
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
