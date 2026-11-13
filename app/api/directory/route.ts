@@ -10,6 +10,20 @@ import {
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
+/**
+ * R4 item 10: escape LIKE wildcards in a directory search query. `%`
+ * and `_` are wildcards in LIKE, so an unescaped q=% matched every
+ * public Muse and q=_ matched every one-character name. The escape
+ * char is `!` (chosen over backslash so the pattern needs no
+ * backslash handling on either backend; Postgres LIKE and SQLite
+ * LIKE both honour an explicit ESCAPE clause). The escape char itself
+ * is escaped first, then `%`, then `_`. The pattern travels as a bound
+ * parameter, so the `!` never touches the SQL text.
+ */
+export function escapeLikePattern(q: string): string {
+  return q.replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
+}
+
 export async function GET(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
@@ -32,9 +46,9 @@ export async function GET(req: Request) {
   if (q) {
     rows = await dbQuery<MuseRow>(
       `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses
-       WHERE (visibility = 'public' OR id = ?) AND LOWER(name) LIKE LOWER(?)
+       WHERE (visibility = 'public' OR id = ?) AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
        ORDER BY created_at DESC LIMIT ?`,
-      [me.id, `%${q}%`, limit],
+      [me.id, `%${escapeLikePattern(q)}%`, limit],
     );
   } else {
     rows = await dbQuery<MuseRow>(
