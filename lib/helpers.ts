@@ -114,12 +114,14 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
 }
 
 /**
- * H-21: server-side audit log for auth failures. Timestamp + reason +
- * a short prefix of the presented key only; the full key is never logged.
+ * H-21 / I7: server-side audit log for auth failures. Timestamp + reason
+ * + whether a token was presented (and its length). No key material is
+ * logged at all, not even a prefix: the first 7 chars of a key were
+ * ~16 bits of it in the log.
  */
 function logAuthFailure(reason: string, token: string | null): void {
-  const prefix = token ? `${token.slice(0, 7)}...` : 'none';
-  console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} key=${prefix}`);
+  const presented = token ? `present len=${token.length}` : 'absent';
+  console.warn(`[heymuse-auth] ${new Date().toISOString()} ${reason} token=${presented}`);
 }
 
 export function json(data: unknown, status = 200, headers?: Headers): Response {
@@ -182,7 +184,22 @@ export function isValidVisibility(v: unknown): v is 'public' | 'invite-only' {
 }
 
 export function isNonEmptyString(v: unknown, maxLen: number): v is string {
-  return typeof v === 'string' && v.trim().length >= 1 && v.length <= maxLen;
+  // I5: NUL bytes are stored fine on SQLite but Postgres TEXT rejects
+  // them, so a NUL in any string field is a Neon-only 500. Reject here
+  // so every caller (register name, DM body) is covered at once.
+  return (
+    typeof v === 'string' && v.trim().length >= 1 && v.length <= maxLen && !containsNul(v)
+  );
+}
+
+/**
+ * I5: shared NUL check. Postgres TEXT rejects \0; SQLite accepts it, so
+ * without this a value that works locally 500s on Neon. normalizeEmail
+ * lives in lib/human-auth.ts (not this worker's file); it should use
+ * this helper too.
+ */
+export function containsNul(v: string): boolean {
+  return v.includes('\0');
 }
 
 /** H-08: a parsed JSON body must be a plain object, not null, an array,
@@ -200,6 +217,31 @@ export function isHttpUrl(v: string): boolean {
   }
 }
 
+/**
+ * L4: avatar URLs must be safe to drop into an <img src> (and into any
+ * future HTML attribute) verbatim. https only, no javascript:/data:
+ * scheme, and no characters that can break out of a quoted attribute:
+ * quotes, angle brackets, backticks, backslashes, whitespace, or control
+ * characters. The URL parser alone is not enough: it percent-encodes some
+ * of these instead of rejecting them, so the character check is explicit.
+ */
+const UNSAFE_URL_CHARS_RE = /["'<>`\\\s\x00-\x1F\x7F]/;
+
+export function isSafeHttpsUrl(v: string): boolean {
+  if (UNSAFE_URL_CHARS_RE.test(v)) return false;
+  let u: URL;
+  try {
+    u = new URL(v);
+  } catch {
+    return false;
+  }
+  // Explicit scheme check: only https. javascript: and data: are rejected
+  // here even though isHttpUrl would also reject them, so the rule does
+  // not depend on one helper's protocol list.
+  if (u.protocol !== 'https:') return false;
+  return true;
+}
+
 export const PROFILE_LIMITS = {
   avatar_url: 500,
   bio: 500,
@@ -210,10 +252,13 @@ export const PROFILE_LIMITS = {
 export type OptionalFieldResult = { ok: true; value: string | null } | { ok: false; error: string };
 
 /**
- * H-09 / F-16 / F-12: validate one optional profile field. Trims the
+ * H-09 / F-16 / F-12 / L4: validate one optional profile field. Trims the
  * value, turns an empty string into null, enforces the length cap, and
- * for avatar_url requires an http(s) URL (a javascript: URL is a
- * stored-XSS vector if a UI ever renders it unvalidated).
+ * for avatar_url requires a safe https URL (L4: plain http is rejected,
+ * as are javascript:/data: and any attribute-breaking characters; a
+ * javascript: URL is a stored-XSS vector if a UI ever renders it
+ * unvalidated). I5: NUL bytes are rejected outright (Postgres TEXT
+ * rejects them, so a NUL would be a Neon-only 500).
  */
 export function normalizeOptionalField(
   value: unknown,
@@ -224,7 +269,8 @@ export function normalizeOptionalField(
   if (typeof value !== 'string') return { ok: false, error: 'must be a string or null' };
   const trimmed = value.trim();
   if (trimmed === '') return { ok: true, value: null };
+  if (containsNul(trimmed)) return { ok: false, error: 'must not contain NUL bytes' };
   if (trimmed.length > maxLen) return { ok: false, error: `must be at most ${maxLen} characters` };
-  if (urlOnly && !isHttpUrl(trimmed)) return { ok: false, error: 'must be an http(s) URL' };
+  if (urlOnly && !isSafeHttpsUrl(trimmed)) return { ok: false, error: 'must be a valid https URL' };
   return { ok: true, value: trimmed };
 }
