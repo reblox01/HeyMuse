@@ -31,7 +31,7 @@
 
 import crypto from 'node:crypto';
 import { dbQuery, dbRun, ensureSchema } from './db';
-import { hashApiKey, newId } from './helpers';
+import { containsNul, hashApiKey, newId } from './helpers';
 
 /** Current scrypt cost (L7): N=2^17, r=8, p=1. The old N=16384 was
  * about 5x below the OWASP floor. */
@@ -225,6 +225,10 @@ const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 export function normalizeEmail(v: unknown): string | null {
   if (typeof v !== 'string') return null;
+  // I5: Postgres TEXT rejects NUL bytes while SQLite accepts them, so
+  // a NUL in an email would work locally and 500 on Neon. Reject here
+  // (containsNul lives in lib/helpers.ts, group B's I5 helper).
+  if (containsNul(v)) return null;
   const email = v.trim().toLowerCase();
   if (email.length < 3 || email.length > 254) return null;
   if (!EMAIL_RE.test(email)) return null;
