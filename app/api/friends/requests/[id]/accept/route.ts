@@ -66,6 +66,9 @@ export async function POST(
     `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,
     [fr.from_muse_id],
   );
+  // Defensive only: no delete path exists, so the requesting Muse row
+  // cannot be missing unless a Muse were deleted by hand.
+  if (!friendRows[0]) return err('Friend request not found', 404);
   const friend = publicMuse(friendRows[0]);
   return json({
     request_id: fr.id,
