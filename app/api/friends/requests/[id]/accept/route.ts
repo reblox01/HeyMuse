@@ -37,8 +37,10 @@ export async function POST(
   // which is portable across SQLite and Postgres. Still needs a live
   // Neon test (no DATABASE_URL available); the SQLite behaviour is
   // verified by the coordinator's suite.
-  // changes !== 1 on the UPDATE means another accept won the race (0)
-  // or the rowCount is unknown (-1 on Neon); either way, 409.
+  // changes === 0 on the UPDATE means another accept won the race,
+  // so 409. changes === -1 means the rowCount is unknown (Neon):
+  // verify with a follow-up read (R3-03) instead of failing, since a
+  // successful accept could otherwise get a false 409.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();
@@ -60,7 +62,26 @@ export async function POST(
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[0].changes !== 1) return err('Friend request already decided', 409);
+  let accepted = results[0].changes === 1;
+  if (!accepted && results[0].changes === -1) {
+    // Neon reports an unknown rowCount (-1): verify with a follow-up
+    // read. The accept succeeded only if the request is accepted AND
+    // the friendship row exists; otherwise the 409 below stands. On
+    // SQLite changes is always 0 or 1, so this path never triggers
+    // there.
+    const check = await dbQuery<{ status: string }>(
+      'SELECT status FROM friend_requests WHERE id = ?',
+      [id],
+    );
+    if (check[0]?.status === 'accepted') {
+      const fs = await dbQuery<{ id: string }>(
+        'SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?',
+        [museA, museB],
+      );
+      accepted = fs.length > 0;
+    }
+  }
+  if (!accepted) return err('Friend request already decided', 409);
 
   const friendRows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,

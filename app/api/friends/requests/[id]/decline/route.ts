@@ -19,12 +19,24 @@ export async function POST(
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
   // Conditional update (round-2 adjacent fix): a concurrent accept
   // between the read above and this write must not be overwritten by
-  // a decline. changes !== 1 means the request was decided in between
-  // (0) or the rowCount is unknown (-1 on Neon); either way, 409.
+  // a decline. changes === 0 means the request was decided in
+  // between, so 409. changes === -1 means the rowCount is unknown
+  // (Neon): verify with a follow-up read (R3-03) instead of failing,
+  // since a successful decline could otherwise get a false 409.
   const { changes } = await dbRun(
     `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
     [id],
   );
-  if (changes !== 1) return err('Friend request already decided', 409);
+  let declined = changes === 1;
+  if (!declined && changes === -1) {
+    // On SQLite changes is always 0 or 1, so this path only triggers
+    // on Neon.
+    const check = await dbQuery<{ status: string }>(
+      'SELECT status FROM friend_requests WHERE id = ?',
+      [id],
+    );
+    declined = check[0]?.status === 'declined';
+  }
+  if (!declined) return err('Friend request already decided', 409);
   return json({ request_id: fr.id, status: 'declined' });
 }
