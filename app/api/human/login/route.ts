@@ -29,6 +29,7 @@ import {
   normalizeEmail,
   presentedCsrf,
   safeNext,
+  ScryptBusyError,
   sessionCookieHeader,
   validAnonCsrf,
   verifyPassword,
@@ -76,9 +77,19 @@ export async function POST(req: Request) {
   // does not reveal whether the email is registered. The dummy hash
   // can never verify, so the result is discarded and the 401 below
   // is identical either way.
-  const ok = human
-    ? await verifyPassword(fields.password as string, human.password_hash)
-    : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH);
+  // NEW-A2: the scrypt semaphore (lib/human-auth.ts) answers a cheap
+  // 429 when a flood has filled every slot and the queue; the login
+  // still never rejects a correct password on a burned failure
+  // budget, this 429 only means "too many verifications at once".
+  let ok: boolean;
+  try {
+    ok = human
+      ? await verifyPassword(fields.password as string, human.password_hash)
+      : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH);
+  } catch (e) {
+    if (e instanceof ScryptBusyError) return rateLimited(1);
+    throw e;
+  }
   if (!ok) {
     const rl = await recordFailure(ipFailKey, acctFailKey);
     if (!rl.allowed) return rateLimited(rl.retryAfterSec);
@@ -117,7 +128,20 @@ export async function POST(req: Request) {
  * returns the first exhausted one (if any) so the caller can answer
  * 429 without consuming the other bucket; only when both have budget
  * is the failure recorded in each. Returns the first exhausted
- * bucket (if any) so the caller can answer 429. */
+ * bucket (if any) so the caller can answer 429.
+ *
+ * R5 item 5 (latent cross-bucket race): the "IP check succeeds but
+ * the account one fails on a race, so the IP budget was already
+ * consumed for a request answered 429" case cannot happen with the
+ * current store. This whole function contains no await: peek, peek,
+ * record, record run as one synchronous block, so no other request
+ * can interleave between the peeks and the recordings while the
+ * buckets live in the in-process Map in lib/rate-limit.ts. The
+ * residual is for a future shared store (Redis/DB): if the buckets
+ * ever move to an async backend, peek-then-record must become one
+ * atomic operation (a Lua script or a transaction) or the race
+ * returns. Do not "fix" this by adding locking here; there is
+ * nothing to lock while the store is synchronous. */
 async function recordFailure(ipFailKey: string, acctFailKey: string | null) {
   const ipPeek = peekRateLimit(
     ipFailKey,
@@ -133,9 +157,9 @@ async function recordFailure(ipFailKey: string, acctFailKey: string | null) {
     );
     if (!acctPeek.allowed) return acctPeek;
   }
-  // Both buckets have budget (the peeks above just proved it, so both
-  // recordings below succeed barring a concurrent failure racing us,
-  // in which case the 429 it returns is still the correct answer).
+  // Both buckets have budget: the peeks above just proved it, and no
+  // other request can interleave before the recordings below (this
+  // function has no await; see the doc comment above).
   const ipRl = checkRateLimit(
     ipFailKey,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
