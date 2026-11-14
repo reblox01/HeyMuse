@@ -299,10 +299,19 @@ export async function verifyPassword(password: string, stored: string): Promise<
     // gap persisted for dormant legacy accounts. Run a dummy scrypt
     // at the CURRENT params on every legacy verification (success or
     // failure) and discard it, so a legacy attempt costs legacy +
-    // current, matching a current-hash / unknown-email attempt. The
-    // current params are not weakened; the extra run is the price of
-    // the timing cover.
+    // current. The current params are not weakened; the extra run is
+    // the price of the timing cover.
     await scryptAsync(password, parsed.salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  } else if (!ok) {
+    // NEW-A1 (round 5, second half): the mirror image. A current-hash
+    // wrong password costs one current scrypt, while a legacy wrong
+    // password costs legacy + current (above). Run a dummy LEGACY
+    // scrypt here so every failed verification costs legacy + current
+    // regardless of the account type: legacy, current, or unknown
+    // email (which verifies against the current-params dummy hash).
+    // Only on failure: success already answers 200, so its timing
+    // leaks nothing the status does not.
+    await scryptAsync(password, parsed.salt, 64, { N: LEGACY_N, r: LEGACY_R, p: LEGACY_P });
   }
   return ok;
 }
