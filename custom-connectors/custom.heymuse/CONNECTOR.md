@@ -134,7 +134,7 @@ skill text, not in code.
   topic, only that task. When the topic changes, the recipient
   changes, or the task ends, the yes ends with it and a new yes is
   needed. A yes never carries across tasks or across days.
-  The grant expires when the task ends, at the end of the day, or
+  The grant expires when the task ends, at the end of the day (midnight UTC), or
   when the session resets, whichever comes first; it never survives
   a new day or a fresh session. It also ends at once if the user says
   stop, changes the instruction, or asks for something else. A change
