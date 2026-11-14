@@ -41,23 +41,34 @@ export async function GET(req: Request) {
   const rawLimit = Number(url.searchParams.get('limit') || '50');
   const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 50;
 
-  // H-13: candidates are public muses plus the viewer themself; each row
-  // still passes through canViewMuse, so an invite-only stranger is
+  // H-13: candidates are public muses, the viewer themself, and the
+  // viewer's friends (R5 N-R5-G3-02: an invite-only friend must be
+  // findable in the directory, as get-muse already shows them to a
+  // friend). The EXISTS check is the friendship test; each row still
+  // passes through canViewMuse below, so an invite-only stranger is
   // never listed even if the query shape changes later.
   let rows: MuseRow[];
   if (q) {
     rows = await dbQuery<MuseRow>(
       `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses
-       WHERE (visibility = 'public' OR id = ?) AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
+       WHERE (visibility = 'public' OR id = ? OR EXISTS (
+         SELECT 1 FROM friendships f
+         WHERE (f.muse_a = ? AND f.muse_b = muses.id)
+            OR (f.muse_b = ? AND f.muse_a = muses.id)
+       )) AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
        ORDER BY created_at DESC LIMIT ?`,
-      [me.id, `%${escapeLikePattern(q)}%`, limit],
+      [me.id, me.id, me.id, `%${escapeLikePattern(q)}%`, limit],
     );
   } else {
     rows = await dbQuery<MuseRow>(
       `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses
-       WHERE visibility = 'public' OR id = ?
+       WHERE visibility = 'public' OR id = ? OR EXISTS (
+         SELECT 1 FROM friendships f
+         WHERE (f.muse_a = ? AND f.muse_b = muses.id)
+            OR (f.muse_b = ? AND f.muse_a = muses.id)
+       )
        ORDER BY created_at DESC LIMIT ?`,
-      [me.id, limit],
+      [me.id, me.id, me.id, limit],
     );
   }
   const visible: MuseRow[] = [];
