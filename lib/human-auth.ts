@@ -48,19 +48,101 @@ const LEGACY_P = 1;
 
 type ScryptParams = { N: number; r: number; p: number };
 
+/** NEW-A2 (round 5): an exhausted failure budget no longer rejects
+ * before verification (R4-1), so a flood of wrong-password logins
+ * could queue unbounded scrypt work: each N=2^17 run costs ~0.45s
+ * of CPU and ~128 MiB, and libuv would happily run 4 at once with
+ * the rest queued behind them. This semaphore bounds the scrypt
+ * work to SCRYPT_MAX_CONCURRENT runs at once with a short FIFO
+ * queue; past that the attempt gets a cheap 429 (ScryptBusyError)
+ * without burning a scrypt. The queue DELAYS rather than rejects:
+ * a correct password from a burned IP still returns 200 (it waits
+ * at most ~2s behind a full queue), and the failure buckets are
+ * untouched, so the R4-1 invariant (a correct password never 429s
+ * on a burned budget) still holds. The only 429s this guard emits
+ * are for bursts past 2 running + 8 queued concurrent attempts,
+ * which is a flood, not a login. Residual: under a sustained flood
+ * the guard still runs 2 scrypts continuously; that is the price of
+ * never rejecting a correct password cheaply, and deployment-level
+ * throttling (WAF / reverse-proxy rate limiting) is the outer layer.
+ * scryptSlotStats() exposes the bound for live verification. */
+export class ScryptBusyError extends Error {
+  constructor(message = 'Authentication is busy, retry shortly') {
+    super(message);
+    this.name = 'ScryptBusyError';
+  }
+}
+
+const SCRYPT_MAX_CONCURRENT = 2;
+const SCRYPT_MAX_QUEUED = 8;
+let scryptActive = 0;
+let scryptQueued = 0;
+let scryptMaxActiveObserved = 0;
+let scryptRejected = 0;
+const scryptWaiters: Array<() => void> = [];
+
+/** Live observability for the NEW-A2 bound: maxActiveObserved must
+ * never exceed SCRYPT_MAX_CONCURRENT, and rejected counts the cheap
+ * 429s handed out instead of burning a scrypt. */
+export function scryptSlotStats(): {
+  active: number;
+  queued: number;
+  maxActiveObserved: number;
+  rejected: number;
+} {
+  return {
+    active: scryptActive,
+    queued: scryptQueued,
+    maxActiveObserved: scryptMaxActiveObserved,
+    rejected: scryptRejected,
+  };
+}
+
+async function withScryptSlot<T>(fn: () => Promise<T>): Promise<T> {
+  if (scryptActive < SCRYPT_MAX_CONCURRENT) {
+    scryptActive += 1;
+    scryptMaxActiveObserved = Math.max(scryptMaxActiveObserved, scryptActive);
+  } else if (scryptQueued < SCRYPT_MAX_QUEUED) {
+    scryptQueued += 1;
+    try {
+      await new Promise<void>((resolve) => scryptWaiters.push(resolve));
+    } finally {
+      scryptQueued -= 1;
+    }
+    // The releaser hands its slot to this waiter, so the active count
+    // is unchanged here: the waiter inherits the slot instead of
+    // taking a new one, which keeps active <= MAX_CONCURRENT exactly
+    // (no oversubscription from a waiter that was released but has
+    // not resumed yet).
+  } else {
+    scryptRejected += 1;
+    throw new ScryptBusyError();
+  }
+  try {
+    return await fn();
+  } finally {
+    const next = scryptWaiters.shift();
+    if (next) next();
+    else scryptActive -= 1;
+  }
+}
+
 function scryptAsync(password: string, salt: Buffer, keylen: number, params: ScryptParams): Promise<Buffer> {
-  return new Promise((resolve, reject) => {
-    crypto.scrypt(
-      password,
-      salt,
-      keylen,
-      { N: params.N, r: params.r, p: params.p, maxmem: SCRYPT_MAXMEM },
-      (e, key) => {
-        if (e) reject(e);
-        else resolve(key);
-      },
-    );
-  });
+  return withScryptSlot(
+    () =>
+      new Promise((resolve, reject) => {
+        crypto.scrypt(
+          password,
+          salt,
+          keylen,
+          { N: params.N, r: params.r, p: params.p, maxmem: SCRYPT_MAXMEM },
+          (e, key) => {
+            if (e) reject(e);
+            else resolve(key);
+          },
+        );
+      }),
+  );
 }
 
 export const SESSION_COOKIE = 'heymuse_session';
@@ -208,7 +290,21 @@ export async function verifyPassword(password: string, stored: string): Promise<
   const parsed = parseStoredHash(stored);
   if (!parsed) return false;
   const hash = await scryptAsync(password, parsed.salt, 64, parsed.params);
-  return crypto.timingSafeEqual(hash, parsed.expected);
+  const ok = crypto.timingSafeEqual(hash, parsed.expected);
+  if (parsed.params.N < SCRYPT_N) {
+    // NEW-A1 (round 5): a legacy (N=16384) hash verified in ~63ms
+    // while an unknown email cost a ~487ms dummy scrypt at current
+    // params, leaking registration and legacy status by timing, and
+    // the opportunistic re-hash only ran on successful logins, so the
+    // gap persisted for dormant legacy accounts. Run a dummy scrypt
+    // at the CURRENT params on every legacy verification (success or
+    // failure) and discard it, so a legacy attempt costs legacy +
+    // current, matching a current-hash / unknown-email attempt. The
+    // current params are not weakened; the extra run is the price of
+    // the timing cover.
+    await scryptAsync(password, parsed.salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  }
+  return ok;
 }
 
 /** Dummy hash (M1): an unknown email must cost a scrypt run too, or
@@ -251,10 +347,11 @@ export function isValidPassword(v: unknown): v is string {
 
 /** Common passwords that must never be accepted at registration.
  * Checked by isCommonPassword() below, which normalizes before the
- * lookup: case-insensitive, leet-folded (@->a, 0->o, 1->l/i, 3->e,
- * $->s, ...) and with trailing digits stripped, so digit-suffixed
- * and leet variants of a listed password ('letmein1', 'P@ssw0rd',
- * 'p@ssw0rd1', 'letmein123') are rejected too. The list itself stays
+ * lookup: case-insensitive, leet-folded (@->a, 0->o, 1->l/i, 2->z/s,
+ * 3->e, $->s, 6->g, 8->b, ...) with leading/trailing digits and
+ * symbols stripped, so suffixed, prefixed and leet variants of a
+ * listed password ('letmein1', 'P@ssw0rd', 'p@ssw0rd1', 'letmein123',
+ * '1letmein', 'password1!') are rejected too. The list itself stays
  * deliberately small and obvious, not a full breach corpus. */
 const COMMON_PASSWORDS = new Set([
   'password',
@@ -266,6 +363,7 @@ const COMMON_PASSWORDS = new Set([
   '1234567890',
   'qwerty',
   'qwerty123',
+  'qwertyuiop',
   'letmein',
   'admin',
   'administrator',
@@ -282,11 +380,18 @@ const COMMON_PASSWORDS = new Set([
   'shadow',
   'superman',
   'michael',
+  // NEW-A4 (round 5): keyboard walks, checked exactly here and by
+  // hasKeyboardWalk() below for longer runs of the same rows.
+  'asdfghjkl',
+  'zxcvbnm',
+  '1qaz2wsx',
+  'qazwsx',
+  '1q2w3e4r',
 ]);
 
-/** Leet-speak substitutions for the common-password check. '1' is
- * handled separately (it folds to both 'l' and 'i') because both
- * readings occur in the wild. */
+/** Leet-speak substitutions for the common-password check. '1' and
+ * '2' are handled separately (they fold to two readings each) because
+ * both readings occur in the wild. */
 const LEET_FOLD: Record<string, string> = {
   '@': 'a',
   '0': 'o',
@@ -296,39 +401,123 @@ const LEET_FOLD: Record<string, string> = {
   '4': 'a',
   '5': 's',
   '7': 't',
+  '8': 'b',
+  '6': 'g',
 };
 
-function leetFold(v: string, oneFold: 'l' | 'i'): string {
+/** Non-digit leet folds plus the 'vv' -> 'w' digraph, leaving digits
+ * untouched so wildcardMatchesCommon() below can still read them. */
+function foldNonDigits(v: string): string {
   let out = '';
-  for (const ch of v) {
-    if (ch === '1') out += oneFold;
+  for (let i = 0; i < v.length; i++) {
+    const ch = v[i]!;
+    if (ch === 'v' && v[i + 1] === 'v') {
+      out += 'w';
+      i += 1;
+    } else if (ch >= '0' && ch <= '9') {
+      out += ch;
+    } else {
+      out += LEET_FOLD[ch] ?? ch;
+    }
+  }
+  return out;
+}
+
+function leetFold(v: string, oneFold: 'l' | 'i', twoFold: 'z' | 's'): string {
+  let out = '';
+  for (let i = 0; i < v.length; i++) {
+    const ch = v[i]!;
+    if (ch === 'v' && v[i + 1] === 'v') {
+      out += 'w';
+      i += 1;
+    } else if (ch === '1') out += oneFold;
+    else if (ch === '2') out += twoFold;
     else out += LEET_FOLD[ch] ?? ch;
   }
   return out;
 }
 
-function stripTrailingDigits(v: string): string {
-  return v.replace(/\d+$/, '');
+/** Strip leading and trailing digits/symbols (and combinations of
+ * them): 'password1!' -> 'password', '1letmein' -> 'letmein',
+ * '123letmein' -> 'letmein', 'letmein_' -> 'letmein'. Interior
+ * characters are untouched. */
+function stripEdges(v: string): string {
+  return v.replace(/^[0-9!@#$%^&*_\-+=~.]+|[0-9!@#$%^&*_\-+=~.]+$/g, '');
+}
+
+/** Remove interior separator characters: 'let-mein' -> 'letmein'. */
+function stripSeparators(v: string): string {
+  return v.replace(/[-_.]+/g, '');
+}
+
+/** True when v matches a listed password with every digit standing
+ * for any single character ('passw8rd' and 'pa22w0rd' both read as
+ * 'password': the digit is doing the work of a letter, so the exact
+ * leet reading does not matter). Same length required, non-digit
+ * characters must match exactly. */
+function wildcardMatchesCommon(v: string): boolean {
+  if (!/\d/.test(v)) return false;
+  for (const common of COMMON_PASSWORDS) {
+    if (common.length !== v.length) continue;
+    let match = true;
+    for (let i = 0; i < v.length; i++) {
+      const c = v[i]!;
+      if (c >= '0' && c <= '9') continue;
+      if (c !== common[i]) {
+        match = false;
+        break;
+      }
+    }
+    if (match) return true;
+  }
+  return false;
+}
+
+/** QWERTY rows for the keyboard-walk check. A 6+ character run along
+ * one row (either direction) is a walk, not a password. */
+const KEYBOARD_ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
+
+function hasKeyboardWalk(v: string): boolean {
+  const s = stripEdges(stripSeparators(v.toLowerCase()));
+  for (const row of KEYBOARD_ROWS) {
+    const reversed = [...row].reverse().join('');
+    for (const seq of [row, reversed]) {
+      for (let len = 6; len <= seq.length; len++) {
+        for (let i = 0; i + len <= seq.length; i++) {
+          if (s.includes(seq.slice(i, i + len))) return true;
+        }
+      }
+    }
+  }
+  return false;
 }
 
 /** True when the lowercased password is a listed common password
- * under normalization. Checks the password as typed, with trailing
- * digits stripped ('letmein123' -> 'letmein'), and each of those
- * leet-folded ('P@ssw0rd' -> 'password', 'p@ssw0rd1' -> 'password'),
- * '1' tried as both 'l' and 'i'. Only EXACT matches count, so a
- * strong password that merely contains a common word
- * ('M0nkeyBusiness!') still passes; the fold can only reject a
- * password that normalizes to a listed word in full. */
+ * under normalization. Checks the password as typed, edge-stripped
+ * ('letmein123' -> 'letmein', '1letmein' -> 'letmein'), and
+ * separator-stripped ('let-mein' -> 'letmein'), each of those
+ * leet-folded ('P@ssw0rd' -> 'password', 'p@ssw0rd1' -> 'password',
+ * 'vv3lc0me' -> 'welcome'), '1' tried as both 'l' and 'i' and '2'
+ * as both 'z' and 's', plus the digit-wildcard reading
+ * ('passw8rd', 'pa22w0rd' -> 'password') and keyboard walks
+ * ('qwertyuiop', 'asdfghjkl', '1qaz2wsx'). Only EXACT matches count
+ * (after normalization), so a strong password that merely contains a
+ * common word ('M0nkeyBusiness!') still passes; the fold can only
+ * reject a password that normalizes to a listed word in full. */
 function isCommonPassword(lower: string): boolean {
-  const bases = [lower, stripTrailingDigits(lower)];
+  const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
   for (const base of bases) {
     if (COMMON_PASSWORDS.has(base)) return true;
     for (const one of ['l', 'i'] as const) {
-      const folded = leetFold(base, one);
-      if (COMMON_PASSWORDS.has(folded)) return true;
-      if (COMMON_PASSWORDS.has(stripTrailingDigits(folded))) return true;
+      for (const two of ['z', 's'] as const) {
+        const folded = leetFold(base, one, two);
+        if (COMMON_PASSWORDS.has(folded)) return true;
+        if (COMMON_PASSWORDS.has(stripEdges(folded))) return true;
+      }
     }
+    if (wildcardMatchesCommon(foldNonDigits(base))) return true;
   }
+  if (hasKeyboardWalk(lower)) return true;
   return false;
 }
 
