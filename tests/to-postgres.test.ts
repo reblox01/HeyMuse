@@ -199,6 +199,24 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     "SELECT data?&'k' FROM t",
   ],
 
+  // R5 Unicode dollar-quote edge: a non-ASCII letter before $tag$
+  // is still an identifier char, so $tag$ is not a string start.
+  [
+    'identifier with accented letter before $tag$ stays intact',
+    'SELECT café$tag$bar, ?',
+    'SELECT café$tag$bar, $1',
+  ],
+  [
+    'dollar-quote tag with accented letter still protects ?',
+    'SELECT $café$?x$café$, ?',
+    'SELECT $café$?x$café$, $1',
+  ],
+  [
+    'JSONB ? operator with Unicode identifier operand',
+    'SELECT data ? éclair FROM t',
+    'SELECT data ? éclair FROM t',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [

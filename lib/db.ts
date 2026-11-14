@@ -124,8 +124,9 @@ export function toPostgres(sqlText: string): string {
     }
     if (j >= sqlText.length) return false;
     const c = sqlText[j];
+    // R5: non-ASCII letters/digits are identifier chars too.
     return (
-      c === "'" || c === '"' || c === '(' || c === '?' || c === '$' || /[A-Za-z_0-9]/.test(c)
+      c === "'" || c === '"' || c === '(' || c === '?' || c === '$' || /[\p{L}\p{N}_]/u.test(c)
     );
   };
   while (i < sqlText.length) {
@@ -195,10 +196,11 @@ export function toPostgres(sqlText: string): string {
     // R4-02: consume BOTH the E and the opening quote. Copying only the
     // E left the quote to be read as a closing quote on the next pass,
     // desyncing the string and translating the `?` inside it.
+    // R5: the previous-char name test is Unicode-aware (see R4-08).
     if (
       (ch === 'E' || ch === 'e') &&
       next === "'" &&
-      !/[A-Za-z0-9_$]/.test(sqlText[i - 1] ?? '')
+      !/[\p{L}\p{N}_$]/u.test(sqlText[i - 1] ?? '')
     ) {
       inSingle = true;
       inSingleEscape = true;
@@ -224,9 +226,13 @@ export function toPostgres(sqlText: string): string {
       // R4-08: only a dollar-quote start when the previous char cannot
       // be part of an identifier, so foo$tag$bar stays one identifier
       // instead of being misread as foo + a $tag$... string.
+      // R5: the boundary test is Unicode-aware (\p{L} / \p{N} with
+      // the u flag), so a non-ASCII letter such as e-acute in
+      // cafe$tag$bar still counts as an identifier char, and the
+      // tag itself may contain non-ASCII letters.
       const m =
-        !/[A-Za-z0-9_$]/.test(sqlText[i - 1] ?? '') &&
-        /^\$[A-Za-z_][A-Za-z0-9_]*\$|^\$\$/.exec(sqlText.slice(i));
+        !/[\p{L}\p{N}_$]/u.test(sqlText[i - 1] ?? '') &&
+        /^\$[\p{L}_][\p{L}\p{N}_]*\$|^\$\$/u.exec(sqlText.slice(i));
       if (m) {
         const tag = m[0];
         out += tag;
@@ -282,13 +288,15 @@ export function toPostgres(sqlText: string): string {
       i++;
       continue;
     }
-    if (/[A-Za-z_]/.test(ch)) {
+    if (/[\p{L}_]/u.test(ch)) {
       // Identifier or keyword: scan the whole word so a keyword check
       // sees `SELECT`, not `S`, and a following `?` is judged against
       // the finished token. `$` is a name char, so foo$tag$bar scans
       // as one identifier and never reaches the dollar-quote branch.
+      // R5: non-ASCII letters are name chars too (Postgres allows
+      // them in unquoted identifiers), so cafe$tag$bar scans as one.
       let j = i;
-      while (j < sqlText.length && /[A-Za-z0-9_$]/.test(sqlText[j])) j++;
+      while (j < sqlText.length && /[\p{L}\p{N}_$]/u.test(sqlText[j])) j++;
       const word = sqlText.slice(i, j);
       out += word;
       expectValue = VALUE_KEYWORDS.has(word.toUpperCase());
