@@ -15,6 +15,7 @@ import {
 } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
+import { readBody } from '@/lib/body';
 
 export async function POST(req: Request) {
   try {
@@ -39,12 +40,13 @@ export async function POST(req: Request) {
   if (headerCsrf && !validSessionCsrf(session, headerCsrf)) {
     return err('Invalid or missing CSRF token', 403);
   }
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return err('Invalid JSON body', 400);
-  }
+  // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap
+  // (413) applies here too, not just on the human routes. JSON-only:
+  // a form body is still a 400, as req.json() gave before.
+  const read = await readBody(req);
+  if (!read.ok) return err(read.error, read.status ?? 400);
+  if (read.kind !== 'json') return err('Invalid JSON body', 400);
+  const body: unknown = read.fields;
   if (!isPlainObject(body)) return err('JSON body must be an object', 400);
   if (!headerCsrf && !validSessionCsrf(session, presentedCsrf(req, body))) {
     return err('Invalid or missing CSRF token', 403);

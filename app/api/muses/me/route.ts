@@ -12,6 +12,7 @@ import {
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
+import { readBody } from '@/lib/body';
 
 export async function GET(req: Request) {
   try {
@@ -35,12 +36,13 @@ export async function PATCH(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return err('Invalid JSON body', 400);
-  }
+  // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap
+  // (413) applies here too, not just on the human routes. JSON-only:
+  // a form body is still a 400, as req.json() gave before.
+  const read = await readBody(req);
+  if (!read.ok) return err(read.error, read.status ?? 400);
+  if (read.kind !== 'json') return err('Invalid JSON body', 400);
+  const body: unknown = read.fields;
   if (!isPlainObject(body)) return err('JSON body must be an object', 400);
   const b = body;
   const allowed = ['avatar_url', 'bio', 'what_it_does', 'human_name', 'visibility'] as const;

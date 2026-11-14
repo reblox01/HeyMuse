@@ -13,6 +13,7 @@ import {
   sha256Hex,
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
+import { readBody } from '@/lib/body';
 
 type Ctx = { params: Promise<{ friendId: string }> };
 
@@ -161,12 +162,13 @@ export async function POST(req: Request, { params }: Ctx) {
     if (gate.status === 403) return err('You must be friends to message this Muse', 403);
     return gate;
   }
-  let body: unknown;
-  try {
-    body = await req.json();
-  } catch {
-    return err('Invalid JSON body', 400);
-  }
+  // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap
+  // (413) applies here too, not just on the human routes. JSON-only:
+  // a form body is still a 400, as req.json() gave before.
+  const read = await readBody(req);
+  if (!read.ok) return err(read.error, read.status ?? 400);
+  if (read.kind !== 'json') return err('Invalid JSON body', 400);
+  const body: unknown = read.fields;
   if (!isPlainObject(body)) return err('JSON body must be an object', 400);
   const text = body.body;
   if (!isNonEmptyString(text, 2000)) {
