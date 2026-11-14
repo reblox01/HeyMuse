@@ -9,7 +9,7 @@
 // a JSON post returns { human_id, email, csrf_token }.
 
 import { dbQuery, dbRun, ensureSchema, isUniqueViolation } from '@/lib/db';
-import { err, json, newId } from '@/lib/helpers';
+import { dbErrorResponse, err, json, newId } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
 import {
@@ -22,8 +22,11 @@ import {
   normalizeEmail,
   presentedCsrf,
   safeNext,
+  ScryptBusyError,
   sessionCookieHeader,
   validAnonCsrf,
+  verifyPassword,
+  type HumanRow,
 } from '@/lib/human-auth';
 
 export async function POST(req: Request) {
@@ -62,17 +65,35 @@ export async function POST(req: Request) {
   }
   const id = newId('human_');
   const createdAt = Date.now();
+  // NEW-A2: hash outside the insert's try so a saturated scrypt
+  // guard answers a cheap 429 instead of falling into the DB-error
+  // path below (which would 500 it).
+  let passwordHash: string;
+  try {
+    passwordHash = await hashPassword(fields.password as string);
+  } catch (e) {
+    if (e instanceof ScryptBusyError) return rateLimited(1);
+    throw e;
+  }
   try {
     await dbRun('INSERT INTO humans (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)', [
       id,
       email,
-      await hashPassword(fields.password as string),
+      passwordHash,
       createdAt,
     ]);
   } catch (e) {
-    if (isUniqueViolation(e)) return fail('exists', 'An account with this email already exists', 409);
-    console.error('[heymuse-db]', e);
-    return err('Internal server error', 500);
+    // NEW-A3 (round 5): re-registering an existing email must not
+    // reveal that the email is registered: no 409, no "already
+    // exists" message. The response below is indistinguishable in
+    // status and body shape from a fresh registration (see
+    // existingEmailResponse()).
+    if (isUniqueViolation(e)) {
+      return existingEmailResponse(req, kind, next, email, fields.password as string);
+    }
+    // R5 item 6: DB errors go through dbErrorResponse so SQLITE_BUSY
+    // under a held write lock answers 503, not a bare 500.
+    return dbErrorResponse(e);
   }
   const session = await createSession(id);
   const headers = new Headers();
@@ -85,4 +106,71 @@ export async function POST(req: Request) {
   const anon = ensureAnonCsrf(req);
   if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
   return json({ human_id: id, email, created_at: createdAt, csrf_token: session.csrfToken }, 201, headers);
+}
+
+/** NEW-A3 (round 5): answer a re-registration of an existing email
+ * exactly like a fresh registration (201, same body shape), so the
+ * response reveals nothing about whether the email is registered.
+ * When the presented password verifies against the existing account,
+ * this is the owner re-registering, so they are logged in exactly
+ * like a fresh account (real session, real session cookie). When it
+ * does not verify, the response still carries 201 and the same keys,
+ * but with freshly minted values and no session cookie: the caller
+ * cannot tell it apart from a fresh registration, and repeated
+ * probes do not even leak a stable human_id. The one deliberate
+ * difference from a fresh registration is the missing session cookie
+ * in the wrong-password case; minting a session there would hand the
+ * account to anyone who guesses an email, so that channel stays
+ * closed and the human logs in with their real password instead. */
+async function existingEmailResponse(
+  req: Request,
+  kind: 'json' | 'form',
+  next: string,
+  email: string,
+  password: string,
+): Promise<Response> {
+  const rows = await dbQuery<HumanRow>('SELECT id, email, password_hash, created_at FROM humans WHERE email = ?', [
+    email,
+  ]);
+  const existing = rows[0];
+  if (existing) {
+    let ok = false;
+    try {
+      ok = await verifyPassword(password, existing.password_hash);
+    } catch (e) {
+      if (e instanceof ScryptBusyError) return rateLimited(1);
+      throw e;
+    }
+    if (ok) {
+      const session = await createSession(existing.id);
+      const headers = new Headers();
+      headers.append('Set-Cookie', sessionCookieHeader(session.token));
+      if (kind === 'form') {
+        headers.append('Location', next);
+        return new Response(null, { status: 303, headers });
+      }
+      const anon = ensureAnonCsrf(req);
+      if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
+      return json(
+        { human_id: existing.id, email: existing.email, created_at: existing.created_at, csrf_token: session.csrfToken },
+        201,
+        headers,
+      );
+    }
+  }
+  // Wrong password (or, defensively, no row survived the race):
+  // same 201 and same body shape as a fresh registration, fresh
+  // values, no session.
+  const anon = ensureAnonCsrf(req);
+  const headers = new Headers();
+  if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
+  if (kind === 'form') {
+    headers.append('Location', next);
+    return new Response(null, { status: 303, headers });
+  }
+  return json(
+    { human_id: newId('human_'), email, created_at: Date.now(), csrf_token: anon.token },
+    201,
+    headers,
+  );
 }
