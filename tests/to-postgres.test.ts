@@ -178,6 +178,27 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     "SELECT data ? /* ? */ 'k' FROM t",
   ],
 
+  // R5 NEW-02: a `?` placeholder as left operand of | / & is not ?| / ?&.
+  ['placeholder ?|| string', "SELECT ?||'x'", "SELECT $1||'x'"],
+  ['placeholder ?|?', 'SELECT ?|?', 'SELECT $1|$2'],
+  [
+    'placeholder ?|4',
+    'SELECT * FROM t WHERE x = ?|4',
+    'SELECT * FROM t WHERE x = $1|4',
+  ],
+  ['placeholder ?&?', 'SELECT ?&?', 'SELECT $1&$2'],
+  ['placeholder ?&&?', 'SELECT ?&&?', 'SELECT $1&&$2'],
+  [
+    'JSONB ?| operator, no space',
+    "SELECT data?|'k' FROM t",
+    "SELECT data?|'k' FROM t",
+  ],
+  [
+    'JSONB ?& operator, no space',
+    "SELECT data?&'k' FROM t",
+    "SELECT data?&'k' FROM t",
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [

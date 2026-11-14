@@ -250,7 +250,11 @@ export function toPostgres(sqlText: string): string {
     }
     if (ch === '?') {
       // JSONB operators ?| and ?& are operators, not placeholders.
-      if (next === '|' || next === '&') {
+      // R5 NEW-02: only when a value is NOT expected. Where a value
+      // is expected the `?` is a placeholder (translate to $n first,
+      // then let the | / & be handled as a separate operator), so
+      // `?||'x'`, `?|?` and `?|4` keep their placeholder.
+      if ((next === '|' || next === '&') && !expectValue) {
         out += ch + next;
         i += 2;
         expectValue = true;
