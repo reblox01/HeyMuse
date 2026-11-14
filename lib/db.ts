@@ -125,8 +125,11 @@ export function toPostgres(sqlText: string): string {
     if (j >= sqlText.length) return false;
     const c = sqlText[j];
     // R5: non-ASCII letters/digits are identifier chars too.
+    // R5 startsValue '-' / '+': a unary sign before a number literal
+    // is a value, so `data ? -1` keeps `?` as the operator.
     return (
-      c === "'" || c === '"' || c === '(' || c === '?' || c === '$' || /[\p{L}\p{N}_]/u.test(c)
+      c === "'" || c === '"' || c === '(' || c === '?' || c === '$' || c === '-' || c === '+' ||
+      /[\p{L}\p{N}_]/u.test(c)
     );
   };
   while (i < sqlText.length) {

@@ -217,6 +217,28 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? éclair FROM t',
   ],
 
+  // R5 startsValue '-' / '+' operand: unary sign before a number is a value.
+  [
+    'JSONB ? operator with -1 operand',
+    'SELECT data ? -1 FROM t',
+    'SELECT data ? -1 FROM t',
+  ],
+  [
+    'JSONB ? operator with +1 operand',
+    'SELECT data ? +1 FROM t',
+    'SELECT data ? +1 FROM t',
+  ],
+  [
+    'JSONB ? operator with -1, no space',
+    'SELECT data ?-1 FROM t',
+    'SELECT data ?-1 FROM t',
+  ],
+  [
+    'JSONB ? operator with block comment then -1',
+    'SELECT data ? /* c */ -1 FROM t',
+    'SELECT data ? /* c */ -1 FROM t',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [
