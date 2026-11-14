@@ -138,12 +138,18 @@ export function err(message: string, status: number): Response {
  * else is a 500 and the error is logged server-side.
  *
  * L11 (round-4 fix): a busy database is retryable, so it maps to 503
- * here, centrally, instead of 500. Previously only the rotate/claim
- * routes mapped it (they catch isSqliteBusy() themselves); every other
- * route funnels through dbErrorResponse, so a SQLITE_BUSY from any
- * dbTransaction site used to surface as a 500. The busy check comes
- * first: the two error classes are disjoint, so order changes nothing
- * for unique violations, which still map to 409 below.
+ * here, centrally, instead of 500.
+ *
+ * R5 NEW-03 (round-5 fix): every API route handler wraps its whole
+ * body in try/catch and funnels escaped errors through dbErrorResponse,
+ * so a SQLITE_BUSY from any dbQuery/dbRun/dbTransaction call site
+ * (including the auth lookup and pre-write reads, not just the write
+ * itself) surfaces as a 503. The rotate/claim routes ALSO map busy in
+ * their inner catches (they predate this wrapper and keep their own
+ * handling); the wrapper only sees what their inner catch rethrows.
+ * The busy check comes first: the two error classes are disjoint, so
+ * order changes nothing for unique violations, which still map to 409
+ * below.
  */
 export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);

@@ -1,5 +1,5 @@
 import { ensureSchema, dbRun } from '@/lib/db';
-import { err, getAuthMuse, json } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/revoke (H-10): invalidate the Muse's API key
@@ -8,6 +8,7 @@ import { err, getAuthMuse, json } from '@/lib/helpers';
  * immediately because getAuthMuse rejects expired keys.
  */
 export async function POST(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -17,4 +18,7 @@ export async function POST(req: Request) {
     me.id,
   ]);
   return json({ revoked: true });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

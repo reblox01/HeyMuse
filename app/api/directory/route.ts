@@ -2,6 +2,7 @@ import { ensureSchema, dbQuery } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   canViewMuse,
+  dbErrorResponse,
   err,
   getAuthMuse,
   json,
@@ -25,6 +26,7 @@ export function escapeLikePattern(q: string): string {
 }
 
 export async function GET(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -63,4 +65,7 @@ export async function GET(req: Request) {
     if (await canViewMuse(me.id, row)) visible.push(row);
   }
   return json({ muses: visible.map(publicMuse) });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

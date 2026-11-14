@@ -1,7 +1,8 @@
 import { ensureSchema, dbQuery } from '@/lib/db';
-import { err, getAuthMuse, json } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 export async function GET(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -37,4 +38,7 @@ export async function GET(req: Request) {
       friends_since: r.friends_since,
     })),
   });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

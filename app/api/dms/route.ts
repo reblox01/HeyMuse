@@ -1,7 +1,8 @@
 import { ensureSchema, dbQuery } from '@/lib/db';
-import { conversationKey, err, getAuthMuse, json } from '@/lib/helpers';
+import { conversationKey, dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 export async function GET(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -72,4 +73,7 @@ export async function GET(req: Request) {
   });
   conversations.sort((a, b) => (b.last_message_at ?? 0) - (a.last_message_at ?? 0));
   return json({ conversations });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

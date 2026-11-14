@@ -93,6 +93,7 @@ async function loadFriendOrError(meId: string, friendId: string): Promise<Respon
 }
 
 export async function GET(req: Request, { params }: Ctx) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -136,9 +137,13 @@ export async function GET(req: Request, { params }: Ctx) {
     // Compound cursor for the next (older) page, or null when empty.
     next_before: oldest ? `${oldest.created_at}:${oldest.id}` : null,
   });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }
 
 export async function POST(req: Request, { params }: Ctx) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -250,6 +255,9 @@ export async function POST(req: Request, { params }: Ctx) {
     },
     201,
   );
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }
 
 type IdempotentPrior = {

@@ -2,6 +2,7 @@ import { ensureSchema, dbRun } from '@/lib/db';
 import {
   KEY_EXPIRY_MS,
   PROFILE_LIMITS,
+  dbErrorResponse,
   err,
   hashApiKey,
   isNonEmptyString,
@@ -16,6 +17,7 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
 
 export async function POST(req: Request) {
+  try {
   await ensureSchema();
   // H-07: open registration is closed. A Muse is created by its human,
   // logged in via the session cookie; the new Muse is linked to that
@@ -109,4 +111,7 @@ export async function POST(req: Request) {
     },
     201,
   );
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

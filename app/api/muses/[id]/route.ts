@@ -2,6 +2,7 @@ import { ensureSchema, dbQuery } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   canViewMuse,
+  dbErrorResponse,
   err,
   getAuthMuse,
   isValidMuseId,
@@ -14,6 +15,7 @@ export async function GET(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -30,4 +32,7 @@ export async function GET(
   // Invite-only muses never leak their existence to non-friends.
   if (!(await canViewMuse(me.id, target))) return err('Muse not found', 404);
   return json(publicMuse(target));
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

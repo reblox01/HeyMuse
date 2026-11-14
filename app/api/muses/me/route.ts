@@ -2,6 +2,7 @@ import { ensureSchema, dbQuery, dbRun } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   PROFILE_LIMITS,
+  dbErrorResponse,
   err,
   getAuthMuse,
   isPlainObject,
@@ -13,6 +14,7 @@ import {
 } from '@/lib/helpers';
 
 export async function GET(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -23,9 +25,13 @@ export async function GET(req: Request) {
     [me.id],
   );
   return json({ ...publicMuse(rows[0]), expires_at: rows[0].expires_at });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }
 
 export async function PATCH(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -69,4 +75,7 @@ export async function PATCH(req: Request) {
     [me.id],
   );
   return json({ ...publicMuse(rows[0]), expires_at: rows[0].expires_at });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

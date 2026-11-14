@@ -1,5 +1,5 @@
 import { ensureSchema, dbRun, isSqliteBusy } from '@/lib/db';
-import { KEY_EXPIRY_MS, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
+import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/rotate (H-10): issue a fresh API key and
@@ -22,6 +22,7 @@ import { KEY_EXPIRY_MS, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/
  * always gets 409. Behaviour unchanged.)
  */
 export async function POST(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -42,4 +43,7 @@ export async function POST(req: Request) {
     return err('Key changed concurrently, retry', 409);
   }
   return json({ api_key: apiKey, expires_at: expiresAt });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

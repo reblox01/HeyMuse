@@ -1,5 +1,5 @@
 import { ensureSchema, dbRun, isSqliteBusy } from '@/lib/db';
-import { err, getAuthMuse, json } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -22,6 +22,7 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  * Muse). The page should render for any logged-in human and POST here.
  */
 export async function POST(req: Request) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -45,4 +46,7 @@ export async function POST(req: Request) {
     return err('Muse is already owned', 409);
   }
   return json({ claimed: true, muse_id: me.id, owner_id: session.human.id });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

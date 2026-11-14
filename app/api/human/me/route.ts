@@ -4,10 +4,11 @@
 // (and the web create-Muse form) can send it back on POSTs.
 
 import { dbQuery, ensureSchema } from '@/lib/db';
-import { MUSE_PROFILE_COLUMNS, err, json, publicMuse, type MuseRow } from '@/lib/helpers';
+import { MUSE_PROFILE_COLUMNS, dbErrorResponse, err, json, publicMuse, type MuseRow } from '@/lib/helpers';
 import { getHumanSession } from '@/lib/human-auth';
 
 export async function GET(req: Request) {
+  try {
   await ensureSchema();
   const session = await getHumanSession(req);
   if (!session) return err('Unauthorized', 401);
@@ -22,4 +23,7 @@ export async function GET(req: Request) {
     csrf_token: session.csrfToken,
     muses: muses.map((m) => publicMuse(m)),
   });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

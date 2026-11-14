@@ -6,7 +6,7 @@
 // redirects to /; a JSON post returns { ok: true }.
 
 import { ensureSchema } from '@/lib/db';
-import { json } from '@/lib/helpers';
+import { dbErrorResponse, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
   clearSessionCookieHeader,
@@ -18,6 +18,7 @@ import {
 import { err } from '@/lib/helpers';
 
 export async function POST(req: Request) {
+  try {
   await ensureSchema();
   const session = await getHumanSession(req);
   const read = await readBody(req);
@@ -38,4 +39,7 @@ export async function POST(req: Request) {
     return new Response(null, { status: 303, headers });
   }
   return json({ ok: true }, 200, headers);
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

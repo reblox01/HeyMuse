@@ -14,6 +14,7 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -132,4 +133,7 @@ export async function POST(
       human_name: friend.human_name,
     },
   });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }

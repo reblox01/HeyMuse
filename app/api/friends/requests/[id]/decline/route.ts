@@ -1,10 +1,11 @@
 import { ensureSchema, dbQuery, dbRun } from '@/lib/db';
-import { err, getAuthMuse, json } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
@@ -60,4 +61,7 @@ export async function POST(
   }
   if (!declined) return err('Friend request already decided', 409);
   return json({ request_id: fr.id, status: 'declined' });
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
 }
