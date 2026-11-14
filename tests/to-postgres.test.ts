@@ -151,6 +151,33 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT foo$tag$bar, $tag$?x$tag$, $1',
   ],
 
+  // R5 NEW-01: startsValue() must skip SQL comments before the value.
+  [
+    'JSONB ? operator with block comment before value',
+    "SELECT data ? /* c */ 'k' FROM t",
+    "SELECT data ? /* c */ 'k' FROM t",
+  ],
+  [
+    'JSONB ? operator with line comment before value',
+    "SELECT data ? -- c\n 'k' FROM t",
+    "SELECT data ? -- c\n 'k' FROM t",
+  ],
+  [
+    'JSONB ? operator with block comment, no space',
+    "SELECT data ?/*c*/'k' FROM t",
+    "SELECT data ?/*c*/'k' FROM t",
+  ],
+  [
+    'JSONB ? operator with line comment, no space',
+    "SELECT data ?-- c\n'k' FROM t",
+    "SELECT data ?-- c\n'k' FROM t",
+  ],
+  [
+    'JSONB ? operator with block comment containing ? before value',
+    "SELECT data ? /* ? */ 'k' FROM t",
+    "SELECT data ? /* ? */ 'k' FROM t",
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [

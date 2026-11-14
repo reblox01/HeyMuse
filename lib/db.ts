@@ -88,8 +88,40 @@ export function toPostgres(sqlText: string): string {
   ]);
   // The next non-space char can start a value (right-hand side of the
   // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
+  // R5 NEW-01: whitespace is not the only thing that can sit between
+  // the `?` operator and its operand: skip `--` line comments (to end
+  // of line) and `/* ... */` block comments (nested, as Postgres
+  // allows) too, so `data ? /* c */ 'k'` is still the operator.
   const startsValue = (j: number): boolean => {
-    while (j < sqlText.length && /\s/.test(sqlText[j])) j++;
+    while (j < sqlText.length) {
+      const c = sqlText[j];
+      if (/\s/.test(c)) {
+        j++;
+        continue;
+      }
+      if (c === '-' && sqlText[j + 1] === '-') {
+        j += 2;
+        while (j < sqlText.length && sqlText[j] !== '\n') j++;
+        continue;
+      }
+      if (c === '/' && sqlText[j + 1] === '*') {
+        let depth = 1;
+        j += 2;
+        while (j < sqlText.length && depth > 0) {
+          if (sqlText[j] === '/' && sqlText[j + 1] === '*') {
+            depth++;
+            j += 2;
+          } else if (sqlText[j] === '*' && sqlText[j + 1] === '/') {
+            depth--;
+            j += 2;
+          } else {
+            j++;
+          }
+        }
+        continue;
+      }
+      break;
+    }
     if (j >= sqlText.length) return false;
     const c = sqlText[j];
     return (
