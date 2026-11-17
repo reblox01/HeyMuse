@@ -98,6 +98,23 @@ const cases: Array<[string, boolean, string]> = [
   ['deferred1', true, 'ordinary word deferred1 still accepted'],
   ['excess99', true, 'ordinary word excess99 still accepted'],
   ['murmur99', true, 'ordinary word murmur99 still accepted'],
+  // R10-B1/B2/F3/A: walk-matcher gaps. Each of these passed
+  // registration before round 10 and must now be rejected.
+  ['1qaz99!!', false, 'R10-A short column walk + suffix 1qaz99!! rejected'],
+  ['poiuy99!', false, 'R10-A short row walk + suffix poiuy99! rejected'],
+  ['zaq199!!', false, 'R10-A reversed short column walk + suffix zaq199!! rejected'],
+  ['a1s2a1s2a1s2', false, 'R10-B1 home-row oscillation a1s2a1s2a1s2 rejected'],
+  ['s2d3s2d3s2d3', false, 'R10-B1 home-row oscillation s2d3s2d3s2d3 rejected'],
+  ['qaz123wsx', false, 'R10-F3 bridged column walk qaz123wsx rejected'],
+  ['xsw321zaq', false, 'R10-F3 reversed bridged walk xsw321zaq rejected'],
+  ['qw12er34', false, 'R10-NEW-B2 row-pair mash qw12er34 rejected'],
+  ['43re21wq', false, 'R10-NEW-B2 reversed row-pair mash 43re21wq rejected'],
+  // R10 guards: near-misses that must still pass. 'treehouse99'
+  // starts with 'tree', which is neither a row run nor a strict
+  // column run; 'freedom12' steps between two columns like the
+  // other guard words.
+  ['treehouse99', true, 'R10-A guard: ordinary word treehouse99 still accepted'],
+  ['freedom12', true, 'R10 guard: ordinary word freedom12 still accepted'],
   // QWERTY row walk (regression).
   ['qwerty12', false, 'row walk qwerty rejected'],
   // Ordinary / strong passwords must still pass: columns jump back

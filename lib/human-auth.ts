@@ -866,6 +866,14 @@ function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): bo
   const cols = pos.map(([c]) => c);
   if (Math.max(...cols) - Math.min(...cols) !== 1) return false;
   if (!isPeriodicWindow(window, 2) && !isPeriodicWindow(window, 4) && colReversals !== 1) return false;
+  // R10-B1: a periodic two-column oscillation is mashing even when
+  // the rows jump two steps inside a column ('a1s2a1s2': home row
+  // row 2 to digit row row 0, which columnRowsMonotonic rejects as
+  // a 2-row jump). The exact repetition is the tell, so the
+  // periodic case returns here; a non-periodic single out-and-back
+  // still needs straight rows below. The period-2 check itself is
+  // untouched (sibling worker owns F2/F4).
+  if (isPeriodicWindow(window, 2) || isPeriodicWindow(window, 4)) return true;
   return columnRowsMonotonic(pos);
 }
 
@@ -950,6 +958,170 @@ function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): bo
   return true;
 }
 
+/** R10-A: true when a 6-key run in one column moves exactly one row
+ * per key, in one direction ('1qaz', 'zaq1'): the whole column in
+ * order, which is a walk even though it is only 4 keys. A flat or
+ * reversing step is not this pattern ('deed' steps 2,1,1,2). */
+function isStrictColumnRun(pos: Array<[number, number]>, start: number, len: number): boolean {
+  const col = pos[start]![0];
+  let dir = 0;
+  for (let k = start + 1; k < start + len; k++) {
+    if (pos[k]![0] !== col) return false;
+    const dr = pos[k]![1] - pos[k - 1]![1];
+    if (dr !== 1 && dr !== -1) return false;
+    if (dir === 0) dir = dr;
+    else if (dir !== dr) return false;
+  }
+  return true;
+}
+
+/** True when window[start..start+len] is a contiguous run along one
+ * keyboard row, either direction (QWERTY and AZERTY rows both). */
+function isRowRun(window: string, start: number, len: number): boolean {
+  const seg = window.slice(start, start + len);
+  for (const row of KEYBOARD_ROWS) {
+    if (row.includes(seg) || [...row].reverse().join('').includes(seg)) return true;
+  }
+  return false;
+}
+
+/** R10-A: a short (4-5 key) walk with a digit/symbol suffix or
+ * prefix is still a walk ('1qaz99!!', 'poiuy99!'): the 6-window
+ * holds the whole walk plus the first suffix keys, so the 6-key
+ * row/column checks miss it. Tight on purpose: the walk part must
+ * be a strict 4-key column run or a 4-5 key row run, and the rest
+ * of the window must sit on the digit row. Ordinary words fail
+ * both halves ('seeded' is neither a row run nor a strict column
+ * run; 'deed' reverses rows). */
+function isShortWalkWindow(window: string, keyPos: Map<string, [number, number]>): boolean {
+  const pos: Array<[number, number]> = [];
+  for (const ch of window) {
+    const p = keyPos.get(ch);
+    if (!p) return false;
+    pos.push(p);
+  }
+  const tailDigitRow = (from: number): boolean => pos.slice(from).every(([, r]) => r === 0);
+  const headDigitRow = (to: number): boolean => pos.slice(0, to).every(([, r]) => r === 0);
+  if (isStrictColumnRun(pos, 0, 4) && tailDigitRow(4)) return true;
+  if (isStrictColumnRun(pos, 2, 4) && headDigitRow(2)) return true;
+  if ((isRowRun(window, 0, 5) && tailDigitRow(5)) || (isRowRun(window, 0, 4) && tailDigitRow(4))) return true;
+  if ((isRowRun(window, 1, 5) && headDigitRow(1)) || (isRowRun(window, 2, 4) && headDigitRow(2))) return true;
+  return false;
+}
+
+/** R10-F3: two single-column runs joined by a digit-row bridge
+ * ('qaz123wsx': down column 0, across the digit row 1-2-3, down
+ * column 1). Each column run is at least 3 keys with monotonic
+ * rows, the bridge is at least 2 digit-row keys stepping exactly
+ * one column at a time in one direction, and the two column runs
+ * sit in adjacent columns. The bridge must start/end within one
+ * column of the runs it joins, so a word that merely ends in
+ * digits cannot match ('seeded12': no 3-key single-column run
+ * ends where the digits begin; 'excess99'/'murmur99': '99' does
+ * not step columns). Unmapped keys break a segment, they do not
+ * break the whole string, so a walk with a stray symbol next to
+ * it is still caught. */
+function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): boolean {
+  const pos: Array<[number, number] | undefined> = [...s].map((ch) => keyPos.get(ch));
+  const segColumn = (a: number, b: number): number => {
+    let col = -1;
+    for (let k = a; k < b; k++) {
+      const p = pos[k];
+      if (!p) return -1;
+      if (col === -1) col = p[0];
+      else if (p[0] !== col) return -1;
+    }
+    return col;
+  };
+  const segRowsMonotonic = (a: number, b: number): boolean => {
+    let dir = 0;
+    for (let k = a + 1; k < b; k++) {
+      const dr = pos[k]![1] - pos[k - 1]![1];
+      if (dr !== 0 && dr !== 1 && dr !== -1) return false;
+      if (dr !== 0) {
+        if (dir === 0) dir = dr;
+        else if (dir !== dr) return false;
+      }
+    }
+    return true;
+  };
+  for (let a = 0; a + 8 <= s.length; a++) {
+    for (let i = a + 3; i <= Math.min(a + 6, s.length - 5); i++) {
+      const c1 = segColumn(a, i);
+      if (c1 === -1 || !segRowsMonotonic(a, i)) continue;
+      for (let j = i + 2; j <= Math.min(i + 5, s.length - 3); j++) {
+        let dir = 0;
+        let ok = true;
+        for (let k = i; k < j; k++) {
+          const p = pos[k];
+          if (!p || p[1] !== 0) { ok = false; break; }
+          if (k > i) {
+            const dc = p[0] - pos[k - 1]![0];
+            if (dc !== 1 && dc !== -1) { ok = false; break; }
+            if (dir === 0) dir = dc;
+            else if (dir !== dc) { ok = false; break; }
+          }
+        }
+        if (!ok) continue;
+        if (Math.abs(pos[i]![0] - c1) > 1) continue;
+        const bLast = pos[j - 1]![0];
+        for (let k = j + 3; k <= Math.min(j + 6, s.length); k++) {
+          const c3 = segColumn(j, k);
+          if (c3 === -1 || !segRowsMonotonic(j, k)) continue;
+          if (Math.abs(bLast - c3) > 1) continue;
+          if (Math.abs(c3 - c1) !== 1) continue;
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** R10-NEW-B2: a non-repetitive multi-column mash ('qw12er34'):
+ * four 2-key blocks, each block two adjacent keys on one row,
+ * the blocks alternating between exactly two rows, at least one
+ * block on the digit row, and the block columns moving in one
+ * direction only. Ordinary words fail the first block ('seeded',
+ * 'deeded', 'deferred', 'excess', 'murmur' all pair keys from
+ * different rows), and a plain row run fails the alternation, so
+ * this stays narrow to the mash shape. */
+function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): boolean {
+  if (window.length !== 8) return false;
+  const pos: Array<[number, number]> = [];
+  for (const ch of window) {
+    const p = keyPos.get(ch);
+    if (!p) return false;
+    pos.push(p);
+  }
+  const rows: number[] = [];
+  const starts: number[] = [];
+  let hasDigitRow = false;
+  for (let b = 0; b < 4; b++) {
+    const [c1, r1] = pos[2 * b]!;
+    const [c2, r2] = pos[2 * b + 1]!;
+    if (r1 !== r2 || Math.abs(c2 - c1) !== 1) return false;
+    rows.push(r1);
+    starts.push(Math.min(c1, c2));
+    if (r1 === 0) hasDigitRow = true;
+  }
+  if (!hasDigitRow) return false;
+  if (rows[0] === rows[1] || rows[1] === rows[2] || rows[2] === rows[3]) return false;
+  if (rows[0] !== rows[2] || rows[1] !== rows[3]) return false;
+  let dir = 0;
+  for (let b = 1; b < 4; b++) {
+    const d = starts[b]! - starts[b - 1]!;
+    if (d < 0) {
+      if (dir > 0) return false;
+      dir = -1;
+    } else if (d > 0) {
+      if (dir < 0) return false;
+      dir = 1;
+    }
+  }
+  return true;
+}
+
 function hasKeyboardWalk(v: string): boolean {
   // Check both the password as typed and the edge/separator-stripped
   // form: stripEdges() can remove leading digits that are part of the
@@ -987,7 +1159,21 @@ function hasKeyboardWalk(v: string): boolean {
       if (isPeriodicWindow(window, 2)) return true;
       for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
         if (isColumnWalk(window, keyPos) || isZigzagWalk(window, keyPos)) return true;
+        if (isShortWalkWindow(window, keyPos)) return true;
       }
+    }
+    // R10-NEW-B2: row-pair mash, checked on 8-windows (a 6-window
+    // cannot hold four 2-key blocks).
+    for (let i = 0; i + 8 <= s.length; i++) {
+      const window8 = s.slice(i, i + 8);
+      for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
+        if (isRowPairMash(window8, keyPos)) return true;
+      }
+    }
+    // R10-F3: bridged column walk, checked on the whole form (it
+    // spans 8+ keys and no 6-window holds both column runs).
+    for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
+      if (isBridgedColumnWalk(s, keyPos)) return true;
     }
   }
   return false;
