@@ -63,6 +63,29 @@ export async function POST(
   // stays open. The phantom is low-impact: the loser is the same
   // recipient Muse re-accepting, and the end state it reports
   // (friends, request accepted) is true.
+  //
+  // Widened surface (R10 NEW-B3, doc only, no code fix): the -1
+  // gap is wider than this note used to say. The follow-up-read
+  // fallback exists in three places: invites/accept (attributable,
+  // via used_by_muse_id), this route and friends decline
+  // (state-only, documented here). It does NOT exist in two
+  // places: POST /api/muses/me/key/rotate and POST
+  // /api/muses/me/claim both do `if (result.changes !== 1) return
+  // 409` with no -1 branch, so on Neon a successful rotate/claim
+  // (changes === -1, rowCount unknown) answers a false 409 ("Key
+  // changed concurrently, retry" / "Muse is already owned") even
+  // though the write landed. That is a false failure, not the
+  // phantom success above, and it is arguably worse: the caller
+  // retries a rotate that already issued a new key, or believes a
+  // claim failed that succeeded. key/revoke never reads changes
+  // (unconditional UPDATE by id) and is unaffected; no other route
+  // consumes `.changes` (verified by grep over app/ and lib/ on
+  // round 10). Fixing the attribution gap still needs the schema
+  // change above and is a product decision; fixing rotate/claim
+  // needs only a follow-up read each (rotate: re-read the Muse row
+  // and compare api_key_hash to the new key's hash; claim: re-read
+  // owner_id), no schema change, but that is still a code fix and
+  // out of scope for this doc-only item.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();

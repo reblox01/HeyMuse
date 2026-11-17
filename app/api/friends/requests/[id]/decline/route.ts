@@ -40,6 +40,12 @@ export async function POST(
   // check stays and this gap stays open. The phantom is low-impact:
   // the loser is the same recipient, and the end state it reports
   // (request declined) is true.
+  //
+  // Widened surface (R10 NEW-B3, doc only): the -1 gap is wider
+  // than this note: POST /api/muses/me/key/rotate and POST
+  // /api/muses/me/claim have NO -1 handling at all (changes !== 1
+  // -> 409), so on Neon a successful rotate/claim answers a false
+  // 409. See the full surface note in friends accept (R4-04).
   const { changes } = await dbRun(
     `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
     [id],

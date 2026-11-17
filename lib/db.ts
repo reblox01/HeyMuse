@@ -84,7 +84,7 @@ export function toPostgres(sqlText: string): string {
     'SELECT', 'WHERE', 'AND', 'OR', 'NOT', 'IN', 'VALUES', 'SET',
     'RETURNING', 'ON', 'WHEN', 'THEN', 'ELSE', 'CASE', 'HAVING',
     'BETWEEN', 'LIKE', 'ILIKE', 'IS', 'DISTINCT', 'ALL', 'UNION',
-    'EXCEPT', 'INTERSECT', 'LIMIT', 'OFFSET',
+    'EXCEPT', 'INTERSECT', 'LIMIT', 'OFFSET', 'FIRST',
   ]);
   // The next non-space char can start a value (right-hand side of the
   // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
@@ -123,30 +123,39 @@ export function toPostgres(sqlText: string): string {
       break;
     }
     if (j >= sqlText.length) return false;
-    // R6 NEW-R6-02, extended R7-A and R8-A: AND, OR, WHERE, FROM,
+    // R6 NEW-R6-02, extended R7-A, R8-A and R10 NEW-B3: AND, OR, WHERE, FROM,
     // GROUP, ORDER, LIMIT, HAVING, UNION, ON, JOIN, NOT, IS and
     // LIKE can never start a value, so a `?` followed by one of
     // them is a placeholder, not the JSONB `?` operator. R8-A adds
     // ILIKE, EXCEPT, INTERSECT, OFFSET, LEFT, AS, IN, RETURNING,
-    // ASC, DESC, THEN, WHEN, ELSE and END on the same rule: none
-    // of them can be the operand of the JSONB `?` operator in
+    // ASC, DESC, THEN, WHEN, ELSE and END on the same rule, and
+    // R10 NEW-B3 adds NULLS, FIRST, LAST, COLLATE, USING and ROWS:
+    // none of them can be the operand of the JSONB `?` operator in
     // valid SQL (all are keywords; AS, IN, THEN, WHEN, ELSE, END,
-    // EXCEPT, INTERSECT and LEFT are reserved in Postgres, and
-    // ILIKE, OFFSET, RETURNING, ASC, DESC are non-reserved but a
-    // column literally named e.g. `offset` as a `?` operand is
-    // pathological, and no app query uses the JSONB `?` operator
-    // at all). The whole word must match: identifiers that merely
-    // start with those letters (ANDROID, ORANGE, WHEREABOUTS,
-    // FROMAGE, GROUPED, LIKELY, ILIKELY, OFFSETX, LEFTY, INSIDE,
-    // RETURNINGX, ASCENDING, THENX, WHENEVER, ELSEWHERE, ENDING)
-    // are still value starts. The real shapes this fixes: a
-    // placeholder sort key (`ORDER BY ? ASC`), a placeholder
-    // before a set operator (`? EXCEPT ...`), a placeholder
-    // before a join (`? LEFT JOIN ...`). The app's own friend-list
-    // queries (`CASE WHEN f.muse_a = ? THEN ... ELSE ... END`)
-    // already classified their `?` as placeholders via the `=`
-    // before them; these words only cover a `?` that directly
-    // follows a value with no operator in between.
+    // EXCEPT, INTERSECT, LEFT, COLLATE and USING are reserved in
+    // Postgres, and ILIKE, OFFSET, RETURNING, ASC, DESC, NULLS,
+    // FIRST, LAST and ROWS are non-reserved but a column literally
+    // named e.g. `offset` as a `?` operand is pathological, and no
+    // app query uses the JSONB `?` operator at all). The whole word
+    // must match: identifiers that merely start with those letters
+    // (ANDROID, ORANGE, WHEREABOUTS, FROMAGE, GROUPED, LIKELY,
+    // ILIKELY, OFFSETX, LEFTY, INSIDE, RETURNINGX, ASCENDING,
+    // THENX, WHENEVER, ELSEWHERE, ENDING, NULLSX, FIRSTLY,
+    // LASTING, COLLATED, USINGX, ROWSOME) are still value starts.
+    // The real shapes this fixes: a placeholder sort key
+    // (`ORDER BY ? ASC`), a placeholder before a set operator
+    // (`? EXCEPT ...`), a placeholder before a join
+    // (`? LEFT JOIN ...`), a placeholder sort key with null
+    // ordering (`ORDER BY ? NULLS FIRST` / `ORDER BY ? NULLS
+    // LAST`), a placeholder sort key with a collation
+    // (`ORDER BY ? COLLATE "C"`), and a placeholder row count
+    // (`FETCH FIRST ? ROWS ONLY`, where FIRST is also in
+    // VALUE_KEYWORDS so the `?` after it is a placeholder). The
+    // app's own friend-list queries
+    // (`CASE WHEN f.muse_a = ? THEN ... ELSE ... END`) already
+    // classified their `?` as placeholders via the `=` before
+    // them; these words only cover a `?` that directly follows a
+    // value with no operator in between.
     const wordMatch = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(j));
     if (wordMatch) {
       const word = wordMatch[0].toUpperCase();
@@ -158,7 +167,9 @@ export function toPostgres(sqlText: string): string {
         word === 'ILIKE' || word === 'EXCEPT' || word === 'INTERSECT' ||
         word === 'OFFSET' || word === 'LEFT' || word === 'AS' || word === 'IN' ||
         word === 'RETURNING' || word === 'ASC' || word === 'DESC' ||
-        word === 'THEN' || word === 'WHEN' || word === 'ELSE' || word === 'END'
+        word === 'THEN' || word === 'WHEN' || word === 'ELSE' || word === 'END' ||
+        word === 'NULLS' || word === 'FIRST' || word === 'LAST' ||
+        word === 'COLLATE' || word === 'USING' || word === 'ROWS'
       ) return false;
     }
     const c = sqlText[j];

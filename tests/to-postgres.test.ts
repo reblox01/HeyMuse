@@ -543,6 +543,89 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? ENDING FROM t',
   ],
 
+  // R10 NEW-B3: the same rule extends to NULLS, FIRST, LAST,
+  // COLLATE, USING and ROWS: none of them can be the operand of
+  // the JSONB `?` operator, so a `?` before one is a placeholder.
+  // The whole-word match still applies (NULLSX, FIRSTLY,
+  // LASTING, COLLATED, USINGX, ROWSOME stay value starts).
+  // FIRST is also in VALUE_KEYWORDS, so a `?` after it (the
+  // FETCH FIRST row count) is a placeholder too.
+  [
+    '? before NULLS is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? NULLS FIRST',
+    'SELECT * FROM t ORDER BY $1 NULLS FIRST',
+  ],
+  [
+    '? before LAST is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? NULLS LAST',
+    'SELECT * FROM t ORDER BY $1 NULLS LAST',
+  ],
+  [
+    '? before FIRST is a placeholder',
+    'SELECT * FROM t WHERE x ? FIRST',
+    'SELECT * FROM t WHERE x $1 FIRST',
+  ],
+  [
+    '? before COLLATE is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? COLLATE "C"',
+    'SELECT * FROM t ORDER BY $1 COLLATE "C"',
+  ],
+  [
+    '? before USING is a placeholder',
+    'SELECT * FROM t WHERE x ? USING y',
+    'SELECT * FROM t WHERE x $1 USING y',
+  ],
+  [
+    '? before ROWS is a placeholder',
+    'SELECT * FROM t WHERE x ? ROWS',
+    'SELECT * FROM t WHERE x $1 ROWS',
+  ],
+  [
+    '? after FIRST is a placeholder (FETCH FIRST row count)',
+    'SELECT * FROM t FETCH FIRST ? ROWS ONLY',
+    'SELECT * FROM t FETCH FIRST $1 ROWS ONLY',
+  ],
+  [
+    '? after FIRST before a bracket is a placeholder',
+    'SELECT * FROM t FETCH FIRST (?) ROWS ONLY',
+    'SELECT * FROM t FETCH FIRST ($1) ROWS ONLY',
+  ],
+  [
+    '? before lowercase nulls is a placeholder',
+    'SELECT * FROM t ORDER BY ? nulls first',
+    'SELECT * FROM t ORDER BY $1 nulls first',
+  ],
+  [
+    '? before NULLSX is still the operator',
+    'SELECT data ? NULLSX FROM t',
+    'SELECT data ? NULLSX FROM t',
+  ],
+  [
+    '? before FIRSTLY is still the operator',
+    'SELECT data ? FIRSTLY FROM t',
+    'SELECT data ? FIRSTLY FROM t',
+  ],
+  [
+    '? before LASTING is still the operator',
+    'SELECT data ? LASTING FROM t',
+    'SELECT data ? LASTING FROM t',
+  ],
+  [
+    '? before COLLATED is still the operator',
+    'SELECT data ? COLLATED FROM t',
+    'SELECT data ? COLLATED FROM t',
+  ],
+  [
+    '? before USINGX is still the operator',
+    'SELECT data ? USINGX FROM t',
+    'SELECT data ? USINGX FROM t',
+  ],
+  [
+    '? before ROWSOME is still the operator',
+    'SELECT data ? ROWSOME FROM t',
+    'SELECT data ? ROWSOME FROM t',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [
