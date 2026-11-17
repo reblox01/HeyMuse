@@ -23,6 +23,7 @@ import {
 } from '@/lib/rate-limit';
 import {
   createSession,
+  deleteSession,
   DUMMY_PASSWORD_HASH,
   ensureAnonCsrf,
   formErrorRedirect,
@@ -40,6 +41,19 @@ import {
 } from '@/lib/human-auth';
 
 export async function POST(req: Request) {
+  // NEW-R10-F1 (round 10): single request-start timestamp for the
+  // whole handler. Fresh registrations used to capture createdAt
+  // here (before two scrypts, ~1s of work) while the wrong-password
+  // re-register decoy captured created_at at response build (~ms),
+  // so one calibrated register attempt separated fresh from decoy
+  // by the created_at lag (live-proved round 9: fresh ~1032ms vs
+  // decoy ~5ms). Both paths now stamp requestStartedAt, captured
+  // before any await, so the two can no longer be told apart by
+  // timing. Threaded through to existingEmailResponse() for the
+  // decoy; the correct-password re-register path still returns the
+  // account's real created_at (that caller proved the password, so
+  // no existence oracle is involved there).
+  const requestStartedAt = Date.now();
   await ensureSchema();
   const read = await readBody(req);
   if (!read.ok) return err(read.error, read.status ?? 400);
@@ -74,7 +88,11 @@ export async function POST(req: Request) {
     );
   }
   const id = newId('human_');
-  const createdAt = Date.now();
+  // NEW-R10-F1: stamp the request-start time, not now: the two
+  // scrypts below take ~1s, and stamping here is what made fresh
+  // created_at lag the response by ~1s while the decoy stamped at
+  // response build lagged ~0ms.
+  const createdAt = requestStartedAt;
   // NEW-A2: hash outside the insert's try so a saturated scrypt
   // guard answers a cheap 429 instead of falling into the DB-error
   // path below (which would 500 it).
@@ -99,7 +117,7 @@ export async function POST(req: Request) {
     // status and body shape from a fresh registration (see
     // existingEmailResponse()).
     if (isUniqueViolation(e)) {
-      return existingEmailResponse(req, kind, next, email, fields.password as string);
+      return existingEmailResponse(req, kind, next, email, fields.password as string, requestStartedAt);
     }
     // R5 item 6: DB errors go through dbErrorResponse so SQLITE_BUSY
     // under a held write lock answers 503, not a bare 500.
@@ -139,8 +157,42 @@ export async function POST(req: Request) {
     // for a response that goes nowhere. 499 (client closed request)
     // is never read by anyone; the point is skipping createSession,
     // not the status.
-    if (req.signal.aborted) return new Response(null, { status: 499 });
+    // NEW-R10-F3 (round 10): the 499 returns used to be silent. The
+    // repo has no error-monitoring infra (no Sentry/telemetry; the
+    // only server-side record is console.warn/error, e.g.
+    // dbErrorResponse logs 500s), so each 499 is logged here: the
+    // server log is the only place an aborted register is visible.
+    // No identifier is logged (no email, no IP): an abort is not an
+    // attack signal on its own, and the log line must not become a
+    // PII trail.
+    if (req.signal.aborted) {
+      console.warn('[heymuse-auth] fresh register aborted before session creation, no session minted');
+      return new Response(null, { status: 499 });
+    }
     const session = await createSession(id);
+    // NEW-R10-F5 (round 10): abort-guard TOCTOU. The pre-check above
+    // and this createSession call are adjacent synchronous statements,
+    // so no abort can land between them, but the abort CAN land while
+    // createSession's INSERT is awaited, or between the INSERT
+    // committing and the response being flushed: the row is then
+    // committed while the cookie never reaches anyone. Re-check here
+    // and delete the just-minted row, so no orphan survives any abort
+    // observed before the response is built. Residual window: an
+    // abort delivered after this check passes but before the socket
+    // flush still leaves a row whose token was never delivered; it
+    // expires in 7 days and is unusable by anyone, and no check can
+    // close that window short of knowing the client received the
+    // response. The delete is best-effort: a failed delete must not
+    // turn a dead-client return into a 500.
+    if (req.signal.aborted) {
+      try {
+        await deleteSession(session.id);
+      } catch (e) {
+        console.warn('[heymuse-auth] fresh register aborted after session creation, cleanup failed', e);
+      }
+      console.warn('[heymuse-auth] fresh register aborted after session creation, session deleted');
+      return new Response(null, { status: 499 });
+    }
     const headers = new Headers();
     headers.append('Set-Cookie', sessionCookieHeader(session.token));
     if (kind === 'form') {
@@ -181,9 +233,12 @@ async function existingEmailResponse(
   next: string,
   email: string,
   password: string,
+  // NEW-R10-F1: the request-start timestamp (see POST): the decoy
+  // created_at must stamp this, never Date.now() at response build.
+  requestStartedAt: number,
 ): Promise<Response> {
   try {
-    return await existingEmailResponseInner(req, kind, next, email, password);
+    return await existingEmailResponseInner(req, kind, next, email, password, requestStartedAt);
   } catch (e) {
     return dbErrorResponse(e);
   }
@@ -195,6 +250,7 @@ async function existingEmailResponseInner(
   next: string,
   email: string,
   password: string,
+  requestStartedAt: number,
 ): Promise<Response> {
   const rows = await dbQuery<HumanRow>('SELECT id, email, password_hash, created_at FROM humans WHERE email = ?', [
     email,
@@ -244,8 +300,27 @@ async function existingEmailResponseInner(
       // signal can still fire after verifyPassword returned true and
       // before createSession runs; do not mint a session row for a
       // client that is already gone.
-      if (req.signal.aborted) return new Response(null, { status: 499 });
+      // NEW-R10-F3: log the 499 (see the fresh path): no monitoring
+      // infra exists, the server log is the only record.
+      if (req.signal.aborted) {
+        console.warn('[heymuse-auth] re-register aborted before session creation, no session minted');
+        return new Response(null, { status: 499 });
+      }
       const session = await createSession(existing.id);
+      // NEW-R10-F5: same TOCTOU as the fresh path: an abort observed
+      // after the session INSERT committed but before the response is
+      // built must delete the just-minted row instead of leaving a
+      // 7-day orphan. See the fresh-path comment for the residual
+      // post-check window.
+      if (req.signal.aborted) {
+        try {
+          await deleteSession(session.id);
+        } catch (e) {
+          console.warn('[heymuse-auth] re-register aborted after session creation, cleanup failed', e);
+        }
+        console.warn('[heymuse-auth] re-register aborted after session creation, session deleted');
+        return new Response(null, { status: 499 });
+      }
       const headers = new Headers();
       headers.append('Set-Cookie', sessionCookieHeader(session.token));
       if (kind === 'form') {
@@ -294,6 +369,18 @@ async function existingEmailResponseInner(
   // it, and anon.setCookie above still sets it when minted); only
   // the decoy body token is minted fresh here, 64 hex like a real
   // session csrf_token.
+  // NEW-R10-F4 (round 10): ORDERING DEPENDENCY, do not reorder the
+  // two lines below. The decoy csrf_token must be minted fresh here,
+  // BEFORE ensureAnonCsrf is consulted, and must NEVER be anon.token:
+  // ensureAnonCsrf reuses the anon cookie value the client presented,
+  // so deriving the decoy token from it (or moving the mint after
+  // ensureAnonCsrf and reusing its result) would return a token
+  // byte-for-byte equal to the presented anon cookie while a fresh
+  // registration returns a fresh random session csrf_token, which is
+  // exactly the R8-01 oracle this mint exists to close. The mint has
+  // no dependency on anon (fresh random bytes only); the ordering is
+  // a guard against a future reorder reintroducing the oracle, not a
+  // data dependency.
   const decoyCsrfToken = crypto.randomBytes(32).toString('hex');
   const anon = ensureAnonCsrf(req);
   const headers = new Headers();
@@ -304,7 +391,11 @@ async function existingEmailResponseInner(
     return new Response(null, { status: 303, headers });
   }
   return json(
-    { human_id: newId('human_'), email, created_at: Date.now(), csrf_token: decoyCsrfToken },
+    // NEW-R10-F1: stamp requestStartedAt, not Date.now(): the fresh
+    // path stamps requestStartedAt too, so a fresh registration and
+    // this decoy now carry the same handler-entry timestamp and the
+    // created_at lag can no longer separate them.
+    { human_id: newId('human_'), email, created_at: requestStartedAt, csrf_token: decoyCsrfToken },
     201,
     headers,
   );

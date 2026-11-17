@@ -1075,15 +1075,21 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
 
 // ---------------------------------------------------------------- sessions
 
-export async function createSession(humanId: string): Promise<{ token: string; csrfToken: string }> {
+export async function createSession(humanId: string): Promise<{ id: string; token: string; csrfToken: string }> {
   const token = crypto.randomBytes(32).toString('hex');
   const csrfToken = crypto.randomBytes(32).toString('hex');
   const now = Date.now();
+  // NEW-R10-F5 (round 10): return the session row id as well as the
+  // token, so a caller that discovers the client disconnected just
+  // after minting (register route abort guard) can delete the row
+  // via deleteSession(). Additive only: existing callers use
+  // .token/.csrfToken and are unaffected.
+  const sessionId = newId('sess_');
   await dbRun(
     'INSERT INTO sessions (id, human_id, token_hash, csrf_token, expires_at, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-    [newId('sess_'), humanId, hashApiKey(token), csrfToken, now + SESSION_TTL_MS, now],
+    [sessionId, humanId, hashApiKey(token), csrfToken, now + SESSION_TTL_MS, now],
   );
-  return { token, csrfToken };
+  return { id: sessionId, token, csrfToken };
 }
 
 /** Resolve the session cookie to its human, or null. Expired sessions
