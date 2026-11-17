@@ -64,19 +64,23 @@ export async function POST(
   // recipient Muse re-accepting, and the end state it reports
   // (friends, request accepted) is true.
   //
-  // Widened surface (R10 NEW-B3, doc only, no code fix): the -1
-  // gap is wider than this note used to say. The follow-up-read
-  // fallback exists in three places: invites/accept (attributable,
-  // via used_by_muse_id), this route and friends decline
-  // (state-only, documented here). It does NOT exist in two
-  // places: POST /api/muses/me/key/rotate and POST
-  // /api/muses/me/claim both do `if (result.changes !== 1) return
-  // 409` with no -1 branch, so on Neon a successful rotate/claim
-  // (changes === -1, rowCount unknown) answers a false 409 ("Key
-  // changed concurrently, retry" / "Muse is already owned") even
-  // though the write landed. That is a false failure, not the
-  // phantom success above, and it is arguably worse: the caller
-  // retries a rotate that already issued a new key, or believes a
+  // Widened surface (R10 NEW-B3, doc only): the -1 gap is wider
+  // than this note used to say. The follow-up-read fallback exists
+  // in three places: invites/accept (attributable, via
+  // used_by_muse_id), this route and friends decline (state-only,
+  // documented here). Since R11 it also exists in two more places:
+  // POST /api/muses/me/key/rotate and POST /api/muses/me/claim
+  // both do a follow-up read on changes === -1 and succeed only
+  // when the read proves the write landed (rotate: stored hash
+  // equals the new key's hash; claim: owner_id is this human), so
+  // on Neon a successful rotate/claim no longer answers a false
+  // 409. Live Neon verification of those branches is still
+  // pending. Before R11, a successful rotate/claim (changes ===
+  // -1, rowCount unknown) answered a false 409 ("Key changed
+  // concurrently, retry" / "Muse is already owned") even though
+  // the write landed. That was a false failure, not the phantom
+  // success above, and it was arguably worse: the caller retried
+  // a rotate that already issued a new key, or believed a
   // claim failed that succeeded. key/revoke never reads changes
   // (unconditional UPDATE by id) and is unaffected; no other route
   // consumes `.changes` (verified by grep over app/ and lib/ on
@@ -84,8 +88,9 @@ export async function POST(
   // change above and is a product decision; fixing rotate/claim
   // needs only a follow-up read each (rotate: re-read the Muse row
   // and compare api_key_hash to the new key's hash; claim: re-read
-  // owner_id), no schema change, but that is still a code fix and
-  // out of scope for this doc-only item.
+  // owner_id), no schema change. That code fix landed in R11;
+  // only live Neon verification of those branches is still
+  // pending.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();
