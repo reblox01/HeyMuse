@@ -626,6 +626,234 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? ROWSOME FROM t',
   ],
 
+  // R11-C1: window-frame units RANGE and GROUPS (siblings of ROWS):
+  // the first `?` in OVER (ORDER BY ? RANGE|GROUPS BETWEEN ...) was
+  // left untranslated, shifting every later $n (the BETWEEN `?`
+  // became $1 instead of $2). The whole-word rule still applies
+  // (RANGEX, GROUPSOME stay value starts).
+  [
+    'OVER ORDER BY ? RANGE BETWEEN ? PRECEDING AND ? FOLLOWING',
+    'SELECT rank() OVER (ORDER BY ? RANGE BETWEEN ? PRECEDING AND ? FOLLOWING) FROM t',
+    'SELECT rank() OVER (ORDER BY $1 RANGE BETWEEN $2 PRECEDING AND $3 FOLLOWING) FROM t',
+  ],
+  [
+    'OVER ORDER BY ? GROUPS BETWEEN ? PRECEDING AND CURRENT ROW',
+    'SELECT rank() OVER (ORDER BY ? GROUPS BETWEEN ? PRECEDING AND CURRENT ROW) FROM t',
+    'SELECT rank() OVER (ORDER BY $1 GROUPS BETWEEN $2 PRECEDING AND CURRENT ROW) FROM t',
+  ],
+  [
+    '? before RANGE is a placeholder',
+    'SELECT * FROM t WHERE x ? RANGE',
+    'SELECT * FROM t WHERE x $1 RANGE',
+  ],
+  [
+    '? before GROUPS is a placeholder',
+    'SELECT * FROM t WHERE x ? GROUPS',
+    'SELECT * FROM t WHERE x $1 GROUPS',
+  ],
+  [
+    '? before RANGEX is still the operator',
+    'SELECT data ? RANGEX FROM t',
+    'SELECT data ? RANGEX FROM t',
+  ],
+  [
+    '? before GROUPSOME is still the operator',
+    'SELECT data ? GROUPSOME FROM t',
+    'SELECT data ? GROUPSOME FROM t',
+  ],
+
+  // R11-C2: FETCH NEXT ? ROW ONLY. NEXT is now in VALUE_KEYWORDS
+  // (next to FIRST) and ROW is in the startsValue blocklist (next
+  // to ROWS); FETCH is also in the blocklist, for a placeholder
+  // sort key directly before FETCH FIRST/NEXT. The whole-word
+  // rule still applies (ROWDY, NEXTLY, FETCHY stay value starts).
+  [
+    '? after NEXT is a placeholder (FETCH NEXT row count)',
+    'SELECT * FROM t FETCH NEXT ? ROW ONLY',
+    'SELECT * FROM t FETCH NEXT $1 ROW ONLY',
+  ],
+  [
+    '? after NEXT before ROWS is a placeholder',
+    'SELECT * FROM t FETCH NEXT ? ROWS ONLY',
+    'SELECT * FROM t FETCH NEXT $1 ROWS ONLY',
+  ],
+  [
+    '? after FIRST before ROW is a placeholder',
+    'SELECT * FROM t FETCH FIRST ? ROW ONLY',
+    'SELECT * FROM t FETCH FIRST $1 ROW ONLY',
+  ],
+  [
+    '? before ROW is a placeholder',
+    'SELECT * FROM t WHERE x ? ROW',
+    'SELECT * FROM t WHERE x $1 ROW',
+  ],
+  [
+    '? before NEXT is a placeholder',
+    'SELECT * FROM t WHERE x ? NEXT',
+    'SELECT * FROM t WHERE x $1 NEXT',
+  ],
+  [
+    '? before FETCH is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? FETCH FIRST 5 ROWS ONLY',
+    'SELECT * FROM t ORDER BY $1 FETCH FIRST 5 ROWS ONLY',
+  ],
+  [
+    '? before ROWDY is still the operator',
+    'SELECT data ? ROWDY FROM t',
+    'SELECT data ? ROWDY FROM t',
+  ],
+  [
+    '? before NEXTLY is still the operator',
+    'SELECT data ? NEXTLY FROM t',
+    'SELECT data ? NEXTLY FROM t',
+  ],
+  [
+    '? before FETCHY is still the operator',
+    'SELECT data ? FETCHY FROM t',
+    'SELECT data ? FETCHY FROM t',
+  ],
+
+  // R11-C3: SIMILAR TO ? ESCAPE '!'. TO is now in VALUE_KEYWORDS
+  // and ESCAPE and SIMILAR are in the startsValue blocklist
+  // (SIMILAR for a placeholder as the left operand of SIMILAR TO).
+  // The whole-word rule still applies (SIMILARLY, ESCAPED stay
+  // value starts).
+  [
+    'SIMILAR TO ? ESCAPE placeholder translates',
+    "SELECT * FROM t WHERE x SIMILAR TO ? ESCAPE '!'",
+    "SELECT * FROM t WHERE x SIMILAR TO $1 ESCAPE '!'",
+  ],
+  [
+    '? before ESCAPE is a placeholder',
+    "SELECT * FROM t WHERE x ? ESCAPE '!'",
+    "SELECT * FROM t WHERE x $1 ESCAPE '!'",
+  ],
+  [
+    '? before SIMILAR is a placeholder',
+    "SELECT * FROM t WHERE x ? SIMILAR TO 'a%'",
+    "SELECT * FROM t WHERE x $1 SIMILAR TO 'a%'",
+  ],
+  [
+    '? after TO is a placeholder',
+    'SELECT * FROM t WHERE x SIMILAR TO ?',
+    'SELECT * FROM t WHERE x SIMILAR TO $1',
+  ],
+  [
+    'SIMILAR TO ? ESCAPE ? (two placeholders)',
+    "SELECT * FROM t WHERE x SIMILAR TO ? ESCAPE ?",
+    "SELECT * FROM t WHERE x SIMILAR TO $1 ESCAPE $2",
+  ],
+  [
+    '? before SIMILARLY is still the operator',
+    'SELECT data ? SIMILARLY FROM t',
+    'SELECT data ? SIMILARLY FROM t',
+  ],
+  [
+    '? before ESCAPED is still the operator',
+    'SELECT data ? ESCAPED FROM t',
+    'SELECT data ? ESCAPED FROM t',
+  ],
+
+  // R11-C4: INTERVAL ? SECOND / ? DAY. INTERVAL is now in
+  // VALUE_KEYWORDS and the interval units YEAR, MONTH, DAY, HOUR,
+  // MINUTE, SECOND are in the startsValue blocklist. Scoped out
+  // (see lib/db.ts): WEEK, MILLISECOND, MICROSECOND are not
+  // Postgres interval qualifiers after INTERVAL. The whole-word
+  // rule still applies (YEARLY, DAILY stay value starts).
+  [
+    'INTERVAL ? SECOND translates',
+    'SELECT INTERVAL ? SECOND FROM t',
+    'SELECT INTERVAL $1 SECOND FROM t',
+  ],
+  [
+    'INTERVAL ? DAY translates',
+    'SELECT INTERVAL ? DAY FROM t',
+    'SELECT INTERVAL $1 DAY FROM t',
+  ],
+  [
+    'INTERVAL ? YEAR TO MONTH translates',
+    'SELECT INTERVAL ? YEAR TO MONTH FROM t',
+    'SELECT INTERVAL $1 YEAR TO MONTH FROM t',
+  ],
+  [
+    'INTERVAL ? DAY TO ? SECOND translates both',
+    'SELECT INTERVAL ? DAY TO ? SECOND FROM t',
+    'SELECT INTERVAL $1 DAY TO $2 SECOND FROM t',
+  ],
+  [
+    '? before YEAR is a placeholder',
+    'SELECT * FROM t WHERE x ? YEAR',
+    'SELECT * FROM t WHERE x $1 YEAR',
+  ],
+  [
+    '? before MONTH is a placeholder',
+    'SELECT * FROM t WHERE x ? MONTH',
+    'SELECT * FROM t WHERE x $1 MONTH',
+  ],
+  [
+    '? before DAY is a placeholder',
+    'SELECT * FROM t WHERE x ? DAY',
+    'SELECT * FROM t WHERE x $1 DAY',
+  ],
+  [
+    '? before HOUR is a placeholder',
+    'SELECT * FROM t WHERE x ? HOUR',
+    'SELECT * FROM t WHERE x $1 HOUR',
+  ],
+  [
+    '? before MINUTE is a placeholder',
+    'SELECT * FROM t WHERE x ? MINUTE',
+    'SELECT * FROM t WHERE x $1 MINUTE',
+  ],
+  [
+    '? before SECOND is a placeholder',
+    'SELECT * FROM t WHERE x ? SECOND',
+    'SELECT * FROM t WHERE x $1 SECOND',
+  ],
+  [
+    '? before YEARLY is still the operator',
+    'SELECT data ? YEARLY FROM t',
+    'SELECT data ? YEARLY FROM t',
+  ],
+  [
+    '? before DAILY is still the operator',
+    'SELECT data ? DAILY FROM t',
+    'SELECT data ? DAILY FROM t',
+  ],
+
+  // R11-C5 (FIX, not a documented side effect): FIRST and NEXT only
+  // introduce a value after FETCH, so a column literally named
+  // `first` or `next` keeps the JSONB `?` operator. R10 put FIRST
+  // in VALUE_KEYWORDS unconditionally, which mistranslated
+  // `first ? 'k'` to `first $1 'k'` on Neon. The FETCH FIRST/NEXT
+  // shapes still translate, including with a comment between FETCH
+  // and FIRST (comments do not reset the previous-word tracking).
+  [
+    "column first ? 'k' stays the operator",
+    "SELECT first ? 'k' FROM t",
+    "SELECT first ? 'k' FROM t",
+  ],
+  [
+    "column next ? 'k' stays the operator",
+    "SELECT next ? 'k' FROM t",
+    "SELECT next ? 'k' FROM t",
+  ],
+  [
+    "column first ? 'k', lowercase, stays the operator",
+    "select first ? 'k' from t",
+    "select first ? 'k' from t",
+  ],
+  [
+    "column first after = keeps the operator",
+    "SELECT * FROM t WHERE x = first ? 'k'",
+    "SELECT * FROM t WHERE x = first ? 'k'",
+  ],
+  [
+    'FETCH /* comment */ FIRST still counts as FETCH FIRST',
+    'SELECT * FROM t FETCH /* c */ FIRST ? ROWS ONLY',
+    'SELECT * FROM t FETCH /* c */ FIRST $1 ROWS ONLY',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [

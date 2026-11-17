@@ -76,6 +76,13 @@ function getNeon() {
  * query passes local SQLite tests and fails only on Neon. A new query
  * shape outside the covered set needs a list entry plus a case in
  * tests/to-postgres.test.ts.
+ * R11 (C1-C5): the sets grew again (NEXT, TO, INTERVAL in
+ * VALUE_KEYWORDS; RANGE, GROUPS, ROW, FETCH, NEXT, SIMILAR, ESCAPE and
+ * the INTERVAL units YEAR, MONTH, DAY, HOUR, MINUTE, SECOND in the
+ * blocklist), and FIRST/NEXT are now only value-introducing after
+ * FETCH (R11-C5), so a column named `first`/`next` keeps the JSONB
+ * `?` operator. The sibling rule from R10 still applies: enumerate
+ * the whole clause family or scope the rest out in a comment.
  */
 export function toPostgres(sqlText: string): string {
   let out = '';
@@ -89,6 +96,10 @@ export function toPostgres(sqlText: string): string {
   // after an operator, comma, open bracket, or a keyword that takes a
   // value). False when an operator is expected (after a value).
   let expectValue = true;
+  // R11-C5: the previous WORD token, upper-cased (whitespace and
+  // comments do not reset it, so `FETCH /* c */ FIRST` still counts
+  // as FETCH FIRST). Used only by the FIRST/NEXT guard below.
+  let prevWord = '';
   // Keywords after which a `?` is a placeholder, not the JSONB `?`
   // operator: they introduce a value position. Any other identifier
   // ends a value, so a following `?` may be the operator.
@@ -97,6 +108,13 @@ export function toPostgres(sqlText: string): string {
     'RETURNING', 'ON', 'WHEN', 'THEN', 'ELSE', 'CASE', 'HAVING',
     'BETWEEN', 'LIKE', 'ILIKE', 'IS', 'DISTINCT', 'ALL', 'UNION',
     'EXCEPT', 'INTERSECT', 'LIMIT', 'OFFSET', 'FIRST',
+    // R11-C2/C3/C4: NEXT (FETCH NEXT row count), TO (SIMILAR TO value,
+    // interval range end: INTERVAL ? DAY TO SECOND), INTERVAL (the
+    // interval value itself: INTERVAL ? SECOND). FIRST and NEXT are
+    // only value-introducing after FETCH; see the R11-C5 guard in the
+    // identifier branch below (a column literally named `first` or
+    // `next` is a value, not the FETCH keyword).
+    'NEXT', 'TO', 'INTERVAL',
   ]);
   // The next non-space char can start a value (right-hand side of the
   // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
@@ -153,7 +171,33 @@ export function toPostgres(sqlText: string): string {
     // (ANDROID, ORANGE, WHEREABOUTS, FROMAGE, GROUPED, LIKELY,
     // ILIKELY, OFFSETX, LEFTY, INSIDE, RETURNINGX, ASCENDING,
     // THENX, WHENEVER, ELSEWHERE, ENDING, NULLSX, FIRSTLY,
-    // LASTING, COLLATED, USINGX, ROWSOME) are still value starts.
+    // R11-C1/C2/C3/C4 adds RANGE, GROUPS, ROW, FETCH, NEXT, SIMILAR,
+    // ESCAPE, YEAR, MONTH, DAY, HOUR, MINUTE and SECOND on the same
+    // rule. The clause families, with the sibling each entry covers:
+    // window frames (RANGE, GROUPS next to ROWS: OVER (ORDER BY ?
+    // RANGE|GROUPS BETWEEN ...)), FETCH counts (ROW next to ROWS:
+    // FETCH FIRST|NEXT ? ROW ONLY; NEXT next to FIRST; FETCH itself:
+    // a placeholder sort key directly before FETCH FIRST/NEXT,
+    // ORDER BY ? FETCH FIRST 5 ROWS ONLY), SIMILAR TO (SIMILAR: a
+    // placeholder as the left operand, x ? SIMILAR TO 'a%'; ESCAPE:
+    // SIMILAR TO ? ESCAPE '!'), and INTERVAL units (YEAR, MONTH,
+    // DAY, HOUR, MINUTE, SECOND: INTERVAL ? SECOND / ? DAY). ROW,
+    // FETCH and TO are reserved in Postgres; RANGE, GROUPS, NEXT,
+    // SIMILAR, ESCAPE and the interval units are non-reserved, so
+    // the same pathological-column caveat as R10 applies (a column
+    // literally named e.g. `range` as a `?` operand). TO is NOT in
+    // this list: it is value-introducing instead (VALUE_KEYWORDS),
+    // and no valid shape has a placeholder directly before TO.
+    // Scoped out, deliberately NOT added: PRECEDING, FOLLOWING,
+    // CURRENT and UNBOUNDED (frame bounds; a placeholder before
+    // them is always classified already by BETWEEN or AND, both in
+    // VALUE_KEYWORDS, so no entry is needed) and WEEK, MILLISECOND
+    // and MICROSECOND (not Postgres interval qualifiers after
+    // INTERVAL; they occur only inside interval string literals,
+    // where a `?` is protected as string data). The whole-word
+    // rule extends: RANGEX, GROUPSOME, ROWDY, FETCHY, NEXTLY,
+    // SIMILARLY, ESCAPED, YEARLY, MONTHLY, DAILY, HOURLY, MINUTELY
+    // and SECONDLY are still value starts.
     // The real shapes this fixes: a placeholder sort key
     // (`ORDER BY ? ASC`), a placeholder before a set operator
     // (`? EXCEPT ...`), a placeholder before a join
@@ -181,7 +225,12 @@ export function toPostgres(sqlText: string): string {
         word === 'RETURNING' || word === 'ASC' || word === 'DESC' ||
         word === 'THEN' || word === 'WHEN' || word === 'ELSE' || word === 'END' ||
         word === 'NULLS' || word === 'FIRST' || word === 'LAST' ||
-        word === 'COLLATE' || word === 'USING' || word === 'ROWS'
+        word === 'COLLATE' || word === 'USING' || word === 'ROWS' ||
+        word === 'RANGE' || word === 'GROUPS' || word === 'ROW' ||
+        word === 'FETCH' || word === 'NEXT' || word === 'SIMILAR' ||
+        word === 'ESCAPE' || word === 'YEAR' || word === 'MONTH' ||
+        word === 'DAY' || word === 'HOUR' || word === 'MINUTE' ||
+        word === 'SECOND'
       ) return false;
     }
     const c = sqlText[j];
@@ -375,7 +424,29 @@ export function toPostgres(sqlText: string): string {
       while (j < sqlText.length && /[\p{L}\p{N}_$]/u.test(sqlText[j])) j++;
       const word = sqlText.slice(i, j);
       out += word;
-      expectValue = VALUE_KEYWORDS.has(word.toUpperCase());
+      const upper = word.toUpperCase();
+      // R11-C5 (FIX, not a documented side effect): FIRST and NEXT
+      // only introduce a value when they follow FETCH (`FETCH FIRST
+      // ? ROWS ONLY`, `FETCH NEXT ? ROW ONLY`). A column literally
+      // named `first` or `next` is a value, so `first ? 'k'` is the
+      // JSONB `?` operator, not a placeholder: R10 put FIRST in
+      // VALUE_KEYWORDS unconditionally, which mistranslated it to
+      // `first $1 'k'` on Neon (SQLite never sees the translation,
+      // so local tests passed). Chose the fix over documenting the
+      // side effect because it is small, local, and removes a real
+      // mistranslation instead of blessing one; the same guard
+      // covers NEXT, added to VALUE_KEYWORDS by R11-C2, so a column
+      // named `next` cannot inherit the bug FIRST just had.
+      // prevWord is the previous word token only: punctuation,
+      // strings and brackets do not reset it, which is correct
+      // here because FETCH FIRST/NEXT is always two adjacent words
+      // (modulo whitespace/comments).
+      let introducesValue = VALUE_KEYWORDS.has(upper);
+      if ((upper === 'FIRST' || upper === 'NEXT') && prevWord !== 'FETCH') {
+        introducesValue = false;
+      }
+      expectValue = introducesValue;
+      prevWord = upper;
       i = j;
       continue;
     }
@@ -421,6 +492,10 @@ export async function dbQuery<T = any>(sqlText: string, params: any[] = []): Pro
  * F-07/H-12: returns the driver's real affected-row count. On Neon that
  * comes from `fullResults: true` (rowCount); on SQLite from the run info.
  * A DDL statement reports 0 on both backends.
+ * N-R4-04: on Neon the count can be -1 ("unknown"), NOT zero. Callers
+ * that branch on `changes` must handle -1 with a follow-up read (see
+ * updateLanded below); `changes !== 1 -> 409` alone answers a false
+ * 409 for a write that landed.
  */
 export async function dbRun(sqlText: string, params: any[] = []): Promise<{ changes: number }> {
   if (usingNeon()) {
@@ -429,6 +504,28 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
   }
   const info = getSqlite().prepare(sqlText).run(...params);
   return { changes: Number(info.changes) };
+}
+
+/**
+ * N-R4-04: decide whether a conditional UPDATE landed, from the
+ * affected-row count plus (only when the count is unknown) a
+ * follow-up read. `changes === 1` means it landed; any other
+ * non-negative count (0, or 2+ for a multi-row update, which no
+ * caller here expects) means it did not; `changes === -1` means the
+ * Neon adapter does not know, so the caller's follow-up read
+ * decides: pass true only when the read proves THIS request's
+ * update landed (rotate: stored api_key_hash equals the new key's
+ * hash; claim: stored owner_id equals this human's id), never on a
+ * state-only match that a concurrent winner could also satisfy.
+ * Pure function, unit-tested in isolation in tests/n-r4-04.test.ts:
+ * the -1 branch itself can only be verified live on Neon (no Neon
+ * database is provisioned for this round; LIVE Neon verification is
+ * still pending, see the rotate/claim route comments).
+ */
+export function updateLanded(changes: number, verifiedByRead: boolean): boolean {
+  if (changes === 1) return true;
+  if (changes === -1) return verifiedByRead;
+  return false;
 }
 
 /**

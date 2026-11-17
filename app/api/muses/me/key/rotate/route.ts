@@ -1,4 +1,4 @@
-import { ensureSchema, dbRun, isSqliteBusy } from '@/lib/db';
+import { ensureSchema, dbQuery, dbRun, isSqliteBusy, updateLanded } from '@/lib/db';
 import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
 
 /**
@@ -20,6 +20,24 @@ import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, new
  * Either way the invariant holds: exactly one working new key, old
  * key dead. (Comment fixed round 4: it used to promise the loser
  * always gets 409. Behaviour unchanged.)
+ *
+ * N-R4-04 (round 11): on Neon the adapter can return changes === -1
+ * ("affected-row count unknown"), so `changes !== 1 -> 409` alone
+ * answered a false 409 for a rotate that LANDED: the caller retried,
+ * but the new key had already been issued and never delivered, the
+ * old key was dead, and the retry 401d. When changes is -1 the row
+ * is re-read and the rotate counts as landed only if the stored
+ * hash is THIS request's new key's hash (attributive, not
+ * state-only: a concurrent winner's different key still 409s, and
+ * if a later rotate already replaced this key, 409 is the right
+ * answer too, since returning this key would hand back a dead one).
+ * 409 now means the follow-up read proved the update did NOT land
+ * (or a non-negative count other than 1). LIVE Neon verification is
+ * still pending: no Neon database is provisioned for this round, so
+ * the -1 branch is unit-tested only via the updateLanded() helper
+ * in isolation (tests/n-r4-04.test.ts) and the SQLite path is
+ * verified live (changes is always 0 or 1 there, so the branch
+ * never triggers on SQLite).
  */
 export async function POST(req: Request) {
   try {
@@ -39,7 +57,22 @@ export async function POST(req: Request) {
     if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
     throw e;
   }
-  if (result.changes !== 1) {
+  // N-R4-04: only consulted when changes is -1 (see below); false
+  // by default so a definite 0 (lost race) still 409s.
+  let verified = false;
+  if (result.changes === -1) {
+    // N-R4-04: Neon reports an unknown rowCount (-1): verify with a
+    // follow-up read instead of failing. The rotate landed only if
+    // the stored hash is the new key's hash (see the header note).
+    // On SQLite changes is always 0 or 1, so this path never
+    // triggers there.
+    const check = await dbQuery<{ api_key_hash: string }>(
+      'SELECT api_key_hash FROM muses WHERE id = ?',
+      [me.id],
+    );
+    verified = check[0]?.api_key_hash === hashApiKey(apiKey);
+  }
+  if (!updateLanded(result.changes, verified)) {
     return err('Key changed concurrently, retry', 409);
   }
   return json({ api_key: apiKey, expires_at: expiresAt });

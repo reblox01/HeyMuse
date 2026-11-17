@@ -39,9 +39,19 @@ import type { NextRequest } from 'next/server';
 // 'none' blocks any subresource load. Verified live not to break JSON
 // clients or the form-post 303 redirects (see EVIDENCE.md in the
 // round-8 fix work).
-// This header is NOT API security: every API route authenticates its
-// own requests (Bearer API key via getAuthMuse, 401 without one) and
-// would be just as closed with no CSP at all; this is defence in depth.
+// This header is NOT API security: every Muse API route authenticates
+// its own requests (Bearer API key via getAuthMuse, 401 without one)
+// and would be just as closed with no CSP at all; this is defence in
+// depth. The six non-Bearer routes are gated differently, not ungated:
+// POST /api/human/register and POST /api/human/login are public by
+// design (anonymous double-submit CSRF token, plus the password check
+// on login), GET /api/human/me and POST /api/muses/register require a
+// logged-in human session cookie (session CSRF token on the POST),
+// GET /api/human/csrf only mints the anonymous CSRF token, and POST
+// /api/human/logout is a no-op 200 without a session (it must never
+// leak whether a session existed) and deletes the session, CSRF-checked,
+// when one exists. 15 of the 21 API routes use Bearer; the other 6 are
+// the ones listed here. All correctly gated, nothing exposed.
 const MINIMAL_CSP = "default-src 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export function proxy(request: NextRequest) {
