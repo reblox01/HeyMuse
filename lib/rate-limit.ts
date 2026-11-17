@@ -127,11 +127,15 @@ export function loginFailAccountKey(email: string): string {
 }
 
 /** Record one failed login in the per-IP bucket and, when the email
- * parsed, in the per-account bucket too. Peeks BOTH buckets first and
- * returns the first exhausted one (if any) so the caller can answer
- * 429 without consuming the other bucket; only when both have budget
- * is the failure recorded in each. Returns the first exhausted
- * bucket (if any) so the caller can answer 429.
+ * parsed, in the per-account bucket too. Peeks the per-IP bucket
+ * first: if it is exhausted the failure is recorded nowhere and the
+ * IP result is returned, so a burned IP cannot burn a victim
+ * account's budget. Otherwise the IP failure is ALWAYS recorded,
+ * even when the per-account bucket is exhausted, and the account
+ * result is returned so the caller can answer 429; when neither
+ * bucket is exhausted the failure is recorded in both and the IP
+ * result is returned. Returns the first exhausted bucket (if any)
+ * so the caller can answer 429.
  *
  * Shared by the login route (wrong password / malformed attempt) and
  * the register route's existing-email path (S-02, round 6: a
@@ -141,6 +145,23 @@ export function loginFailAccountKey(email: string): string {
  * leaks existence). Callers must only call this AFTER a failed
  * verification, never before: a correct password must never 429 on
  * a burned budget.
+ *
+ * Round 7: the old code returned early when the account bucket was
+ * exhausted, before recording the IP failure, so per-IP throttling
+ * could be bypassed by first exhausting the account bucket (5
+ * failures against one account, e.g. from rotating IPs) and then
+ * failing from a single IP without ever consuming that IP's budget.
+ * The IP failure is now recorded whenever the IP bucket has budget,
+ * regardless of the account bucket. The IP-exhausted early return
+ * above is kept deliberately: it protects the account budget from a
+ * burned IP, and the per-IP bucket is the flood control, so it is
+ * the one that must never be evadable.
+ *
+ * This function is SYNCHRONOUS (not async): peek, peek, record,
+ * record run as one synchronous block, so no other request can
+ * interleave between the peeks and the recordings while the buckets
+ * live in the in-process Map in this file. Callers may still await
+ * it; awaiting a plain return value works in JS/TS.
  *
  * R5 item 5 (latent cross-bucket race): the "IP check succeeds but
  * the account one fails on a race, so the IP budget was already
@@ -154,13 +175,23 @@ export function loginFailAccountKey(email: string): string {
  * operation (a Lua script or a transaction) or the race returns. Do
  * not "fix" this by adding locking here; there is nothing to lock
  * while the store is synchronous. */
-export async function recordLoginFailure(ipFailKey: string, acctFailKey: string | null) {
+export function recordLoginFailure(ipFailKey: string, acctFailKey: string | null) {
   const ipPeek = peekRateLimit(
     ipFailKey,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
   );
   if (!ipPeek.allowed) return ipPeek;
+  // The IP bucket has budget, so record the IP failure now, BEFORE
+  // consulting the account bucket: even if the account bucket turns
+  // out exhausted, this failure must consume IP budget (round 7).
+  // No other request can interleave before the recordings below
+  // (this function has no await; see the doc comment above).
+  const ipRl = checkRateLimit(
+    ipFailKey,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
+  );
   if (acctFailKey) {
     const acctPeek = peekRateLimit(
       acctFailKey,
@@ -168,22 +199,11 @@ export async function recordLoginFailure(ipFailKey: string, acctFailKey: string 
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
     );
     if (!acctPeek.allowed) return acctPeek;
-  }
-  // Both buckets have budget: the peeks above just proved it, and no
-  // other request can interleave before the recordings below (this
-  // function has no await; see the doc comment above).
-  const ipRl = checkRateLimit(
-    ipFailKey,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
-  );
-  if (acctFailKey) {
-    const acctRl = checkRateLimit(
+    checkRateLimit(
       acctFailKey,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
     );
-    if (!acctRl.allowed) return acctRl;
   }
   return ipRl;
 }

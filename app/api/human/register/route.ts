@@ -123,9 +123,11 @@ export async function POST(req: Request) {
     // result discarded. Best-effort: the account already exists at
     // this point, so a ScryptBusyError (or any other error) here is
     // swallowed and registration still succeeds, it only loses the
-    // timing cover for this one request.
+    // timing cover for this one request. Round 7: req.signal is
+    // threaded through, so a disconnected client no longer burns a
+    // scrypt slot (~450ms) on a response that goes nowhere.
     try {
-      await verifyPassword(crypto.randomBytes(16).toString('hex'), DUMMY_PASSWORD_HASH);
+      await verifyPassword(crypto.randomBytes(16).toString('hex'), DUMMY_PASSWORD_HASH, req.signal);
     } catch (e) {
       console.warn('[heymuse-auth] fresh-register dummy scrypt failed, continuing', e);
     }
@@ -191,11 +193,27 @@ async function existingEmailResponseInner(
   const existing = rows[0];
   if (existing) {
     let ok = false;
+    // Round 7: a ScryptBusyError from the verify is swallowed and the
+    // request falls through to the normal 201 decoy below, exactly
+    // like the fresh path swallows a busy dummy verify and still
+    // returns 201. Returning 429 here instead distinguished a
+    // re-registration from a fresh registration under scrypt
+    // saturation (fresh 201 vs re-register 429 in the window where
+    // the first scrypt succeeded but the second found no slot).
+    // Swallowing reopens no oracle: both paths answer the same 201
+    // decoy, and the failure budget is only charged for a CONFIRMED
+    // wrong password (verifyPassword returned false), never for a
+    // verify that could not run. It weakens throttling only in that
+    // an unconfirmed attempt is not charged; the flood itself is
+    // still bounded by the scrypt semaphore (the first hashPassword
+    // scrypt 429s when saturated), the 5/hr per-IP register limit,
+    // and the failure budgets on every confirmed wrong password.
+    let busy = false;
     try {
       ok = await verifyPassword(password, existing.password_hash, req.signal);
     } catch (e) {
-      if (e instanceof ScryptBusyError) return rateLimited(1);
-      throw e;
+      if (e instanceof ScryptBusyError) busy = true;
+      else throw e;
     }
     if (ok) {
       const session = await createSession(existing.id);
@@ -221,8 +239,12 @@ async function existingEmailResponseInner(
     // and can never 429 here. The return is deliberately ignored:
     // answering 429 would distinguish a re-registration from a
     // fresh registration, so the normal 201 below is returned
-    // regardless of whether either bucket is exhausted.
-    await recordLoginFailure(`login-fail:${clientIp(req)}`, loginFailAccountKey(email));
+    // regardless of whether either bucket is exhausted. Skipped when
+    // the verify could not run at all (busy, round 7): no confirmed
+    // failure, so nothing to charge.
+    if (!busy) {
+      await recordLoginFailure(`login-fail:${clientIp(req)}`, loginFailAccountKey(email));
+    }
   }
   // Wrong password (or, defensively, no row survived the race):
   // same 201 and same body shape as a fresh registration, fresh
