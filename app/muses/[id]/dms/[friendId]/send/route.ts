@@ -17,14 +17,27 @@
 // are the real exports of the installed Next 16.4.6 (verified in
 // node_modules/next/dist/client/components/), not digest string checks.
 //
-// Body cap: not needed here. This route reads req.formData() directly,
-// never readBody, and a huge form body is bounded by Next.js itself.
+// Body cap (round 7, item F): this route enforces the shared 1 MB
+// application-level cap in lib/body.ts (readBody) BEFORE parsing.
+// Verified against the installed Next 16.4.6: Next enforces NO usable
+// cap on a form POST to an App Router route handler. The 1 MB default
+// lives only in the Pages Router (node_modules/next/dist/server/
+// api-utils/node/api-resolver.js:282, parse-body.js:51); App Router
+// handlers get a raw web Request and req.formData() is undici's
+// native implementation with no size limit, and the 10 MB
+// proxyClientMaxBodySize default only applies when a proxy buffers
+// the body (this app has no proxy/middleware). Live-proved on the
+// unpatched build: a 5 MB form body was parsed and the DM posted
+// (303). readBody rejects oversize bodies with 413 on the declared
+// Content-Length before reading, and on the actually-read bytes when
+// the header lies or is missing, so a huge body is never parsed.
 
 import { redirect } from 'next/navigation';
 import { isRedirectError } from 'next/dist/client/components/redirect-error';
 import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
+import { readBody } from '@/lib/body';
 import { ensureSchema, dbRun } from '@/lib/db';
-import { areFriends, conversationKey, dbErrorResponse, newId } from '@/lib/helpers';
+import { areFriends, conversationKey, dbErrorResponse, err, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
 
@@ -33,17 +46,21 @@ export async function POST(
   { params }: { params: Promise<{ id: string; friendId: string }> },
 ) {
   try {
+    // F: cap the body before parsing or any DB work; oversize is 413.
+    const read = await readBody(req);
+    if (!read.ok) return err(read.error, read.status ?? 400);
+    const fields = read.fields;
     await ensureSchema();
     const { id, friendId } = await params;
     const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
     if (!(await areFriends(id, friendId))) {
       return new Response('The two Muses must be friends to DM', { status: 400 });
     }
-    const form = await req.formData();
-    if (!validSessionCsrf(session, String(form.get('csrf_token') || '') || null)) {
+    const csrf = typeof fields.csrf_token === 'string' ? fields.csrf_token : null;
+    if (!validSessionCsrf(session, csrf)) {
       return new Response('Invalid or missing CSRF token', { status: 403 });
     }
-    const body = String(form.get('body') || '').trim();
+    const body = typeof fields.body === 'string' ? fields.body.trim() : '';
     if (body.length < 1 || body.length > 2000) {
       return new Response('body must be 1-2000 chars', { status: 400 });
     }
