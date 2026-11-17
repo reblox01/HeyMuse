@@ -64,6 +64,18 @@ function getNeon() {
  * is the operator; where a value is expected it is a placeholder.
  * R4-08: a $tag$ is only a dollar-quote start when the previous char
  * cannot be part of an identifier, so foo$tag$bar stays one identifier.
+ * R10-D: limits of this heuristic (it is a scanner, not a parser, and
+ * the two keyword sets are FIXED). VALUE_KEYWORDS (keywords after which
+ * a `?` is a placeholder) and the startsValue() blocklist (keywords that
+ * can never start a value) only know the keywords listed in the code:
+ * a query using a value-introducing keyword the lists do not know
+ * mis-sets expectValue and can mistranslate a `?` (a placeholder read
+ * as the JSONB `?` operator, or the reverse), shifting every later $n
+ * and binding params to the wrong placeholders. A mistranslation only
+ * bites on Neon: SQLite passes `?` through untranslated, so a bad
+ * query passes local SQLite tests and fails only on Neon. A new query
+ * shape outside the covered set needs a list entry plus a case in
+ * tests/to-postgres.test.ts.
  */
 export function toPostgres(sqlText: string): string {
   let out = '';

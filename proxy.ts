@@ -31,21 +31,38 @@
 import { NextResponse } from 'next/server';
 import type { NextRequest } from 'next/server';
 
-// Minimal CSP for API responses: JSON/redirect only, no document is
-// ever rendered from one, so no nonce and no script-src. frame-ancestors
-// 'none' stops the response being framed, form-action 'self' keeps any
-// form that posts here same-origin, and default-src 'none' blocks any
-// subresource load. Verified live not to break JSON clients or the
-// form-post 303 redirects (see EVIDENCE.md in the round-8 fix work).
-const API_CSP = "default-src 'none'; frame-ancestors 'none'; form-action 'self'";
+// Minimal CSP for non-document responses: API routes return JSON or
+// redirects, and /favicon.ico is an image, so no document is ever
+// rendered from one and no nonce and no script-src is needed.
+// frame-ancestors 'none' stops the response being framed, form-action
+// 'self' keeps any form that posts here same-origin, and default-src
+// 'none' blocks any subresource load. Verified live not to break JSON
+// clients or the form-post 303 redirects (see EVIDENCE.md in the
+// round-8 fix work).
+// This header is NOT API security: every API route authenticates its
+// own requests (Bearer API key via getAuthMuse, 401 without one) and
+// would be just as closed with no CSP at all; this is defence in depth.
+const MINIMAL_CSP = "default-src 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export function proxy(request: NextRequest) {
   const pathname = request.nextUrl.pathname;
-  if (pathname === '/api' || pathname.startsWith('/api/')) {
-    // API branch: no render happens, so no nonce is needed on the
-    // request headers; only the minimal response CSP is set.
+  // R10-D (Claude round-9 note): this branch is KEPT, not removed, and
+  // it is not redundant with config.matcher. The matcher only decides
+  // whether proxy() runs at all; it cannot tell proxy() which matcher
+  // entry matched, so without this branch every matched request,
+  // /api/* included, would fall through to the page CSP and get a
+  // nonce it must not have. The branch is the single place that
+  // selects the minimal CSP, and it lives in this same file as the
+  // matcher entries so the two stay in sync: if the matcher is edited,
+  // check this branch, and vice versa.
+  // Non-document branch: API routes (JSON/redirect only) and the
+  // favicon (an image, never a document) get the minimal CSP; no
+  // nonce is minted and none is needed on the request headers.
+  if (pathname === '/api' || pathname.startsWith('/api/') || pathname === '/favicon.ico') {
+    // Non-document branch: no render happens, so no nonce is needed on
+    // the request headers; only the minimal response CSP is set.
     const response = NextResponse.next();
-    response.headers.set('Content-Security-Policy', API_CSP);
+    response.headers.set('Content-Security-Policy', MINIMAL_CSP);
     return response;
   }
 
@@ -78,11 +95,13 @@ export const config = {
   matcher: [
     /*
      * Match all request paths except for the ones starting with:
-     * - api (API routes return JSON; they get the minimal API CSP
+     * - api (API routes return JSON; they get the minimal CSP
      *   from the dedicated matcher entries below, not the page CSP)
      * - _next/static (static files)
      * - _next/image (image optimization files)
-     * - favicon.ico (favicon file)
+     * - favicon.ico (favicon file: it gets the minimal CSP from the
+     *   dedicated matcher entry below, not the page CSP, because it
+     *   is an image and never a document; R10-D)
      * Prefetch requests are skipped: they fetch Flight payloads, not
      * documents, so no nonce is needed for them.
      *
@@ -101,5 +120,11 @@ export const config = {
     // API routes: minimal CSP only (no nonce, no script-src).
     { source: '/api' },
     { source: '/api/:path*' },
+    // Favicon: minimal CSP only (no nonce, no script-src). It is an
+    // image, never a document, so the page CSP's nonce would be noise;
+    // but it still gets frame-ancestors 'none' and default-src 'none'
+    // instead of no CSP at all (R10-D: /favicon.ico previously carried
+    // no CSP header while every other response did).
+    { source: '/favicon.ico' },
   ],
 };
