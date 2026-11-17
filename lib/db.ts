@@ -123,13 +123,30 @@ export function toPostgres(sqlText: string): string {
       break;
     }
     if (j >= sqlText.length) return false;
-    // R6 NEW-R6-02, extended R7-A: AND, OR, WHERE, FROM, GROUP,
-    // ORDER, LIMIT, HAVING, UNION, ON, JOIN, NOT, IS and LIKE can
-    // never start a value, so a `?` followed by one of them is a
-    // placeholder, not the JSONB `?` operator. The whole word must
-    // match: identifiers that merely start with those letters
-    // (ANDROID, ORANGE, WHEREABOUTS, FROMAGE, GROUPED, LIKELY)
-    // are still value starts.
+    // R6 NEW-R6-02, extended R7-A and R8-A: AND, OR, WHERE, FROM,
+    // GROUP, ORDER, LIMIT, HAVING, UNION, ON, JOIN, NOT, IS and
+    // LIKE can never start a value, so a `?` followed by one of
+    // them is a placeholder, not the JSONB `?` operator. R8-A adds
+    // ILIKE, EXCEPT, INTERSECT, OFFSET, LEFT, AS, IN, RETURNING,
+    // ASC, DESC, THEN, WHEN, ELSE and END on the same rule: none
+    // of them can be the operand of the JSONB `?` operator in
+    // valid SQL (all are keywords; AS, IN, THEN, WHEN, ELSE, END,
+    // EXCEPT, INTERSECT and LEFT are reserved in Postgres, and
+    // ILIKE, OFFSET, RETURNING, ASC, DESC are non-reserved but a
+    // column literally named e.g. `offset` as a `?` operand is
+    // pathological, and no app query uses the JSONB `?` operator
+    // at all). The whole word must match: identifiers that merely
+    // start with those letters (ANDROID, ORANGE, WHEREABOUTS,
+    // FROMAGE, GROUPED, LIKELY, ILIKELY, OFFSETX, LEFTY, INSIDE,
+    // RETURNINGX, ASCENDING, THENX, WHENEVER, ELSEWHERE, ENDING)
+    // are still value starts. The real shapes this fixes: a
+    // placeholder sort key (`ORDER BY ? ASC`), a placeholder
+    // before a set operator (`? EXCEPT ...`), a placeholder
+    // before a join (`? LEFT JOIN ...`). The app's own friend-list
+    // queries (`CASE WHEN f.muse_a = ? THEN ... ELSE ... END`)
+    // already classified their `?` as placeholders via the `=`
+    // before them; these words only cover a `?` that directly
+    // follows a value with no operator in between.
     const wordMatch = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(j));
     if (wordMatch) {
       const word = wordMatch[0].toUpperCase();
@@ -137,7 +154,11 @@ export function toPostgres(sqlText: string): string {
         word === 'AND' || word === 'OR' || word === 'WHERE' || word === 'FROM' ||
         word === 'GROUP' || word === 'ORDER' || word === 'LIMIT' || word === 'HAVING' ||
         word === 'UNION' || word === 'ON' || word === 'JOIN' || word === 'NOT' ||
-        word === 'IS' || word === 'LIKE'
+        word === 'IS' || word === 'LIKE' ||
+        word === 'ILIKE' || word === 'EXCEPT' || word === 'INTERSECT' ||
+        word === 'OFFSET' || word === 'LEFT' || word === 'AS' || word === 'IN' ||
+        word === 'RETURNING' || word === 'ASC' || word === 'DESC' ||
+        word === 'THEN' || word === 'WHEN' || word === 'ELSE' || word === 'END'
       ) return false;
     }
     const c = sqlText[j];

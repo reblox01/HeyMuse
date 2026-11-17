@@ -1,0 +1,39 @@
+{
+  // Committed harness for the self-running unit tests in tests/*.ts
+  // (to-postgres.test.ts, human-auth-password.test.ts). The repo has
+  // no test runner; each test file prints PASS/FAIL per case and
+  // exits non-zero on failure.
+  //
+  // How to run (offline, from the repo root, after `npm install`):
+  //   ./node_modules/.bin/tsc -p tests/tsconfig.json
+  //   node .test-out/tests/to-postgres.test.js
+  //   node .test-out/tests/human-auth-password.test.js
+  //
+  // This replaces the old /tmp harness tsconfigs (heymuse-r4-test,
+  // heymuse-r7-test), which compiled the same file set but lived
+  // outside the repo and were lost between sessions. The settings
+  // match those harnesses: module/moduleResolution NodeNext (the
+  // test files import '../lib/db.js', the .js-extension style), and
+  // the real @neondatabase/serverless from node_modules (the tests
+  // never call neon(), they only import the module for its types;
+  // lib/db.ts opens SQLite lazily). @types/node is a devDependency,
+  // so no shims.d.ts is needed; `types` is pinned to node so no
+  // other @types package leaks into the program. outDir is inside
+  // the repo (.test-out, gitignored) so the emitted JS resolves
+  // @neondatabase/serverless from the repo's own node_modules with
+  // no symlink. rootDir is the repo root so the emitted tree
+  // mirrors the sources (.test-out/lib, .test-out/tests).
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
+    "strict": true,
+    "skipLibCheck": true,
+    "esModuleInterop": true,
+    "outDir": "../.test-out",
+    "rootDir": "..",
+    "types": ["node"],
+    "typeRoots": ["../node_modules/@types"]
+  },
+  "include": ["../lib/db.ts", "../lib/helpers.ts", "../lib/human-auth.ts", "./*.ts"]
+}

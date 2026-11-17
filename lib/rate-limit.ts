@@ -157,19 +157,21 @@ export function loginFailAccountKey(email: string): string {
  * burned IP, and the per-IP bucket is the flood control, so it is
  * the one that must never be evadable.
  *
- * This function is SYNCHRONOUS (not async): peek, peek, record,
- * record run as one synchronous block, so no other request can
- * interleave between the peeks and the recordings while the buckets
- * live in the in-process Map in this file. Callers may still await
- * it; awaiting a plain return value works in JS/TS.
+ * This function is SYNCHRONOUS (not async): peek IP, record IP,
+ * peek account, record account run as one synchronous block, so no
+ * other request can interleave between the peeks and the recordings
+ * while the buckets live in the in-process Map in this file.
+ * Callers may still await it; awaiting a plain return value works
+ * in JS/TS.
  *
  * R5 item 5 (latent cross-bucket race): the "IP check succeeds but
  * the account one fails on a race, so the IP budget was already
  * consumed for a request answered 429" case cannot happen with the
- * current store. This whole function contains no await: peek, peek,
- * record, record run as one synchronous block, so no other request
- * can interleave between the peeks and the recordings while the
- * buckets live in the in-process Map in this file. The residual is
+ * current store. This whole function contains no await: peek IP,
+ * record IP, peek account, record account run as one synchronous
+ * block, so no other request can interleave between the peeks and
+ * the recordings while the buckets live in the in-process Map in
+ * this file. The residual is
  * for a future shared store (Redis/DB): if the buckets ever move to
  * an async backend, peek-then-record must become one atomic
  * operation (a Lua script or a transaction) or the race returns. Do

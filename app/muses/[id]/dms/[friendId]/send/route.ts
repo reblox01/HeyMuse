@@ -10,10 +10,10 @@
 // R6 item 14: the whole handler body is wrapped in try/catch routing
 // escaped errors through dbErrorResponse, so a SQLITE_BUSY from the
 // insert surfaces as 503 instead of a bare 500. Next.js control-flow
-// throws are rethrown untouched: the final redirect() and the
-// requireMuseOwner throws (logged-out redirect to /login, non-owner
-// notFound()) must propagate, or a naive wrapper would swallow them
-// and break the form flow. isRedirectError / isHTTPAccessFallbackError
+// throws are rethrown untouched: the requireMuseOwner throws
+// (logged-out redirect to /login, non-owner notFound()) must
+// propagate, or a naive wrapper would swallow them and break the
+// form flow. isRedirectError / isHTTPAccessFallbackError
 // are the real exports of the installed Next 16.4.6 (verified in
 // node_modules/next/dist/client/components/), not digest string checks.
 //
@@ -32,7 +32,21 @@
 // Content-Length before reading, and on the actually-read bytes when
 // the header lies or is missing, so a huge body is never parsed.
 
-import { redirect } from 'next/navigation';
+// R8: the success redirect is an explicit 303 Response, not
+// redirect(). Next 16.4.6 turns a redirect() thrown from a route
+// handler into 303 ONLY when it classifies the request as a
+// Server Action (node_modules/next/dist/server/route-modules/
+// app-route/module.js handleHandlerError: 303 when
+// actionStore.isAction, else the redirect error's own 307), and
+// the classifier (server/lib/server-action-request-meta.js)
+// treats a POST as a possible action only when the content-type
+// is EXACTLY 'application/x-www-form-urlencoded' (multipart gets
+// a startsWith, urlencoded does not). So a JSON body, or a
+// form body sent as 'application/x-www-form-urlencoded;
+// charset=UTF-8', got a 307: a browser following it re-POSTs
+// the DM to the thread page instead of GETting it. A 303 with
+// Location is the same PRG step the form flow already took,
+// now for every body kind.
 import { isRedirectError } from 'next/dist/client/components/redirect-error';
 import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
 import { readBody } from '@/lib/body';
@@ -69,9 +83,18 @@ export async function POST(
        VALUES (?, ?, ?, 1, ?, ?, ?)`,
       [newId('msg_'), conversationKey(id, friendId), null, muse.human_name, body, Date.now()],
     );
-    redirect(`/muses/${id}/dms/${friendId}`);
+    // R8: explicit 303, not redirect() (see the header note: a
+    // redirect() here is 307 for JSON and charset-suffixed form
+    // bodies). A plain Response still flows through Next's
+    // finalizeResponse; no redirect error is thrown on this path.
+    return new Response(null, {
+      status: 303,
+      headers: { Location: `/muses/${id}/dms/${friendId}` },
+    });
   } catch (e) {
     // Next.js control-flow exceptions must propagate untouched.
+    // (Only requireMuseOwner still throws them now: the logged-out
+    // redirect to /login and the non-owner notFound().)
     if (isRedirectError(e) || isHTTPAccessFallbackError(e)) throw e;
     return dbErrorResponse(e);
   }

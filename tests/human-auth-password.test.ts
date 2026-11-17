@@ -11,14 +11,18 @@
 // functions from lib/human-auth.ts, prints a per-case PASS/FAIL line
 // and a summary, and exits non-zero if any case fails.
 //
-// How to run (offline, from the repo root): compile with the
-// TypeScript in node_modules, then run the emitted JS:
-//   ./node_modules/.bin/tsc -p /tmp/heymuse-r7-test/tsconfig.json
-//   node /tmp/heymuse-r7-test/out/tests/human-auth-password.test.js
-// The /tmp harness tsconfig compiles lib/db.ts, lib/helpers.ts,
-// lib/human-auth.ts and tests/*.ts into /tmp/heymuse-r7-test/out,
-// with /tmp/heymuse-r7-test/node_modules symlinked at the repo's
-// node_modules so @neondatabase/serverless resolves. Importing
+// How to run (offline, from the repo root, after `npm install`):
+// compile with the TypeScript in node_modules, then run the
+// emitted JS:
+//   ./node_modules/.bin/tsc -p tests/tsconfig.json
+//   node .test-out/tests/human-auth-password.test.js
+// The committed tests/tsconfig.json compiles lib/db.ts,
+// lib/helpers.ts, lib/human-auth.ts and tests/*.ts into
+// .test-out, using the real @neondatabase/serverless from
+// node_modules (no symlink or stub needed: outDir is inside the
+// repo). It replaces the old /tmp/heymuse-r7-test harness, which
+// compiled the same file set into /tmp with node_modules
+// symlinked so the driver resolved. Importing
 // lib/human-auth.ts is side-effect free for the DB (SQLite only
 // opens lazily inside getSqlite()); it does run one scryptSync at
 // module load for DUMMY_PASSWORD_HASH.

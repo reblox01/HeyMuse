@@ -7,29 +7,20 @@
 // prints a per-case PASS/FAIL line and a summary, and exits non-zero
 // if any case fails.
 //
-// How to run (offline, from the repo root):
-//   1. Compile with the TypeScript from the npm cache (no install needed
-//      in the repo; typescript is a devDependency but node_modules is
-//      not present in this worktree):
-//        /tmp/tsc-probe/node_modules/.bin/tsc -p /tmp/heymuse-r4-test/tsconfig.json
-//      The /tmp/heymuse-r4-test/tsconfig.json compiles lib/db.ts and this
-//      file into /tmp/heymuse-r4-test/out/heymuse-r4-scanner/{lib,tests},
-//      with a stub @neondatabase/serverless module (index.d.ts + index.js)
-//      that only satisfies the import; the tests never call neon(), they
-//      only call toPostgres(). The tsconfig also pulls in
-//      /tmp/heymuse-r4-test/shims.d.ts, minimal ambient declarations for
-//      the node: builtins, because @types/node is not installed here.
-//      (The stub is needed because the real driver is not installed;
-//      a plain `npm install` in the repo provides the real one.)
-//   2. node /tmp/heymuse-r4-test/out/heymuse-r4-scanner/tests/to-postgres.test.js
-//
-// If the /tmp harness is gone, recreate it: a tsconfig with
-// module/moduleResolution NodeNext, outDir <dir>/out, rootDir /tmp,
-// a stub package under <dir>/node_modules/@neondatabase/serverless
-// whose index.js exports a neon() that throws if called, and a
-// shims.d.ts with ambient declarations for node:crypto, node:fs,
-// node:path, node:sqlite, node:assert/strict, @neondatabase/serverless,
-// plus a global `process` declaration.
+// How to run (offline, from the repo root, after `npm install`):
+//   ./node_modules/.bin/tsc -p tests/tsconfig.json
+//   node .test-out/tests/to-postgres.test.js
+// The committed tests/tsconfig.json compiles lib/db.ts,
+// lib/helpers.ts, lib/human-auth.ts and tests/*.ts into
+// .test-out/{lib,tests}, using the real @neondatabase/serverless
+// from node_modules (the tests never call neon(), they only call
+// toPostgres()). It replaces the old /tmp harnesses
+// (heymuse-r4-test, heymuse-r7-test), which compiled the same
+// file set but lived outside the repo: a stub @neondatabase/
+// serverless module and a shims.d.ts for the node: builtins were
+// only needed there because node_modules was not present in that
+// worktree; a plain `npm install` in the repo provides the real
+// driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
 import { toPostgres } from '../lib/db.js';
@@ -403,6 +394,153 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     '? before LIKELY is still the operator',
     'SELECT data ? LIKELY FROM t',
     'SELECT data ? LIKELY FROM t',
+  ],
+
+  // R8-A: the same rule extends to ILIKE, EXCEPT, INTERSECT,
+  // OFFSET, LEFT, AS, IN, RETURNING, ASC, DESC, THEN, WHEN, ELSE
+  // and END: none of them can be the operand of the JSONB `?`
+  // operator, so a `?` before one is a placeholder. The whole-word
+  // match still applies (ILIKELY, OFFSETX, LEFTY, ... stay
+  // value starts).
+  [
+    '? before ILIKE is a placeholder',
+    "SELECT * FROM t WHERE x ? ILIKE 'a%'",
+    "SELECT * FROM t WHERE x $1 ILIKE 'a%'",
+  ],
+  [
+    '? before EXCEPT is a placeholder',
+    'SELECT * FROM t WHERE x ? EXCEPT SELECT * FROM u',
+    'SELECT * FROM t WHERE x $1 EXCEPT SELECT * FROM u',
+  ],
+  [
+    '? before INTERSECT is a placeholder',
+    'SELECT * FROM t WHERE x ? INTERSECT SELECT * FROM u',
+    'SELECT * FROM t WHERE x $1 INTERSECT SELECT * FROM u',
+  ],
+  [
+    '? before OFFSET is a placeholder',
+    'SELECT * FROM t WHERE x ? OFFSET 1',
+    'SELECT * FROM t WHERE x $1 OFFSET 1',
+  ],
+  [
+    '? before LEFT is a placeholder',
+    'SELECT * FROM t WHERE x ? LEFT JOIN u ON y = z',
+    'SELECT * FROM t WHERE x $1 LEFT JOIN u ON y = z',
+  ],
+  [
+    '? before AS is a placeholder',
+    'SELECT x ? AS y FROM t',
+    'SELECT x $1 AS y FROM t',
+  ],
+  [
+    '? before IN is a placeholder',
+    'SELECT * FROM t WHERE x ? IN (1, 2)',
+    'SELECT * FROM t WHERE x $1 IN (1, 2)',
+  ],
+  [
+    '? before RETURNING is a placeholder',
+    'DELETE FROM t WHERE x ? RETURNING id',
+    'DELETE FROM t WHERE x $1 RETURNING id',
+  ],
+  [
+    '? before ASC is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? ASC',
+    'SELECT * FROM t ORDER BY $1 ASC',
+  ],
+  [
+    '? before DESC is a placeholder (ORDER BY sort key)',
+    'SELECT * FROM t ORDER BY ? DESC',
+    'SELECT * FROM t ORDER BY $1 DESC',
+  ],
+  [
+    '? before THEN is a placeholder (CASE condition)',
+    'SELECT CASE WHEN x ? THEN ? ELSE ? END FROM t',
+    'SELECT CASE WHEN x $1 THEN $2 ELSE $3 END FROM t',
+  ],
+  [
+    '? before WHEN is a placeholder (second CASE branch)',
+    'SELECT CASE WHEN x THEN ? WHEN y ? THEN ? END FROM t',
+    'SELECT CASE WHEN x THEN $1 WHEN y $2 THEN $3 END FROM t',
+  ],
+  [
+    '? before ELSE is a placeholder (CASE condition)',
+    'SELECT CASE WHEN x ? ELSE ? END FROM t',
+    'SELECT CASE WHEN x $1 ELSE $2 END FROM t',
+  ],
+  [
+    '? before END is a placeholder (CASE condition)',
+    'SELECT CASE WHEN x ? END FROM t',
+    'SELECT CASE WHEN x $1 END FROM t',
+  ],
+  [
+    '? before ILIKELY is still the operator',
+    'SELECT data ? ILIKELY FROM t',
+    'SELECT data ? ILIKELY FROM t',
+  ],
+  [
+    '? before EXCEPTIONAL is still the operator',
+    'SELECT data ? EXCEPTIONAL FROM t',
+    'SELECT data ? EXCEPTIONAL FROM t',
+  ],
+  [
+    '? before INTERSECTING is still the operator',
+    'SELECT data ? INTERSECTING FROM t',
+    'SELECT data ? INTERSECTING FROM t',
+  ],
+  [
+    '? before OFFSETX is still the operator',
+    'SELECT data ? OFFSETX FROM t',
+    'SELECT data ? OFFSETX FROM t',
+  ],
+  [
+    '? before LEFTY is still the operator',
+    'SELECT data ? LEFTY FROM t',
+    'SELECT data ? LEFTY FROM t',
+  ],
+  [
+    '? before ASX is still the operator',
+    'SELECT data ? ASX FROM t',
+    'SELECT data ? ASX FROM t',
+  ],
+  [
+    '? before INSIDE is still the operator',
+    'SELECT data ? INSIDE FROM t',
+    'SELECT data ? INSIDE FROM t',
+  ],
+  [
+    '? before RETURNINGX is still the operator',
+    'SELECT data ? RETURNINGX FROM t',
+    'SELECT data ? RETURNINGX FROM t',
+  ],
+  [
+    '? before ASCENDING is still the operator',
+    'SELECT data ? ASCENDING FROM t',
+    'SELECT data ? ASCENDING FROM t',
+  ],
+  [
+    '? before DESCENDING is still the operator',
+    'SELECT data ? DESCENDING FROM t',
+    'SELECT data ? DESCENDING FROM t',
+  ],
+  [
+    '? before THENX is still the operator',
+    'SELECT data ? THENX FROM t',
+    'SELECT data ? THENX FROM t',
+  ],
+  [
+    '? before WHENEVER is still the operator',
+    'SELECT data ? WHENEVER FROM t',
+    'SELECT data ? WHENEVER FROM t',
+  ],
+  [
+    '? before ELSEWHERE is still the operator',
+    'SELECT data ? ELSEWHERE FROM t',
+    'SELECT data ? ELSEWHERE FROM t',
+  ],
+  [
+    '? before ENDING is still the operator',
+    'SELECT data ? ENDING FROM t',
+    'SELECT data ? ENDING FROM t',
   ],
 
   // Regression: ordinary placeholders translate in order.
