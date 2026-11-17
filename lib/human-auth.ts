@@ -884,7 +884,8 @@ function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): bo
  * in a single direction (a repeated digit column counts either way,
  * but at least one step must move, except for the R8 two-key
  * alternation '1b1b1b', where neither the digit nor the letter key
- * moves at all), the letter keys' rows move
+ * moves at all; R10-F2: that case fires only when the window is the
+ * whole password, see the digitDir === 0 branch below), the letter keys' rows move
  * monotonically (down the rows, up the rows, or flat, as in the
  * home-row 'a1s2d3'), and every letter sits within one column of
  * the digits' column span, so the whole walk stays in one area of
@@ -897,7 +898,7 @@ function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): bo
  * columns jumping by more than one, so it passes. Any 6-window of
  * a longer zigzag is itself a zigzag, so sliding 6-windows catches
  * zigzags of any length, exactly like the column walk. */
-function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): boolean {
+function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>, wholeForm: boolean): boolean {
   const pos: Array<[number, number]> = [];
   for (const ch of window) {
     const p = keyPos.get(ch);
@@ -933,6 +934,10 @@ function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): bo
     // several columns ('1a1s1d') is not this pattern and stays out
     // of scope. Note a constant digit + constant letter is also a
     // period-2 repetition, caught by the hasKeyboardWalk check.
+    // R10-F2: like the period-2 check, this fires only when the
+    // window IS the whole password: the same alternation embedded
+    // in a longer mixed password ('K7$1b1b1b9!') is not mashing.
+    if (!wholeForm) return false;
     const letterCols = new Set(letters.map(([c]) => c));
     return letterCols.size === 1;
   }
@@ -1129,6 +1134,16 @@ function hasKeyboardWalk(v: string): boolean {
   // too. Either form catching a walk rejects the password.
   const forms = [v.toLowerCase(), stripEdges(stripSeparators(v.toLowerCase()))];
   for (const s of forms) {
+    // R10-F2: a two-key alternation ('1b1b1b', 'ababab') is mashing
+    // only when it IS the password, not a 6-char run inside a longer
+    // mixed password: 'K7$xyxyxy9!' contains the period-2 window
+    // 'xyxyxy' but is strong, and the old any-window check flagged
+    // it. The whole-form check still rejects '1b1b1b1b' and
+    // '3k3k3k3k' (the form itself is the alternation) and
+    // 'ababab12' (its stripped form is 'ababab'). Short stripped
+    // forms (< 6) are exempt: no 6-window could flag them before,
+    // so flagging them now would be a new rejection.
+    if (s.length >= 6 && isPeriodicWindow(s, 2)) return true;
     for (const row of KEYBOARD_ROWS) {
       const reversed = [...row].reverse().join('');
       for (const seq of [row, reversed]) {
@@ -1148,17 +1163,13 @@ function hasKeyboardWalk(v: string): boolean {
     // QWERTY walk only in the QWERTY map.
     for (let i = 0; i + 6 <= s.length; i++) {
       const window = s.slice(i, i + 6);
-      // R8 item 4: a two-key alternation ('1b1b1b', 'ababab') is a
-      // repetition, not a password, whatever keys are involved: the
-      // column and zigzag matchers both miss it (digit columns do
-      // not move, column steps are too wide). Period 2 only is
-      // checked here without a keyboard condition: period-3/4
-      // repetitions are ordinary words too often ('murmur',
-      // 'tartar'), so those stay gated on the keyboard columns in
-      // isColumnWalk / singleColumnIsWalk.
-      if (isPeriodicWindow(window, 2)) return true;
+      // R10-F2: the old any-window period-2 check lived here and
+      // flagged 'K7$xyxyxy9!' for its 'xyxyxy' window. Period 2 is
+      // now checked whole-form above, without a keyboard condition:
+      // period-3/4 repetitions stay gated on the keyboard columns
+      // in isColumnWalk / singleColumnIsWalk ('murmur', 'tartar').
       for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
-        if (isColumnWalk(window, keyPos) || isZigzagWalk(window, keyPos)) return true;
+        if (isColumnWalk(window, keyPos) || isZigzagWalk(window, keyPos, window.length === s.length)) return true;
         if (isShortWalkWindow(window, keyPos)) return true;
       }
     }

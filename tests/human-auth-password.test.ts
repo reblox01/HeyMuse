@@ -90,6 +90,20 @@ const cases: Array<[string, boolean, string]> = [
   ['1b1b1b1b', false, 'two-key alternation 1b1b1b1b rejected'],
   ['3k3k3k3k', false, 'two-key alternation 3k3k3k3k rejected'],
   ['ababab12', false, 'two-key alternation ababab12 rejected'],
+  // R10-F2: a period-2 run inside a longer mixed password is not
+  // mashing; only a password that IS the alternation is rejected.
+  // 'K7$xyxyxy9!' was falsely rejected for its 'xyxyxy' window.
+  ['K7$xyxyxy9!', true, 'R10-F2 strong password with xyxyxy run accepted'],
+  ['K7$1b1b1b9!', true, 'R10-F2 strong password with embedded 1b1b1b accepted'],
+  ['1b1b1b', false, 'R10-F2 two-key alternation 1b1b1b still rejected'],
+  ['ababab', false, 'R10-F2 two-key alternation ababab still rejected'],
+  // R10-F4: doubling a strong password is not a keyboard walk.
+  // No fix was needed: the walk checks are 6-window checks with
+  // periods 2/3/4 only, and doubling adds no new walk window, so
+  // the doubled password already passes. Locked in by these cases.
+  ['K7$mQ2!vX9pL4#zK7$mQ2!vX9pL4#z', true, 'R10-F4 doubled strong password accepted'],
+  ['BlueSky$42FalconBlueSky$42Falcon', true, 'R10-F4 doubled mixed password accepted'],
+  ['Treasure9!Treasure9!', true, 'R10-F4 doubled ordinary password accepted'],
   // R8 guards against overreach: ordinary words that sit in two
   // adjacent columns, or repeat with period 3, must still pass.
   // A blanket two-column rule would reject 'seeded', 'deferred'
