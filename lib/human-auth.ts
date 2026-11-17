@@ -248,15 +248,34 @@ async function withScryptSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Pr
   work.then(releaseSlot, releaseSlot);
   if (!signal) return await work;
   const abortError = new ScryptBusyError('Authentication aborted, retry shortly');
+  // R7-L: the abort listener is named and removed once the race
+  // settles. The old code added an anonymous listener with no
+  // removal path: when the work won the race the listener stayed
+  // attached to the caller's signal, one per scrypt, until the
+  // signal itself was collected (12 sequential hashPassword calls
+  // sharing one signal left 12 'abort' listeners behind, silently:
+  // Node emits no MaxListenersExceededWarning for an EventTarget
+  // signal). acquireQueued already removes its listener in a
+  // finally; this matches that pattern. When the abort wins the
+  // race the listener already fired (once: true auto-removes it)
+  // and the remove below is a no-op. A removed listener can never
+  // reject the `aborted` promise afterwards, so it simply never
+  // settles, which is safe to collect.
+  let onAbort: (() => void) | null = null;
   const aborted = new Promise<never>((_resolve, reject) => {
     if (signal.aborted) reject(abortError);
-    else signal.addEventListener('abort', () => reject(abortError), { once: true });
+    else {
+      onAbort = () => reject(abortError);
+      signal.addEventListener('abort', onAbort, { once: true });
+    }
   });
   try {
     return await Promise.race([work, aborted]);
   } catch (e) {
     if (e === abortError) scryptRejected += 1;
     throw e;
+  } finally {
+    if (onAbort) signal.removeEventListener('abort', onAbort);
   }
 }
 
@@ -616,9 +635,16 @@ function wildcardMatchesCommon(v: string): boolean {
   return false;
 }
 
-/** QWERTY rows for the keyboard-walk check. A 6+ character run along
- * one row (either direction) is a walk, not a password. */
-const KEYBOARD_ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
+/** Keyboard rows for the keyboard-walk check. A 6+ character run
+ * along one row (either direction) is a walk, not a password.
+ * QWERTY rows first, then the AZERTY rows (R7-C; Morocco uses
+ * AZERTY, so 'azerty' is the AZERTY 'qwerty' and 'wxcvbn' its
+ * bottom row: AZERTY rows are 'azertyuiop', 'qsdfghjklm',
+ * 'wxcvbn', ISO/IEC 22121-2:2023). */
+const KEYBOARD_ROWS = [
+  'qwertyuiop', 'asdfghjkl', 'zxcvbnm',
+  'azertyuiop', 'qsdfghjklm', 'wxcvbn',
+];
 
 /** QWERTY columns, top to bottom, for the keyboard-COLUMN walk check
  * (NEW-R6-04, round 6; the GPT round-6 Low is the same gap: rows
@@ -639,6 +665,25 @@ const KEYBOARD_COLUMNS = [
   '0p;/',
 ];
 
+/** AZERTY columns, top to bottom (R7-C; same shape as
+ * KEYBOARD_COLUMNS, from the AZERTY rows above). The digit row is
+ * the shifted layer on AZERTY, so the digits sit above the same
+ * columns as on QWERTY ('1' above a/q/w, '2' above z/s/x, ...).
+ * The bottom row ends ', ; : !' where QWERTY has 'm , . /', so the
+ * last four columns differ ('7uj,', '8ik;', '9ol:', '0pm!'). */
+const AZERTY_COLUMNS = [
+  '1aqw',
+  '2zsx',
+  '3edc',
+  '4rfv',
+  '5tgb',
+  '6yhn',
+  '7uj,',
+  '8ik;',
+  '9ol:',
+  '0pm!',
+];
+
 /** Key -> [column, row] for the column-walk check, built from
  * KEYBOARD_COLUMNS so the two cannot drift apart. Shifted digits fold
  * to their unshifted key ('!' is the '1' key, '@' the '2' key, ...),
@@ -653,27 +698,52 @@ for (let c = 0; c < KEYBOARD_COLUMNS.length; c++) {
 }
 for (let c = 0; c < 10; c++) KEYBOARD_KEY_POS.set('!@#$%^&*()'[c]!, [c, 0]);
 
+/** AZERTY Key -> [column, row], built from AZERTY_COLUMNS the same
+ * way. Kept as a SEPARATE map from KEYBOARD_KEY_POS: several keys
+ * sit in different columns on the two layouts ('a' is column 0 row
+ * 2 on QWERTY but column 0 row 1 on AZERTY, 'w' column 1 row 1 vs
+ * column 0 row 3), so one merged map would give them two positions
+ * and the walk checks would read nonsense. The unshifted number-row
+ * keys ('&', 'é', '"', "'", '(', '-', 'è', '_', 'ç', 'à') are the
+ * same physical keys as the digits 1-0, so they fold to the digit
+ * columns exactly like the shifted digits do on QWERTY; '!' is the
+ * last key of the AZERTY bottom row (column 9, row 3), not the
+ * shifted '1'. Keys outside the ten columns ('²', ')', '=', 'ù',
+ * '^', '$', '*', '<') are not mapped and break a walk window. */
+const AZERTY_KEY_POS = new Map<string, [number, number]>();
+for (let c = 0; c < AZERTY_COLUMNS.length; c++) {
+  const col = AZERTY_COLUMNS[c]!;
+  for (let r = 0; r < col.length; r++) AZERTY_KEY_POS.set(col[r]!, [c, r]);
+}
+for (let c = 0; c < 10; c++) AZERTY_KEY_POS.set('&é"\'(-è_çà'[c]!, [c, 0]);
+
 /** True when the 6-character window reads as a walk down/up adjacent
- * QWERTY columns: the columns move monotonically left-to-right (or
- * right-to-left) in steps of 0 or 1, spanning at least two columns,
- * and inside each column the rows move monotonically up or down (a
- * repeated key counts either way). The direction flips freely between
- * columns ('1qazxsw2' goes down column 1 then up column 2,
- * 'qazwsxedc' goes down columns 1, 2 and 3), so no single serpentine
- * string can list these walks: the check is structural, not a
- * substring lookup. A single serpentine traversal (columns left to
- * right, alternating top-down / bottom-up, plus its reverse) catches
- * only '1qazxsw2' and '3edcvfr4' of the five live cases and misses
- * 'qazwsxedc', 'zaq1xsw2' and '!qaz2wsx', which is why this matcher
- * is used instead. Deliberately NOT a fully general "any adjacent
- * keys" walk: ordinary words step between adjacent keys all the time
+ * columns in the given layout map: the columns move monotonically
+ * left-to-right (or right-to-left) in steps of 0 or 1, and inside
+ * each column the rows move monotonically up or down (a repeated key
+ * counts either way). The direction flips freely between columns
+ * ('1qazxsw2' goes down column 1 then up column 2, 'qazwsxedc' goes
+ * down columns 1, 2 and 3), so no single serpentine string can list
+ * these walks: the check is structural, not a substring lookup. A
+ * single serpentine traversal (columns left to right, alternating
+ * top-down / bottom-up, plus its reverse) catches only '1qazxsw2'
+ * and '3edcvfr4' of the five live cases and misses 'qazwsxedc',
+ * 'zaq1xsw2' and '!qaz2wsx', which is why this matcher is used
+ * instead. Deliberately NOT a fully general "any adjacent keys"
+ * walk: ordinary words step between adjacent keys all the time
  * ('treasure' walks t-r-e-a-s-u-r-e across neighbouring keys) but
  * their columns jump back and forth, so they fail the monotonic
- * column test and still pass. */
-function isColumnWalk(window: string): boolean {
+ * column test and still pass.
+ * R7-C: a window that never leaves its column IS now a walk too:
+ * a 6-key run in a single 4-key column needs repeats, so it is
+ * mashing ('1qaz1qaz', '1111qqqq'), not a password. No ordinary
+ * word false-positives: a 6-letter window in one column can only
+ * use that column's 3 letters (e.g. {e, d, c} or {q, a, z}), and
+ * no ordinary word is spelled from a single column's letters. */
+function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): boolean {
   const pos: Array<[number, number]> = [];
   for (const ch of window) {
-    const p = KEYBOARD_KEY_POS.get(ch);
+    const p = keyPos.get(ch);
     if (!p) return false;
     pos.push(p);
   }
@@ -687,9 +757,8 @@ function isColumnWalk(window: string): boolean {
       else if (colDir !== dc) return false;
     }
   }
-  // Never left its column: mashing one column is not a walk across
-  // columns (a 6-key run in a single 4-key column needs repeats).
-  if (colDir === 0) return false;
+  // Never left its column: mashing one column (R7-C, see above).
+  if (colDir === 0) return true;
   // Inside each column, the rows must move monotonically up or down,
   // in steps of 0 or 1: a jump of 2+ rows skips a key, so it is not a
   // straight vertical run.
@@ -711,6 +780,72 @@ function isColumnWalk(window: string): boolean {
   return true;
 }
 
+/** True when the window reads as a zigzag walk (R7-C): it strictly
+ * alternates between the digit row (row 0) and the letter rows
+ * ('q1w2a3z4', its reverse '4z3a2w1q', the right-side 'p0o9i8u7',
+ * the AZERTY 'a1z2q3w4'), the digit keys step one column at a time
+ * in a single direction (a repeated digit column counts either way,
+ * but at least one step must move), the letter keys' rows move
+ * monotonically (down the rows, up the rows, or flat, as in the
+ * home-row 'a1s2d3'), and every letter sits within one column of
+ * the digits' column span, so the whole walk stays in one area of
+ * the keyboard. The column-span bound is what keeps ordinary
+ * passwords out: 'q9a8z7' (letters far left, digits far right) and
+ * 'a1b2c3' (the 'b' sits outside the 1-2-3 span) both pass, while a
+ * genuine zigzag like 'e3r4t5' (each letter under its digit) is
+ * caught. The digit steps are the tight guard: a password that
+ * merely alternates letters and digits ('K7$mQ2!...') has digit
+ * columns jumping by more than one, so it passes. Any 6-window of
+ * a longer zigzag is itself a zigzag, so sliding 6-windows catches
+ * zigzags of any length, exactly like the column walk. */
+function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): boolean {
+  const pos: Array<[number, number]> = [];
+  for (const ch of window) {
+    const p = keyPos.get(ch);
+    if (!p) return false;
+    pos.push(p);
+  }
+  // Strict alternation digit-row / letter-row, starting on either.
+  for (let i = 1; i < pos.length; i++) {
+    if ((pos[i]![1] === 0) === (pos[i - 1]![1] === 0)) return false;
+  }
+  const digits = pos.filter(([, r]) => r === 0);
+  const letters = pos.filter(([, r]) => r !== 0);
+  // Digit columns step 0 or 1 in one direction only, with at least
+  // one real step (all-equal digit columns is the single-column
+  // case, caught by isColumnWalk instead).
+  let digitDir = 0; // +1 ascending, -1 descending
+  for (let i = 1; i < digits.length; i++) {
+    const dc = digits[i]![0] - digits[i - 1]![0];
+    if (dc !== 0 && dc !== 1 && dc !== -1) return false;
+    if (dc !== 0) {
+      if (digitDir === 0) digitDir = dc;
+      else if (digitDir !== dc) return false;
+    }
+  }
+  if (digitDir === 0) return false;
+  // Letter rows move monotonically in one direction (repeats count
+  // either way); the rows may jump more than one, the direction is
+  // what matters.
+  let rowDir = 0; // +1 down the rows, -1 up the rows
+  for (let i = 1; i < letters.length; i++) {
+    const dr = letters[i]![1] - letters[i - 1]![1];
+    if (dr !== 0) {
+      const step = dr > 0 ? 1 : -1;
+      if (rowDir === 0) rowDir = step;
+      else if (rowDir !== step) return false;
+    }
+  }
+  // Every letter sits within one column of the digits' span.
+  const digitCols = digits.map(([c]) => c);
+  const lo = Math.min(...digitCols) - 1;
+  const hi = Math.max(...digitCols) + 1;
+  for (const [c] of letters) {
+    if (c < lo || c > hi) return false;
+  }
+  return true;
+}
+
 function hasKeyboardWalk(v: string): boolean {
   // Check both the password as typed and the edge/separator-stripped
   // form: stripEdges() can remove leading digits that are part of the
@@ -728,12 +863,18 @@ function hasKeyboardWalk(v: string): boolean {
         }
       }
     }
-    // Any 6-character window of a longer column walk is itself a
-    // column walk (columns stay monotonic, row runs only shrink), so
-    // sliding 6-windows over the password catches walks of any
-    // length.
+    // Any 6-character window of a longer column or zigzag walk is
+    // itself a walk of the same kind (columns stay monotonic, row
+    // runs only shrink, the zigzag alternation and digit steps
+    // survive), so sliding 6-windows over the password catches
+    // walks of any length. Both layouts are checked: a walk typed
+    // on AZERTY reads as a walk only in the AZERTY map, and a
+    // QWERTY walk only in the QWERTY map.
     for (let i = 0; i + 6 <= s.length; i++) {
-      if (isColumnWalk(s.slice(i, i + 6))) return true;
+      const window = s.slice(i, i + 6);
+      for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
+        if (isColumnWalk(window, keyPos) || isZigzagWalk(window, keyPos)) return true;
+      }
     }
   }
   return false;

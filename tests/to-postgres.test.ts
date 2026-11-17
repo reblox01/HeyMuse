@@ -309,6 +309,102 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? WHEREABOUTS FROM t',
   ],
 
+  // R7-A: the same rule extends to FROM, GROUP, ORDER, LIMIT,
+  // HAVING, UNION, ON, JOIN, NOT, IS and LIKE: none of them can
+  // start a value, so a `?` before one is a placeholder. The
+  // whole-word match still applies (FROMAGE, GROUPED, ... stay
+  // value starts).
+  [
+    '? before FROM is a placeholder',
+    'SELECT data ? FROM t WHERE x = ?',
+    'SELECT data $1 FROM t WHERE x = $2',
+  ],
+  [
+    '? before GROUP is a placeholder',
+    'SELECT * FROM t WHERE x ? GROUP BY y',
+    'SELECT * FROM t WHERE x $1 GROUP BY y',
+  ],
+  [
+    '? before ORDER is a placeholder',
+    'SELECT * FROM t WHERE x ? ORDER BY y',
+    'SELECT * FROM t WHERE x $1 ORDER BY y',
+  ],
+  [
+    '? before LIMIT is a placeholder',
+    'SELECT * FROM t WHERE x ? LIMIT 1',
+    'SELECT * FROM t WHERE x $1 LIMIT 1',
+  ],
+  [
+    '? before HAVING is a placeholder',
+    'SELECT * FROM t WHERE x ? HAVING COUNT(*) > 0',
+    'SELECT * FROM t WHERE x $1 HAVING COUNT(*) > 0',
+  ],
+  [
+    '? before UNION is a placeholder',
+    'SELECT * FROM t WHERE x ? UNION SELECT * FROM u',
+    'SELECT * FROM t WHERE x $1 UNION SELECT * FROM u',
+  ],
+  [
+    '? before ON is a placeholder',
+    'SELECT * FROM t WHERE x ? ON y = z',
+    'SELECT * FROM t WHERE x $1 ON y = z',
+  ],
+  [
+    '? before JOIN is a placeholder',
+    'SELECT * FROM t WHERE x ? JOIN u ON y = z',
+    'SELECT * FROM t WHERE x $1 JOIN u ON y = z',
+  ],
+  [
+    '? before NOT is a placeholder',
+    'SELECT * FROM t WHERE x ? NOT y',
+    'SELECT * FROM t WHERE x $1 NOT y',
+  ],
+  [
+    '? before IS is a placeholder',
+    'SELECT * FROM t WHERE x ? IS NULL',
+    'SELECT * FROM t WHERE x $1 IS NULL',
+  ],
+  [
+    "? before LIKE is a placeholder",
+    "SELECT * FROM t WHERE x ? LIKE 'a%'",
+    "SELECT * FROM t WHERE x $1 LIKE 'a%'",
+  ],
+  [
+    '? before lowercase from is a placeholder',
+    'SELECT * FROM t WHERE x ? from y',
+    'SELECT * FROM t WHERE x $1 from y',
+  ],
+  [
+    '? before FROMAGE is still the operator',
+    'SELECT data ? FROMAGE FROM t',
+    'SELECT data ? FROMAGE FROM t',
+  ],
+  [
+    '? before GROUPED is still the operator',
+    'SELECT data ? GROUPED FROM t',
+    'SELECT data ? GROUPED FROM t',
+  ],
+  [
+    '? before ORDERLY is still the operator',
+    'SELECT data ? ORDERLY FROM t',
+    'SELECT data ? ORDERLY FROM t',
+  ],
+  [
+    '? before UNIONIZE is still the operator',
+    'SELECT data ? UNIONIZE FROM t',
+    'SELECT data ? UNIONIZE FROM t',
+  ],
+  [
+    '? before ONWARD is still the operator',
+    'SELECT data ? ONWARD FROM t',
+    'SELECT data ? ONWARD FROM t',
+  ],
+  [
+    '? before LIKELY is still the operator',
+    'SELECT data ? LIKELY FROM t',
+    'SELECT data ? LIKELY FROM t',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [

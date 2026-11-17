@@ -123,15 +123,22 @@ export function toPostgres(sqlText: string): string {
       break;
     }
     if (j >= sqlText.length) return false;
-    // R6 NEW-R6-02: AND, OR and WHERE can never start a value, so a
-    // `?` followed by one of them is a placeholder, not the JSONB `?`
-    // operator. The whole word must match: identifiers that merely
-    // start with those letters (ANDROID, ORANGE, WHEREABOUTS) are
-    // still value starts.
+    // R6 NEW-R6-02, extended R7-A: AND, OR, WHERE, FROM, GROUP,
+    // ORDER, LIMIT, HAVING, UNION, ON, JOIN, NOT, IS and LIKE can
+    // never start a value, so a `?` followed by one of them is a
+    // placeholder, not the JSONB `?` operator. The whole word must
+    // match: identifiers that merely start with those letters
+    // (ANDROID, ORANGE, WHEREABOUTS, FROMAGE, GROUPED, LIKELY)
+    // are still value starts.
     const wordMatch = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(j));
     if (wordMatch) {
       const word = wordMatch[0].toUpperCase();
-      if (word === 'AND' || word === 'OR' || word === 'WHERE') return false;
+      if (
+        word === 'AND' || word === 'OR' || word === 'WHERE' || word === 'FROM' ||
+        word === 'GROUP' || word === 'ORDER' || word === 'LIMIT' || word === 'HAVING' ||
+        word === 'UNION' || word === 'ON' || word === 'JOIN' || word === 'NOT' ||
+        word === 'IS' || word === 'LIKE'
+      ) return false;
     }
     const c = sqlText[j];
     // R5: non-ASCII letters/digits are identifier chars too.
