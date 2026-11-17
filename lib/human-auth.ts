@@ -208,6 +208,31 @@ async function acquireQueued(signal?: AbortSignal): Promise<void> {
   // waiter that was released but has not resumed yet).
 }
 
+/** NEW-R8-01 (round 8, GPT NEW-R7-01): a scrypt that outlives its
+ * caller CANNOT be cancelled, and this code does not pretend it
+ * can. crypto.scrypt has no cancel handle: when the caller
+ * disconnects mid-run, Promise.race in withScryptSlot below
+ * rejects the caller promptly, but the underlying scrypt keeps
+ * running in libuv until it settles, and the slot stays held
+ * until then (work.then(releaseSlot, releaseSlot) is attached
+ * before the race, so the release follows the WORK, not the
+ * caller). Resource implications, measured in
+ * tests/human-auth-password.test.ts (R8 disconnect + flood
+ * proofs): one orphaned scrypt holds 1 of the 2 concurrent slots
+ * for the rest of its run (~0.5s of CPU, ~128 MiB working memory
+ * at N=2^17; measured 611ms for a full scrypt in the test run)
+ * and never holds more than one slot. maxActiveObserved never
+ * exceeds 2 even under a 12-way concurrent flood (2 run, 8 queue,
+ * the rest get a cheap 429 without burning a scrypt). A flood of
+ * disconnects therefore cannot pile up unbounded scrypts: at most
+ * 2 run at once, the queue is 8 deep and 10s long, and past that
+ * every attempt is a cheap 429. The residual cost is real but
+ * bounded: under a sustained disconnect flood the server still
+ * runs 2 scrypts continuously (~256 MiB, ~2 CPU cores worth of
+ * work) until the flood stops, which is the price of never
+ * rejecting a correct password cheaply; deployment-level
+ * throttling (WAF / reverse-proxy rate limiting) is the outer
+ * layer, as for the NEW-A2 bound above. */
 async function withScryptSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
   if (signal?.aborted) {
     scryptRejected += 1;
@@ -717,6 +742,63 @@ for (let c = 0; c < AZERTY_COLUMNS.length; c++) {
 }
 for (let c = 0; c < 10; c++) AZERTY_KEY_POS.set('&é"\'(-è_çà'[c]!, [c, 0]);
 
+/** True when the 6-character window is an exact repetition of a
+ * short pattern: window[i] === window[i + period] for every i.
+ * Period 2 is a two-key alternation ('1b1b1b', 'ababab', 'q1q1q1');
+ * period 4 is the two-column oscillation period ('q1w2' repeated
+ * as 'q1w2q1'). Period 3 ('qaz' repeated as 'qazqaz') is only
+ * meaningful inside one keyboard column, so callers gate it. */
+function isPeriodicWindow(window: string, period: number): boolean {
+  for (let i = 0; i + period < window.length; i++) {
+    if (window[i] !== window[i + period]) return false;
+  }
+  return true;
+}
+
+/** True when the rows inside each single-column run of `pos` move
+ * monotonically up or down in steps of 0 or 1: a jump of 2+ rows
+ * skips a key, so it is not a straight vertical run. Extracted
+ * from isColumnWalk so the oscillation path can reuse it. */
+function columnRowsMonotonic(pos: Array<[number, number]>): boolean {
+  let i = 0;
+  while (i < pos.length) {
+    let j = i;
+    while (j + 1 < pos.length && pos[j + 1]![0] === pos[i]![0]) j++;
+    let rowDir = 0;
+    for (let k = i + 1; k <= j; k++) {
+      const dr = pos[k]![1] - pos[k - 1]![1];
+      if (dr !== 0 && dr !== 1 && dr !== -1) return false;
+      if (dr !== 0) {
+        if (rowDir === 0) rowDir = dr;
+        else if (rowDir !== dr) return false;
+      }
+    }
+    i = j + 1;
+  }
+  return true;
+}
+
+/** True when a window that never leaves its single column is
+ * mashing, not a password (R7-C, narrowed R8 item 3). A 6-key run
+ * in one 4-key column needs repeats, but not every such run is
+ * mashing: the ordinary word 'deeded' is spelled entirely from
+ * QWERTY/AZERTY column 2 ({e, d, c}), so a letter-only,
+ * non-repetitive single-column window is NOT a walk. It is a walk
+ * when it touches the digit row ('1qaz1qaz', '1111qqqq': the digit
+ * row is what makes it mashing rather than a word), when it is an
+ * exact repetition ('qazqaz', 'ededed', 'qaqaqa'), or when one key
+ * repeats 3+ times in a row ('zzzzqqqq'). */
+function singleColumnIsWalk(window: string, pos: Array<[number, number]>): boolean {
+  if (pos.some(([, r]) => r === 0)) return true;
+  if (isPeriodicWindow(window, 2) || isPeriodicWindow(window, 3) || isPeriodicWindow(window, 4)) return true;
+  let run = 1;
+  for (let i = 1; i < window.length; i++) {
+    run = window[i] === window[i - 1] ? run + 1 : 1;
+    if (run >= 3) return true;
+  }
+  return false;
+}
+
 /** True when the 6-character window reads as a walk down/up adjacent
  * columns in the given layout map: the columns move monotonically
  * left-to-right (or right-to-left) in steps of 0 or 1, and inside
@@ -736,10 +818,22 @@ for (let c = 0; c < 10; c++) AZERTY_KEY_POS.set('&é"\'(-è_çà'[c]!, [c, 0]);
  * column test and still pass.
  * R7-C: a window that never leaves its column IS now a walk too:
  * a 6-key run in a single 4-key column needs repeats, so it is
- * mashing ('1qaz1qaz', '1111qqqq'), not a password. No ordinary
- * word false-positives: a 6-letter window in one column can only
- * use that column's 3 letters (e.g. {e, d, c} or {q, a, z}), and
- * no ordinary word is spelled from a single column's letters. */
+ * mashing ('1qaz1qaz', '1111qqqq'), not a password. R8 narrowed
+ * that case (see singleColumnIsWalk): a letter-only,
+ * non-repetitive single-column window is an ordinary word
+ * ('deeded' from column 2), not mashing.
+ * R8 two-column oscillation: a walk that bounces between two
+ * adjacent columns ('q1w2q1w2q1w2', '1q2w1q2w1q2w', 'qw12qw12qw12',
+ * AZERTY 'a1z2a1z2a1z2', 'az12az12az12') flips column direction,
+ * so the monotonic test above misses it, and the zigzag test
+ * misses it too (its digit columns flip as well). It is caught
+ * here when the window uses exactly two adjacent columns and is
+ * either an exact repetition (period 2 or 4) or a single column
+ * reversal (out-and-back once), with straight rows inside each
+ * column. A blanket "any two-column window is a walk" would false
+ * -positive on ordinary words ('seeded', 'deferred', 'excess'
+ * all sit in two adjacent columns), so the repetition / single
+ * -reversal condition is what separates a walk from a word. */
 function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): boolean {
   const pos: Array<[number, number]> = [];
   for (const ch of window) {
@@ -747,37 +841,32 @@ function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): bo
     if (!p) return false;
     pos.push(p);
   }
-  // Columns must move in one direction only, in steps of 0 or 1.
-  let colDir = 0; // +1 left-to-right, -1 right-to-left
+  // Columns must move in one direction only, in steps of 0 or 1,
+  // except for the R8 two-column oscillation below.
+  const colDirs: number[] = [];
   for (let i = 1; i < pos.length; i++) {
     const dc = pos[i]![0] - pos[i - 1]![0];
     if (dc !== 0 && dc !== 1 && dc !== -1) return false;
-    if (dc !== 0) {
-      if (colDir === 0) colDir = dc;
-      else if (colDir !== dc) return false;
-    }
+    if (dc !== 0 && (colDirs.length === 0 || colDirs[colDirs.length - 1] !== dc)) colDirs.push(dc);
   }
-  // Never left its column: mashing one column (R7-C, see above).
-  if (colDir === 0) return true;
-  // Inside each column, the rows must move monotonically up or down,
-  // in steps of 0 or 1: a jump of 2+ rows skips a key, so it is not a
-  // straight vertical run.
-  let i = 0;
-  while (i < pos.length) {
-    let j = i;
-    while (j + 1 < pos.length && pos[j + 1]![0] === pos[i]![0]) j++;
-    let rowDir = 0;
-    for (let k = i + 1; k <= j; k++) {
-      const dr = pos[k]![1] - pos[k - 1]![1];
-      if (dr !== 0 && dr !== 1 && dr !== -1) return false;
-      if (dr !== 0) {
-        if (rowDir === 0) rowDir = dr;
-        else if (rowDir !== dr) return false;
-      }
-    }
-    i = j + 1;
-  }
-  return true;
+  const colDir = colDirs[0] ?? 0;
+  const colReversals = colDirs.length > 0 ? colDirs.length - 1 : 0;
+  // Never left its column: mashing one column (R7-C, narrowed R8,
+  // see singleColumnIsWalk above).
+  if (colDir === 0) return singleColumnIsWalk(window, pos);
+  // Monotonic columns: straight walk, rows must be straight too.
+  if (colReversals === 0) return columnRowsMonotonic(pos);
+  // R8 oscillation: the columns flip direction, so this is a walk
+  // only when the window sits in exactly two adjacent columns and
+  // is an exact repetition (period 2 or 4, e.g. 'q1w2q1', '1w2q1w')
+  // or a single out-and-back reversal, with straight rows inside
+  // each column. More reversals with no repetition is an ordinary
+  // word stepping between two columns ('deferred', 'excess'), not
+  // a walk, so it still passes.
+  const cols = pos.map(([c]) => c);
+  if (Math.max(...cols) - Math.min(...cols) !== 1) return false;
+  if (!isPeriodicWindow(window, 2) && !isPeriodicWindow(window, 4) && colReversals !== 1) return false;
+  return columnRowsMonotonic(pos);
 }
 
 /** True when the window reads as a zigzag walk (R7-C): it strictly
@@ -785,7 +874,9 @@ function isColumnWalk(window: string, keyPos: Map<string, [number, number]>): bo
  * ('q1w2a3z4', its reverse '4z3a2w1q', the right-side 'p0o9i8u7',
  * the AZERTY 'a1z2q3w4'), the digit keys step one column at a time
  * in a single direction (a repeated digit column counts either way,
- * but at least one step must move), the letter keys' rows move
+ * but at least one step must move, except for the R8 two-key
+ * alternation '1b1b1b', where neither the digit nor the letter key
+ * moves at all), the letter keys' rows move
  * monotonically (down the rows, up the rows, or flat, as in the
  * home-row 'a1s2d3'), and every letter sits within one column of
  * the digits' column span, so the whole walk stays in one area of
@@ -813,7 +904,8 @@ function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): bo
   const letters = pos.filter(([, r]) => r !== 0);
   // Digit columns step 0 or 1 in one direction only, with at least
   // one real step (all-equal digit columns is the single-column
-  // case, caught by isColumnWalk instead).
+  // case, caught by isColumnWalk instead), except for the R8
+  // two-key alternation below.
   let digitDir = 0; // +1 ascending, -1 descending
   for (let i = 1; i < digits.length; i++) {
     const dc = digits[i]![0] - digits[i - 1]![0];
@@ -823,7 +915,19 @@ function isZigzagWalk(window: string, keyPos: Map<string, [number, number]>): bo
       else if (digitDir !== dc) return false;
     }
   }
-  if (digitDir === 0) return false;
+  if (digitDir === 0) {
+    // R8 item 4: '1b1b1b'-style two-key alternation. The digit key
+    // never moves (digitDir 0) and the letter key never moves
+    // either (all letters in one column), so the window is just two
+    // keys alternating; the column-span bound below would exempt
+    // it (the letter column sits far from the digit column), so it
+    // is a walk here. A fixed digit with letters spread over
+    // several columns ('1a1s1d') is not this pattern and stays out
+    // of scope. Note a constant digit + constant letter is also a
+    // period-2 repetition, caught by the hasKeyboardWalk check.
+    const letterCols = new Set(letters.map(([c]) => c));
+    return letterCols.size === 1;
+  }
   // Letter rows move monotonically in one direction (repeats count
   // either way); the rows may jump more than one, the direction is
   // what matters.
@@ -872,6 +976,15 @@ function hasKeyboardWalk(v: string): boolean {
     // QWERTY walk only in the QWERTY map.
     for (let i = 0; i + 6 <= s.length; i++) {
       const window = s.slice(i, i + 6);
+      // R8 item 4: a two-key alternation ('1b1b1b', 'ababab') is a
+      // repetition, not a password, whatever keys are involved: the
+      // column and zigzag matchers both miss it (digit columns do
+      // not move, column steps are too wide). Period 2 only is
+      // checked here without a keyboard condition: period-3/4
+      // repetitions are ordinary words too often ('murmur',
+      // 'tartar'), so those stay gated on the keyboard columns in
+      // isColumnWalk / singleColumnIsWalk.
+      if (isPeriodicWindow(window, 2)) return true;
       for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
         if (isColumnWalk(window, keyPos) || isZigzagWalk(window, keyPos)) return true;
       }

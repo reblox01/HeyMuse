@@ -1,6 +1,10 @@
 // Unit tests for the human-password strength bar (lib/human-auth.ts):
 // isStrongPassword() (keyboard walks, AZERTY, zigzags, single-column
-// mashing) plus the scrypt-slot abort-listener cleanup (R7-L).
+// mashing, R8 two-column oscillation and two-key alternation) plus
+// the scrypt-slot abort-listener cleanup (R7-L) and the R8 scrypt
+// orphan / flood proofs (NEW-R7-01: a disconnected scrypt cannot be
+// cancelled, it holds its slot until it settles, and maxActive never
+// exceeds 2 under flood).
 //
 // The repo has no test runner, so this file is a self-running harness
 // in the same style as tests/to-postgres.test.ts: it imports the real
@@ -21,7 +25,9 @@
 
 import assert from 'node:assert/strict';
 import { getEventListeners } from 'node:events';
-import { hashPassword, isStrongPassword } from '../lib/human-auth.js';
+import { hashPassword, isStrongPassword, ScryptBusyError, scryptSlotStats } from '../lib/human-auth.js';
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
 // [password, expected isStrongPassword, why]
 const cases: Array<[string, boolean, string]> = [
@@ -54,6 +60,40 @@ const cases: Array<[string, boolean, string]> = [
   ['zaq1xsw2', false, 'column walk zaq1xsw2 still rejected'],
   ['!qaz2wsx', false, 'column walk !qaz2wsx still rejected'],
   ['3edcvfr4', false, 'column walk 3edcvfr4 still rejected'],
+  // R8 item 1: two-column oscillation walks. Both the column walk
+  // (monotonic columns) and the zigzag (monotonic digit columns)
+  // miss these because the columns bounce between two adjacent
+  // columns; the repetition / single-reversal rule catches them.
+  ['q1w2q1w2q1w2', false, 'oscillation q1w2q1w2q1w2 rejected'],
+  ['q2w3e2w3e2w3', false, 'oscillation q2w3e2w3e2w3 rejected'],
+  ['1q2w1q2w1q2w', false, 'oscillation 1q2w1q2w1q2w rejected'],
+  ['qw12qw12qw12', false, 'oscillation qw12qw12qw12 rejected'],
+  ['a1z2a1z2a1z2', false, 'AZERTY oscillation a1z2a1z2a1z2 rejected'],
+  ['az12az12az12', false, 'AZERTY oscillation az12az12az12 rejected'],
+  // R8 item 3: 'deeded' is an ordinary word spelled entirely from
+  // QWERTY/AZERTY column 2 ({e, d, c}), so a letter-only,
+  // non-repetitive single-column window is no longer a walk. The
+  // single-column mashing cases below must still fail: they touch
+  // the digit row, repeat exactly, or run one key 3+ times.
+  ['deeded12', true, 'ordinary word deeded12 now accepted'],
+  ['deeded99', true, 'ordinary word deeded99 now accepted'],
+  ['qazqaz12', false, 'single-column periodic mashing qazqaz still rejected'],
+  ['zzzzqqqq', false, 'single-column run mashing zzzzqqqq still rejected'],
+  // R8 item 4: '1b1b1b'-style two-key alternation. The digit key
+  // never moves and the letter key never moves, so the column and
+  // zigzag matchers both miss it; the period-2 repetition check
+  // (and the zigzag digitDir === 0 case) catch it.
+  ['1b1b1b1b', false, 'two-key alternation 1b1b1b1b rejected'],
+  ['3k3k3k3k', false, 'two-key alternation 3k3k3k3k rejected'],
+  ['ababab12', false, 'two-key alternation ababab12 rejected'],
+  // R8 guards against overreach: ordinary words that sit in two
+  // adjacent columns, or repeat with period 3, must still pass.
+  // A blanket two-column rule would reject 'seeded', 'deferred'
+  // and 'excess'; a blanket period-3 rule would reject 'murmur'.
+  ['seeded12', true, 'ordinary word seeded12 still accepted'],
+  ['deferred1', true, 'ordinary word deferred1 still accepted'],
+  ['excess99', true, 'ordinary word excess99 still accepted'],
+  ['murmur99', true, 'ordinary word murmur99 still accepted'],
   // QWERTY row walk (regression).
   ['qwerty12', false, 'row walk qwerty rejected'],
   // Ordinary / strong passwords must still pass: columns jump back
@@ -104,6 +144,99 @@ async function main(): Promise<void> {
       failed++;
       console.log('FAIL no abort listener left on shared signal after 12 scrypts');
       console.log(`  abort listeners left: ${left}`);
+      console.log(`  ${(e as Error).message.split('\n')[0]}`);
+    }
+  }
+
+  // R8 item 2 (NEW-R7-01), proof 1: a disconnected scrypt cannot
+  // be cancelled. Abort a hashPassword mid-run: the caller must be
+  // rejected promptly (well before a full scrypt finishes), but the
+  // orphaned scrypt must still hold its slot right after the abort
+  // and release it only once the work settles.
+  {
+    const fullStart = Date.now();
+    await hashPassword('K7$mQ2!vX9pL4#z');
+    const fullMs = Date.now() - fullStart;
+    const beforeActive = scryptSlotStats().active;
+    const ac = new AbortController();
+    const start = Date.now();
+    const p = hashPassword('K7$mQ2!vX9pL4#z', ac.signal);
+    await sleep(50);
+    ac.abort();
+    let err: unknown;
+    try {
+      await p;
+    } catch (e) {
+      err = e;
+    }
+    const elapsedMs = Date.now() - start;
+    const activeAfterAbort = scryptSlotStats().active;
+    let waitedMs = 0;
+    while (scryptSlotStats().active > beforeActive && waitedMs < 10_000) {
+      await sleep(50);
+      waitedMs += 50;
+    }
+    const activeAfterSettle = scryptSlotStats().active;
+    try {
+      assert.ok(err instanceof ScryptBusyError, `expected ScryptBusyError, got ${String(err)}`);
+      assert.ok(
+        elapsedMs < fullMs,
+        `caller rejected in ${elapsedMs}ms, full scrypt took ${fullMs}ms`,
+      );
+      assert.strictEqual(
+        activeAfterAbort,
+        beforeActive + 1,
+        `orphan must still hold its slot right after abort (active ${activeAfterAbort}, before ${beforeActive})`,
+      );
+      assert.strictEqual(
+        activeAfterSettle,
+        beforeActive,
+        `slot must be released once the orphan settles (active ${activeAfterSettle})`,
+      );
+      passed++;
+      console.log(
+        `PASS disconnected scrypt rejects in ${elapsedMs}ms (full scrypt ${fullMs}ms) but holds its slot until it settles`,
+      );
+    } catch (e) {
+      failed++;
+      console.log('FAIL disconnected scrypt rejects promptly but holds its slot until it settles');
+      console.log(`  elapsed: ${elapsedMs}ms, full scrypt: ${fullMs}ms`);
+      console.log(`  active after abort: ${activeAfterAbort}, after settle: ${activeAfterSettle}`);
+      console.log(`  ${(e as Error).message.split('\n')[0]}`);
+    }
+  }
+
+  // R8 item 2 (NEW-R7-01), proof 2: maxActive stays bounded at 2
+  // under flood. 12 concurrent hashPassword calls: 2 run, 8 queue,
+  // the last 2 get a cheap ScryptBusyError 429 without burning a
+  // scrypt, and maxActiveObserved never exceeds 2.
+  {
+    const before = scryptSlotStats();
+    const results = await Promise.allSettled(
+      Array.from({ length: 12 }, () => hashPassword('K7$mQ2!vX9pL4#z')),
+    );
+    const ok = results.filter((r) => r.status === 'fulfilled').length;
+    const busy = results.filter(
+      (r) => r.status === 'rejected' && r.reason instanceof ScryptBusyError,
+    ).length;
+    const other = results.length - ok - busy;
+    const after = scryptSlotStats();
+    try {
+      assert.strictEqual(ok, 10, `expected 10 scrypts to run, got ${ok}`);
+      assert.strictEqual(busy, 2, `expected 2 cheap 429s, got ${busy}`);
+      assert.strictEqual(other, 0, `expected no other failures, got ${other}`);
+      assert.ok(after.maxActiveObserved <= 2, `maxActiveObserved ${after.maxActiveObserved} exceeds 2`);
+      assert.strictEqual(after.active, 0, `active ${after.active} after flood`);
+      assert.strictEqual(after.queued, 0, `queued ${after.queued} after flood`);
+      passed++;
+      console.log(
+        `PASS flood of 12 concurrent scrypts: ${ok} ran, ${busy} cheap 429, maxActiveObserved ${after.maxActiveObserved} (was ${before.maxActiveObserved})`,
+      );
+    } catch (e) {
+      failed++;
+      console.log('FAIL flood of 12 concurrent scrypts stays bounded at 2');
+      console.log(`  ran: ${ok}, cheap 429: ${busy}, other failures: ${other}`);
+      console.log(`  maxActiveObserved: ${after.maxActiveObserved}, active: ${after.active}, queued: ${after.queued}`);
       console.log(`  ${(e as Error).message.split('\n')[0]}`);
     }
   }
