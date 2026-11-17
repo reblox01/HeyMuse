@@ -131,6 +131,15 @@ export async function POST(req: Request) {
     } catch (e) {
       console.warn('[heymuse-auth] fresh-register dummy scrypt failed, continuing', e);
     }
+    // NEW-R8-02 (round 8): if the client disconnected during the dummy
+    // scrypt above, do not mint a session row nobody will ever present.
+    // withScryptSlot converts an abort into a ScryptBusyError, which
+    // the catch above swallows, so without this check execution would
+    // fall through to createSession and leave a 7-day TTL orphan row
+    // for a response that goes nowhere. 499 (client closed request)
+    // is never read by anyone; the point is skipping createSession,
+    // not the status.
+    if (req.signal.aborted) return new Response(null, { status: 499 });
     const session = await createSession(id);
     const headers = new Headers();
     headers.append('Set-Cookie', sessionCookieHeader(session.token));
@@ -208,6 +217,19 @@ async function existingEmailResponseInner(
     // still bounded by the scrypt semaphore (the first hashPassword
     // scrypt 429s when saturated), the 5/hr per-IP register limit,
     // and the failure budgets on every confirmed wrong password.
+    // Round 8 (comment only): interaction with a concurrent fresh
+    // registration for the same email. A second register attempt
+    // racing the first insert (or racing while the first is still
+    // mid-flight) lands here too, and under scrypt saturation its
+    // verify either runs and fails (wrong password) or cannot run at
+    // all (ScryptBusyError, swallowed above); both cases answer the
+    // same 201 decoy with no session minted, so the race reveals
+    // nothing and hands the account to nobody. The swallow never
+    // mints a session for an unverified password: createSession is
+    // reached only after verifyPassword returned true, so a racing
+    // attempt that carries the correct password simply waits for a
+    // free scrypt slot and logs in on a retry once saturation
+    // clears. No oracle, no session, no retry loop is needed here.
     let busy = false;
     try {
       ok = await verifyPassword(password, existing.password_hash, req.signal);
@@ -216,6 +238,13 @@ async function existingEmailResponseInner(
       else throw e;
     }
     if (ok) {
+      // NEW-R8-02 (round 8): same disconnect guard as the fresh path.
+      // withScryptSlot converts an abort DURING the verify into a
+      // ScryptBusyError (swallowed above, decoy, no session), but the
+      // signal can still fire after verifyPassword returned true and
+      // before createSession runs; do not mint a session row for a
+      // client that is already gone.
+      if (req.signal.aborted) return new Response(null, { status: 499 });
       const session = await createSession(existing.id);
       const headers = new Headers();
       headers.append('Set-Cookie', sessionCookieHeader(session.token));
@@ -255,6 +284,17 @@ async function existingEmailResponseInner(
   // body keys, and Set-Cookie header count. Presenting it later
   // just yields 401 like having no cookie. No session row is
   // created for it.
+  // NEW-R8-01 (round 8): the decoy csrf_token must be a fresh random
+  // value, NEVER anon.token. ensureAnonCsrf reuses the anon cookie
+  // value when one was presented, so the old code returned a token
+  // byte-for-byte equal to the anon cookie the client sent, while a
+  // fresh registration returns a fresh random session csrf_token:
+  // one JSON register attempt revealed whether the email exists.
+  // The anon cookie itself is untouched (the form flow still needs
+  // it, and anon.setCookie above still sets it when minted); only
+  // the decoy body token is minted fresh here, 64 hex like a real
+  // session csrf_token.
+  const decoyCsrfToken = crypto.randomBytes(32).toString('hex');
   const anon = ensureAnonCsrf(req);
   const headers = new Headers();
   headers.append('Set-Cookie', sessionCookieHeader(crypto.randomBytes(32).toString('hex')));
@@ -264,7 +304,7 @@ async function existingEmailResponseInner(
     return new Response(null, { status: 303, headers });
   }
   return json(
-    { human_id: newId('human_'), email, created_at: Date.now(), csrf_token: anon.token },
+    { human_id: newId('human_'), email, created_at: Date.now(), csrf_token: decoyCsrfToken },
     201,
     headers,
   );
