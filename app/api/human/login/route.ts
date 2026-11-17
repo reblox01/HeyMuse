@@ -84,8 +84,8 @@ export async function POST(req: Request) {
   let ok: boolean;
   try {
     ok = human
-      ? await verifyPassword(fields.password as string, human.password_hash)
-      : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH);
+      ? await verifyPassword(fields.password as string, human.password_hash, req.signal)
+      : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH, req.signal);
   } catch (e) {
     if (e instanceof ScryptBusyError) return rateLimited(1);
     throw e;
@@ -99,10 +99,19 @@ export async function POST(req: Request) {
   // the current params on a successful login, so legacy accounts stop
   // verifying faster than unknown emails. Best-effort: a failed
   // re-hash must never fail the login.
+  // R6 S-03: a successful legacy login pays 3 scrypts, legacy +
+  // current dummy (verifyPassword's NEW-A1 timing cover, which runs
+  // on every legacy attempt) + current re-hash here. That is extra
+  // cost, not a bug: the dummy and the re-hash serve different
+  // purposes and neither can be skipped without reopening the timing
+  // gap or dropping the upgrade. Concurrent logins racing the
+  // re-hash are safe too: each writes a fresh valid hash of the same
+  // password (no read-modify-write), so last write wins and either
+  // stored hash verifies.
   if (isLegacyPasswordHash(human.password_hash)) {
     try {
       await dbRun('UPDATE humans SET password_hash = ? WHERE id = ?', [
-        await hashPassword(fields.password as string),
+        await hashPassword(fields.password as string, req.signal),
         human.id,
       ]);
     } catch (e) {

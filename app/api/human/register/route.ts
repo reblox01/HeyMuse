@@ -70,7 +70,7 @@ export async function POST(req: Request) {
   // path below (which would 500 it).
   let passwordHash: string;
   try {
-    passwordHash = await hashPassword(fields.password as string);
+    passwordHash = await hashPassword(fields.password as string, req.signal);
   } catch (e) {
     if (e instanceof ScryptBusyError) return rateLimited(1);
     throw e;
@@ -136,7 +136,7 @@ async function existingEmailResponse(
   if (existing) {
     let ok = false;
     try {
-      ok = await verifyPassword(password, existing.password_hash);
+      ok = await verifyPassword(password, existing.password_hash, req.signal);
     } catch (e) {
       if (e instanceof ScryptBusyError) return rateLimited(1);
       throw e;

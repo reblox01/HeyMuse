@@ -65,7 +65,27 @@ type ScryptParams = { N: number; r: number; p: number };
  * the guard still runs 2 scrypts continuously; that is the price of
  * never rejecting a correct password cheaply, and deployment-level
  * throttling (WAF / reverse-proxy rate limiting) is the outer layer.
- * scryptSlotStats() exposes the bound for live verification. */
+ * scryptSlotStats() exposes the bound for live verification.
+ * NEW-R6-07 (round 6): the queue is now bounded in TIME as well as
+ * length, and it honours disconnects. A waiter that sits queued
+ * longer than SCRYPT_QUEUE_WAIT_MS (10s) leaves the queue with a
+ * cheap 429 instead of waiting forever, and a waiter whose caller
+ * disconnected (AbortSignal, threaded through scryptAsync from
+ * verifyPassword/hashPassword) is removed from the queue so it never
+ * burns a scrypt for a response that goes nowhere. A disconnect
+ * mid-run cannot cancel the underlying crypto.scrypt, so the caller
+ * is rejected promptly while the orphaned run finishes and the slot
+ * is released when the work actually settles. Waiters are objects
+ * with a settled flag (not bare resolve functions) so the releaser
+ * can skip a waiter that already left. S-01 audit (round 6): no
+ * other state bug was found; maxActiveObserved/rejected are
+ * observability-only (nothing reads them but scryptSlotStats), the
+ * release path hands each slot to exactly one waiter, and the
+ * counters cannot drift on any exception path (every acquire path
+ * releases exactly once). Known limitation: the counters live in
+ * module state, so a module reload (dev HMR) resets them while
+ * scrypts from the old instance may still run, and the bound is per
+ * server process, not global across instances. */
 export class ScryptBusyError extends Error {
   constructor(message = 'Authentication is busy, retry shortly') {
     super(message);
@@ -75,11 +95,29 @@ export class ScryptBusyError extends Error {
 
 const SCRYPT_MAX_CONCURRENT = 2;
 const SCRYPT_MAX_QUEUED = 8;
+/** NEW-R6-07: max time a waiter may sit in the queue before it is
+ * dropped with a cheap 429. 10s is generous on purpose: under
+ * normal conditions a waiter clears in ~2s (8 queued x ~0.45s per
+ * scrypt / 2 slots), so only a real flood or a stuck slot trips it.
+ * This bounds the queue in time, not just length; it does not bound
+ * a RUNNING scrypt, which crypto.scrypt cannot cancel. */
+const SCRYPT_QUEUE_WAIT_MS = 10_000;
 let scryptActive = 0;
 let scryptQueued = 0;
 let scryptMaxActiveObserved = 0;
 let scryptRejected = 0;
-const scryptWaiters: Array<() => void> = [];
+
+/** One queued waiter. An object, not a bare resolve function, so a
+ * waiter that left the queue (timeout or disconnect) can be removed
+ * and marked settled, and the releaser can skip it instead of
+ * handing a slot to a dead request. */
+type ScryptWaiter = {
+  /** True once the releaser has handed this waiter a slot, or the
+   * waiter has left the queue. The releaser skips settled waiters. */
+  settled: boolean;
+  resolve: () => void;
+};
+const scryptWaiters: ScryptWaiter[] = [];
 
 /** Live observability for the NEW-A2 bound: maxActiveObserved must
  * never exceed SCRYPT_MAX_CONCURRENT, and rejected counts the cheap
@@ -98,36 +136,131 @@ export function scryptSlotStats(): {
   };
 }
 
-async function withScryptSlot<T>(fn: () => Promise<T>): Promise<T> {
+/** Hand the just-freed slot to the next waiter that is still
+ * queued, or give it back if the queue is empty. Waiters that
+ * already left (timed out or aborted) are skipped, never resolved:
+ * a slot is never handed to a dead request and never double-counted.
+ * Each acquisition releases exactly once through here, so the
+ * active count cannot drift. */
+function releaseSlot(): void {
+  for (;;) {
+    const next = scryptWaiters.shift();
+    if (!next) {
+      scryptActive -= 1;
+      return;
+    }
+    if (!next.settled) {
+      next.settled = true;
+      next.resolve();
+      return;
+    }
+    // Settled waiter (left the queue a moment before this release
+    // ran): skip it without touching the counts.
+  }
+}
+
+/** Queue behind the running scrypts until a slot frees, the 10s wait
+ * expires, or the caller's signal aborts. Any exit without a slot
+ * removes this waiter from the queue, so the releaser can never hand
+ * it a slot later. */
+async function acquireQueued(signal?: AbortSignal): Promise<void> {
+  scryptQueued += 1;
+  const waiter: ScryptWaiter = { settled: false, resolve: () => {} };
+  const released = new Promise<void>((resolve) => {
+    waiter.resolve = resolve;
+  });
+  scryptWaiters.push(waiter);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutError = new ScryptBusyError('Authentication queue timed out, retry shortly');
+  const timeout = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => reject(timeoutError), SCRYPT_QUEUE_WAIT_MS);
+  });
+  const abortError = new ScryptBusyError('Authentication aborted, retry shortly');
+  let onAbort: (() => void) | null = null;
+  const aborted: Promise<never> | null = signal
+    ? new Promise<never>((_resolve, reject) => {
+        if (signal.aborted) {
+          reject(abortError);
+          return;
+        }
+        onAbort = () => reject(abortError);
+        signal.addEventListener('abort', onAbort, { once: true });
+      })
+    : null;
+  try {
+    await Promise.race(aborted ? [released, timeout, aborted] : [released, timeout]);
+  } catch (e) {
+    // Left the queue without a slot (timeout or disconnect): remove
+    // ourselves so the releaser never hands a slot to this dead
+    // waiter, and count the cheap 429.
+    waiter.settled = true;
+    const idx = scryptWaiters.indexOf(waiter);
+    if (idx !== -1) scryptWaiters.splice(idx, 1);
+    scryptRejected += 1;
+    throw e instanceof ScryptBusyError ? e : new ScryptBusyError();
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+    if (signal && onAbort) signal.removeEventListener('abort', onAbort);
+    scryptQueued -= 1;
+  }
+  // Released by the releaser: this waiter inherits the slot, so the
+  // active count is unchanged here (no oversubscription from a
+  // waiter that was released but has not resumed yet).
+}
+
+async function withScryptSlot<T>(fn: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal?.aborted) {
+    scryptRejected += 1;
+    throw new ScryptBusyError();
+  }
   if (scryptActive < SCRYPT_MAX_CONCURRENT) {
     scryptActive += 1;
     scryptMaxActiveObserved = Math.max(scryptMaxActiveObserved, scryptActive);
   } else if (scryptQueued < SCRYPT_MAX_QUEUED) {
-    scryptQueued += 1;
-    try {
-      await new Promise<void>((resolve) => scryptWaiters.push(resolve));
-    } finally {
-      scryptQueued -= 1;
-    }
-    // The releaser hands its slot to this waiter, so the active count
-    // is unchanged here: the waiter inherits the slot instead of
-    // taking a new one, which keeps active <= MAX_CONCURRENT exactly
-    // (no oversubscription from a waiter that was released but has
-    // not resumed yet).
+    await acquireQueued(signal);
   } else {
     scryptRejected += 1;
     throw new ScryptBusyError();
   }
+  // The client may have gone away while we were queued: hand the
+  // slot straight back instead of burning a scrypt for a response
+  // that goes nowhere.
+  if (signal?.aborted) {
+    releaseSlot();
+    scryptRejected += 1;
+    throw new ScryptBusyError();
+  }
+  let work: Promise<T>;
   try {
-    return await fn();
-  } finally {
-    const next = scryptWaiters.shift();
-    if (next) next();
-    else scryptActive -= 1;
+    work = fn();
+  } catch (e) {
+    // fn() threw synchronously: the slot was never used, give it back.
+    releaseSlot();
+    throw e;
+  }
+  // Release the slot when the work actually settles, not when the
+  // caller's await settles: an abort mid-run rejects the caller
+  // promptly, but the orphaned scrypt still occupies CPU and memory
+  // until it finishes, so the slot must stay held until then or the
+  // semaphore would hand it to a waiter while 3 scrypts run.
+  // Attached before the await below, so the release runs before the
+  // caller's continuation resumes.
+  work.then(releaseSlot, releaseSlot);
+  if (!signal) return await work;
+  const abortError = new ScryptBusyError('Authentication aborted, retry shortly');
+  const aborted = new Promise<never>((_resolve, reject) => {
+    if (signal.aborted) reject(abortError);
+    else signal.addEventListener('abort', () => reject(abortError), { once: true });
+  });
+  try {
+    return await Promise.race([work, aborted]);
+  } catch (e) {
+    if (e === abortError) scryptRejected += 1;
+    throw e;
   }
 }
 
-function scryptAsync(password: string, salt: Buffer, keylen: number, params: ScryptParams): Promise<Buffer> {
+function scryptAsync(password: string, salt: Buffer, keylen: number, params: ScryptParams, signal?: AbortSignal): Promise<Buffer> {
   return withScryptSlot(
     () =>
       new Promise((resolve, reject) => {
@@ -142,6 +275,7 @@ function scryptAsync(password: string, salt: Buffer, keylen: number, params: Scr
           },
         );
       }),
+    signal,
   );
 }
 
@@ -231,9 +365,9 @@ export function safeEqual(a: string, b: string): boolean {
 
 // ---------------------------------------------------------------- passwords
 
-export async function hashPassword(password: string): Promise<string> {
+export async function hashPassword(password: string, signal?: AbortSignal): Promise<string> {
   const salt = crypto.randomBytes(16);
-  const hash = await scryptAsync(password, salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+  const hash = await scryptAsync(password, salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P }, signal);
   return `scrypt$${SCRYPT_N}$${SCRYPT_R}$${SCRYPT_P}$${salt.toString('hex')}$${hash.toString('hex')}`;
 }
 
@@ -286,10 +420,10 @@ export function isLegacyPasswordHash(stored: string): boolean {
   return parts[0] === 'scrypt' && parts.length === 3;
 }
 
-export async function verifyPassword(password: string, stored: string): Promise<boolean> {
+export async function verifyPassword(password: string, stored: string, signal?: AbortSignal): Promise<boolean> {
   const parsed = parseStoredHash(stored);
   if (!parsed) return false;
-  const hash = await scryptAsync(password, parsed.salt, 64, parsed.params);
+  const hash = await scryptAsync(password, parsed.salt, 64, parsed.params, signal);
   const ok = crypto.timingSafeEqual(hash, parsed.expected);
   if (parsed.params.N < SCRYPT_N) {
     // NEW-A1 (round 5): a legacy (N=16384) hash verified in ~63ms
@@ -301,7 +435,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
     // failure) and discard it, so a legacy attempt costs legacy +
     // current. The current params are not weakened; the extra run is
     // the price of the timing cover.
-    await scryptAsync(password, parsed.salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P });
+    await scryptAsync(password, parsed.salt, 64, { N: SCRYPT_N, r: SCRYPT_R, p: SCRYPT_P }, signal);
   } else if (!ok) {
     // NEW-A1 (round 5, second half): the mirror image. A current-hash
     // wrong password costs one current scrypt, while a legacy wrong
@@ -311,7 +445,7 @@ export async function verifyPassword(password: string, stored: string): Promise<
     // email (which verifies against the current-params dummy hash).
     // Only on failure: success already answers 200, so its timing
     // leaks nothing the status does not.
-    await scryptAsync(password, parsed.salt, 64, { N: LEGACY_N, r: LEGACY_R, p: LEGACY_P });
+    await scryptAsync(password, parsed.salt, 64, { N: LEGACY_N, r: LEGACY_R, p: LEGACY_P }, signal);
   }
   return ok;
 }
