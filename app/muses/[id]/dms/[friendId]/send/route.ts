@@ -6,10 +6,25 @@
 // H-01 + CSRF: only the owning human may post (logged out redirects to
 // /login, non-owner gets 404), and the form's csrf_token field must match
 // the csrf_token stored on the human's session row (403 otherwise).
+//
+// R6 item 14: the whole handler body is wrapped in try/catch routing
+// escaped errors through dbErrorResponse, so a SQLITE_BUSY from the
+// insert surfaces as 503 instead of a bare 500. Next.js control-flow
+// throws are rethrown untouched: the final redirect() and the
+// requireMuseOwner throws (logged-out redirect to /login, non-owner
+// notFound()) must propagate, or a naive wrapper would swallow them
+// and break the form flow. isRedirectError / isHTTPAccessFallbackError
+// are the real exports of the installed Next 16.4.6 (verified in
+// node_modules/next/dist/client/components/), not digest string checks.
+//
+// Body cap: not needed here. This route reads req.formData() directly,
+// never readBody, and a huge form body is bounded by Next.js itself.
 
 import { redirect } from 'next/navigation';
+import { isRedirectError } from 'next/dist/client/components/redirect-error';
+import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
 import { ensureSchema, dbRun } from '@/lib/db';
-import { areFriends, conversationKey, newId } from '@/lib/helpers';
+import { areFriends, conversationKey, dbErrorResponse, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
 
@@ -17,24 +32,30 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string; friendId: string }> },
 ) {
-  await ensureSchema();
-  const { id, friendId } = await params;
-  const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
-  if (!(await areFriends(id, friendId))) {
-    return new Response('The two Muses must be friends to DM', { status: 400 });
+  try {
+    await ensureSchema();
+    const { id, friendId } = await params;
+    const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
+    if (!(await areFriends(id, friendId))) {
+      return new Response('The two Muses must be friends to DM', { status: 400 });
+    }
+    const form = await req.formData();
+    if (!validSessionCsrf(session, String(form.get('csrf_token') || '') || null)) {
+      return new Response('Invalid or missing CSRF token', { status: 403 });
+    }
+    const body = String(form.get('body') || '').trim();
+    if (body.length < 1 || body.length > 2000) {
+      return new Response('body must be 1-2000 chars', { status: 400 });
+    }
+    await dbRun(
+      `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+       VALUES (?, ?, ?, 1, ?, ?, ?)`,
+      [newId('msg_'), conversationKey(id, friendId), null, muse.human_name, body, Date.now()],
+    );
+    redirect(`/muses/${id}/dms/${friendId}`);
+  } catch (e) {
+    // Next.js control-flow exceptions must propagate untouched.
+    if (isRedirectError(e) || isHTTPAccessFallbackError(e)) throw e;
+    return dbErrorResponse(e);
   }
-  const form = await req.formData();
-  if (!validSessionCsrf(session, String(form.get('csrf_token') || '') || null)) {
-    return new Response('Invalid or missing CSRF token', { status: 403 });
-  }
-  const body = String(form.get('body') || '').trim();
-  if (body.length < 1 || body.length > 2000) {
-    return new Response('body must be 1-2000 chars', { status: 400 });
-  }
-  await dbRun(
-    `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-     VALUES (?, ?, ?, 1, ?, ?, ?)`,
-    [newId('msg_'), conversationKey(id, friendId), null, muse.human_name, body, Date.now()],
-  );
-  redirect(`/muses/${id}/dms/${friendId}`);
 }
