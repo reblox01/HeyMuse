@@ -97,6 +97,15 @@ const cases: Array<[string, boolean, string]> = [
   ['K7$1b1b1b9!', true, 'R10-F2 strong password with embedded 1b1b1b accepted'],
   ['1b1b1b', false, 'R10-F2 two-key alternation 1b1b1b still rejected'],
   ['ababab', false, 'R10-F2 two-key alternation ababab still rejected'],
+  // R11-A: digit-led alternation plus a short digit/symbol affix.
+  // stripEdges() eats the leading digit, so the stripped form
+  // collapses to 5 chars and the whole-form period-2 check misses
+  // these; the affix check trims the suffix/prefix instead.
+  ['1b1b1b9!', false, 'R11-A digit-led alternation + suffix 1b1b1b9! rejected'],
+  ['1b1b1b12', false, 'R11-A digit-led alternation + suffix 1b1b1b12 rejected'],
+  ['2b2b2b9!', false, 'R11-A digit-led alternation + suffix 2b2b2b9! rejected'],
+  ['1b1b1b123', false, 'R11-A digit-led alternation + 3-digit suffix 1b1b1b123 rejected'],
+  ['12ababab', false, 'R11-A digit-prefix alternation 12ababab rejected'],
   // R10-F4: doubling a strong password is not a keyboard walk.
   // No fix was needed: the walk checks are 6-window checks with
   // periods 2/3/4 only, and doubling adds no new walk window, so
@@ -104,6 +113,18 @@ const cases: Array<[string, boolean, string]> = [
   ['K7$mQ2!vX9pL4#zK7$mQ2!vX9pL4#z', true, 'R10-F4 doubled strong password accepted'],
   ['BlueSky$42FalconBlueSky$42Falcon', true, 'R10-F4 doubled mixed password accepted'],
   ['Treasure9!Treasure9!', true, 'R10-F4 doubled ordinary password accepted'],
+  // R11-F4: doubling a COMMON password is still that common
+  // password, twice. The exact-match check used to see only the
+  // doubled whole, which is not in the list.
+  ['password1password1', false, 'R11-F4 doubled common password1password1 rejected'],
+  ['welcome1welcome1', false, 'R11-F4 doubled common welcome1welcome1 rejected'],
+  ['abc12345abc12345', false, 'R11-F4 doubled common abc12345abc12345 rejected'],
+  ['letmein123letmein123', false, 'R11-F4 doubled common letmein123letmein123 rejected'],
+  ['p@ssw0rdp@ssw0rd', false, 'R11-F4 leet-doubled common p@ssw0rdp@ssw0rd rejected'],
+  ['password1password1!', false, 'R11-F4 doubled common + suffix password1password1! rejected'],
+  // R11-F4: doubled walks are still walks, not a doubling exemption.
+  ['qwerty12qwerty12', false, 'R11-F4 doubled row walk qwerty12qwerty12 rejected'],
+  ['qw12er34qw12er34', false, 'R11-F4 doubled row-pair mash qw12er34qw12er34 rejected'],
   // R8 guards against overreach: ordinary words that sit in two
   // adjacent columns, or repeat with period 3, must still pass.
   // A blanket two-column rule would reject 'seeded', 'deferred'
@@ -123,6 +144,24 @@ const cases: Array<[string, boolean, string]> = [
   ['xsw321zaq', false, 'R10-F3 reversed bridged walk xsw321zaq rejected'],
   ['qw12er34', false, 'R10-NEW-B2 row-pair mash qw12er34 rejected'],
   ['43re21wq', false, 'R10-NEW-B2 reversed row-pair mash 43re21wq rejected'],
+  // R11-F3: shifted/long bridges. The bridge no longer has to sit
+  // within one column of the runs it joins.
+  ['qaz456wsx', false, 'R11-F3 shifted bridge qaz456wsx rejected'],
+  ['qaz1234wsx', false, 'R11-F3 long bridge qaz1234wsx rejected'],
+  ['zaq987xsw', false, 'R11-F3 reversed shifted bridge zaq987xsw rejected'],
+  ['qaz123456wsx', false, 'R11-F3 6-key bridge qaz123456wsx rejected'],
+  // R11-NEW-B2: 3-row mashes and the direction-flip mash.
+  ['qw12as34', false, 'R11-NEW-B2 3-row mash qw12as34 rejected'],
+  ['qw12zx34', false, 'R11-NEW-B2 3-row mash qw12zx34 rejected'],
+  ['er12df34', false, 'R11-NEW-B2 3-row mash er12df34 rejected'],
+  ['qw34er12', false, 'R11-NEW-B2 direction-flip mash qw34er12 rejected'],
+  // R11-NEW-3 (Claude NEW-3): 9-char row-pair mash probes.
+  // isRowPairMash is 8-window only, but the sliding 8-windows cover
+  // a 9-char mash (each variant contains the 8-char mash), so no
+  // hole exists; these lock that in.
+  ['qw12er34x', false, 'R11-NEW-3 9-char mash qw12er34x rejected'],
+  ['qw12er345', false, 'R11-NEW-3 9-char mash qw12er345 rejected'],
+  ['xqw12er34', false, 'R11-NEW-3 9-char mash xqw12er34 rejected'],
   // R10 guards: near-misses that must still pass. 'treehouse99'
   // starts with 'tree', which is neither a row run nor a strict
   // column run; 'freedom12' steps between two columns like the
@@ -154,6 +193,46 @@ async function main(): Promise<void> {
       console.log(`  password: ${JSON.stringify(password)}`);
       console.log(`  expected isStrongPassword: ${expected}`);
       console.log(`  actual:   ${isStrongPassword(password)}`);
+      console.log(`  ${(e as Error).message.split('\n')[0]}`);
+    }
+  }
+
+  // R11-NEW-1 (GPT NEW-1 Medium): the six guard words as explicit
+  // NEW assertions, separate from the pre-existing cases above, so a
+  // future matcher change that re-rejects any of them fails loudly
+  // here under its own name.
+  for (const guard of ['seeded12', 'deferred1', 'excess99', 'murmur99', 'deeded12', 'deeded99']) {
+    try {
+      assert.strictEqual(isStrongPassword(guard), true);
+      passed++;
+      console.log(`PASS R11-NEW-1 guard ${guard} still accepted`);
+    } catch (e) {
+      failed++;
+      console.log(`FAIL R11-NEW-1 guard ${guard} still accepted`);
+      console.log(`  actual: ${isStrongPassword(guard)}`);
+      console.log(`  ${(e as Error).message.split('\n')[0]}`);
+    }
+  }
+
+  // R11-F4 email-local doubling: the cases array cannot pass an
+  // email, so the doubled-local check lives here. 'sohailtest' is
+  // the local part of sohailtest@example.com; the doubled form must
+  // be rejected, the single form stays rejected, and an unrelated
+  // strong password still passes.
+  for (const [pw, email, expected, name] of [
+    ['sohailtestsohailtest', 'sohailtest@example.com', false, 'R11-F4 doubled email-local sohailtestsohailtest rejected'],
+    ['sohailtest', 'sohailtest@example.com', false, 'R11-F4 single email-local sohailtest still rejected'],
+    ['K7$mQ2!vX9pL4#z', 'sohailtest@example.com', true, 'R11-F4 strong password with unrelated email still accepted'],
+  ] as Array<[string, string, boolean, string]>) {
+    try {
+      assert.strictEqual(isStrongPassword(pw, email), expected);
+      passed++;
+      console.log(`PASS ${name}`);
+    } catch (e) {
+      failed++;
+      console.log(`FAIL ${name}`);
+      console.log(`  password: ${JSON.stringify(pw)}, email: ${email}`);
+      console.log(`  expected: ${expected}, actual: ${isStrongPassword(pw, email)}`);
       console.log(`  ${(e as Error).message.split('\n')[0]}`);
     }
   }

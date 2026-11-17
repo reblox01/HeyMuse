@@ -632,6 +632,15 @@ function stripEdges(v: string): string {
   return v.replace(/^[0-9!@#$%^&*_\-+=~.]+|[0-9!@#$%^&*_\-+=~.]+$/g, '');
 }
 
+/** Strip leading and trailing SYMBOLS only (not digits):
+ * 'password1password1!' -> 'password1password1'. stripEdges()
+ * above strips digits too, so it eats the '1' that belongs to the
+ * second copy ('password1password1!' -> 'password1password') and
+ * the doubling below would never see the doubled form. */
+function stripSymbolEdges(v: string): string {
+  return v.replace(/^[!@#$%^&*_\-+=~.]+|[!@#$%^&*_\-+=~.]+$/g, '');
+}
+
 /** Remove interior separator characters: 'let-mein' -> 'letmein'. */
 function stripSeparators(v: string): string {
   return v.replace(/[-_.]+/g, '');
@@ -1019,13 +1028,23 @@ function isShortWalkWindow(window: string, keyPos: Map<string, [number, number]>
  * column 1). Each column run is at least 3 keys with monotonic
  * rows, the bridge is at least 2 digit-row keys stepping exactly
  * one column at a time in one direction, and the two column runs
- * sit in adjacent columns. The bridge must start/end within one
- * column of the runs it joins, so a word that merely ends in
- * digits cannot match ('seeded12': no 3-key single-column run
- * ends where the digits begin; 'excess99'/'murmur99': '99' does
- * not step columns). Unmapped keys break a segment, they do not
- * break the whole string, so a walk with a stray symbol next to
- * it is still caught. */
+ * sit in adjacent columns. Unmapped keys break a segment, they do
+ * not break the whole string, so a walk with a stray symbol next to
+ * it is still caught.
+ * R11: the bridge may sit anywhere on the digit row (shifted/long
+ * bridges): 'qaz456wsx' (bridge 4-5-6 in columns 3-5, far from
+ * columns 0/1), 'qaz1234wsx' (bridge ends in column 3, two from
+ * column 1), 'zaq987xsw' (bridge 9-8-7 in columns 8-6). The old
+ * bridge start/end proximity checks are gone: the tell is two
+ * adjacent-column runs joined by a digit-row run stepping one
+ * column at a time, not where the bridge sits, because the bridge
+ * itself is a keyboard run. Guards still fail without the proximity
+ * checks, because they fail the run/bridge shape instead:
+ * 'seeded12' and 'deferred1' have no 3-key monotonic
+ * single-column run where the digits begin, and 'excess99' /
+ * 'murmur99' have a '99' bridge that does not step columns. The
+ * bridge cap is raised 5 -> 8 keys so a long digit run
+ * ('qaz123456wsx') is caught the same way. */
 function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): boolean {
   const pos: Array<[number, number] | undefined> = [...s].map((ch) => keyPos.get(ch));
   const segColumn = (a: number, b: number): number => {
@@ -1038,10 +1057,22 @@ function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): 
     }
     return col;
   };
+  // R11 (defensive checks, not non-null assertions): segRowsMonotonic
+  // used to read pos[k]! / pos[k-1]! on the strength of segColumn
+  // having validated the same range first. That coupling is real
+  // (every caller checks segColumn before segRowsMonotonic on the
+  // same range) but implicit, so a future caller change could read
+  // an unmapped key. The checks below cost nothing and make the
+  // function safe on its own; the same applies to the bridge
+  // endpoints pos[i] / pos[j-1] below, which the bridge loop has
+  // already validated but are re-checked before use.
   const segRowsMonotonic = (a: number, b: number): boolean => {
     let dir = 0;
     for (let k = a + 1; k < b; k++) {
-      const dr = pos[k]![1] - pos[k - 1]![1];
+      const pk = pos[k];
+      const pkPrev = pos[k - 1];
+      if (!pk || !pkPrev) return false;
+      const dr = pk[1] - pkPrev[1];
       if (dr !== 0 && dr !== 1 && dr !== -1) return false;
       if (dr !== 0) {
         if (dir === 0) dir = dr;
@@ -1054,26 +1085,28 @@ function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): 
     for (let i = a + 3; i <= Math.min(a + 6, s.length - 5); i++) {
       const c1 = segColumn(a, i);
       if (c1 === -1 || !segRowsMonotonic(a, i)) continue;
-      for (let j = i + 2; j <= Math.min(i + 5, s.length - 3); j++) {
+      for (let j = i + 2; j <= Math.min(i + 8, s.length - 3); j++) {
         let dir = 0;
         let ok = true;
         for (let k = i; k < j; k++) {
           const p = pos[k];
           if (!p || p[1] !== 0) { ok = false; break; }
           if (k > i) {
-            const dc = p[0] - pos[k - 1]![0];
+            const prev = pos[k - 1];
+            if (!prev) { ok = false; break; }
+            const dc = p[0] - prev[0];
             if (dc !== 1 && dc !== -1) { ok = false; break; }
             if (dir === 0) dir = dc;
             else if (dir !== dc) { ok = false; break; }
           }
         }
         if (!ok) continue;
-        if (Math.abs(pos[i]![0] - c1) > 1) continue;
-        const bLast = pos[j - 1]![0];
+        const bridgeStart = pos[i];
+        const bridgeEnd = pos[j - 1];
+        if (!bridgeStart || !bridgeEnd) continue;
         for (let k = j + 3; k <= Math.min(j + 6, s.length); k++) {
           const c3 = segColumn(j, k);
           if (c3 === -1 || !segRowsMonotonic(j, k)) continue;
-          if (Math.abs(bLast - c3) > 1) continue;
           if (Math.abs(c3 - c1) !== 1) continue;
           return true;
         }
@@ -1085,12 +1118,24 @@ function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): 
 
 /** R10-NEW-B2: a non-repetitive multi-column mash ('qw12er34'):
  * four 2-key blocks, each block two adjacent keys on one row,
- * the blocks alternating between exactly two rows, at least one
- * block on the digit row, and the block columns moving in one
- * direction only. Ordinary words fail the first block ('seeded',
+ * consecutive blocks on different rows, at least one block on the
+ * digit row. Ordinary words fail the first block ('seeded',
  * 'deeded', 'deferred', 'excess', 'murmur' all pair keys from
  * different rows), and a plain row run fails the alternation, so
- * this stays narrow to the mash shape. */
+ * this stays narrow to the mash shape.
+ * R11: two round-10 narrowings are dropped. (a) 3-row mashes:
+ * 'qw12as34' (rows 1,0,2,0), 'qw12zx34' (1,0,3,0) and 'er12df34'
+ * (1,0,2,0) use three rows, not the two-row alternation
+ * rows[0]===rows[2] && rows[1]===rows[3] the old code required.
+ * (b) Direction-flip mashes: 'qw34er12' (block starts 0,2,2,0)
+ * moves out and back, so the one-direction column drift is dropped
+ * too. GPT NEW-2: block starts may stay put (d = 0) and may
+ * reverse; this is documented, not forbidden, and no nonzero
+ * -movement minimum is required: a fully stationary stack of
+ * adjacent-pair blocks on alternating rows (e.g. 'qw12aszx') is
+ * the same mash shape, and the block/row conditions already
+ * exclude the guards, so the drift condition added no guard
+ * protection. */
 function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): boolean {
   if (window.length !== 8) return false;
   const pos: Array<[number, number]> = [];
@@ -1100,31 +1145,49 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
     pos.push(p);
   }
   const rows: number[] = [];
-  const starts: number[] = [];
   let hasDigitRow = false;
   for (let b = 0; b < 4; b++) {
-    const [c1, r1] = pos[2 * b]!;
-    const [c2, r2] = pos[2 * b + 1]!;
+    const first = pos[2 * b];
+    const second = pos[2 * b + 1];
+    if (!first || !second) return false;
+    const [c1, r1] = first;
+    const [c2, r2] = second;
     if (r1 !== r2 || Math.abs(c2 - c1) !== 1) return false;
     rows.push(r1);
-    starts.push(Math.min(c1, c2));
     if (r1 === 0) hasDigitRow = true;
   }
   if (!hasDigitRow) return false;
-  if (rows[0] === rows[1] || rows[1] === rows[2] || rows[2] === rows[3]) return false;
-  if (rows[0] !== rows[2] || rows[1] !== rows[3]) return false;
-  let dir = 0;
   for (let b = 1; b < 4; b++) {
-    const d = starts[b]! - starts[b - 1]!;
-    if (d < 0) {
-      if (dir > 0) return false;
-      dir = -1;
-    } else if (d > 0) {
-      if (dir < 0) return false;
-      dir = 1;
-    }
+    if (rows[b] === rows[b - 1]) return false;
   }
   return true;
+}
+
+/** R11-A: a two-key alternation with a short digit/symbol affix is
+ * still mashing ('1b1b1b9!', '1b1b1b12', '2b2b2b9!'). The whole-form
+ * period-2 check misses these: stripEdges() eats the leading digit,
+ * so the stripped form collapses to 5 chars ('b1b1b') and is exempt,
+ * and the zigzag digitDir === 0 branch is whole-form-gated. Trimming
+ * up to 3 digit/symbol chars from each end and testing the >= 6-char
+ * core for period 2 closes it. The trim is digits/symbols only, so a
+ * strong password with an embedded alternation ('K7$1b1b1b9!',
+ * 'K7$xyxyxy9!') cannot be trimmed to a period-2 core: the 'K7$'
+ * prefix contains a letter and stops the trim, and the core itself
+ * is not periodic. Guards fail the core test ('seeded', 'deferred',
+ * 'excess', 'murmur', 'deeded' are not period-2). */
+function isPeriodicWithShortAffix(s: string): boolean {
+  const EDGE = /^[0-9!@#$%^&*_\-+=~.]+$/;
+  for (let start = 0; start <= 3; start++) {
+    for (let end = 0; end <= 3; end++) {
+      if (start + end === 0) continue;
+      if (start > 0 && !EDGE.test(s.slice(0, start))) continue;
+      if (end > 0 && !EDGE.test(s.slice(s.length - end))) continue;
+      const core = s.slice(start, s.length - end);
+      if (core.length < 6) continue;
+      if (isPeriodicWindow(core, 2)) return true;
+    }
+  }
+  return false;
 }
 
 function hasKeyboardWalk(v: string): boolean {
@@ -1144,6 +1207,9 @@ function hasKeyboardWalk(v: string): boolean {
     // forms (< 6) are exempt: no 6-window could flag them before,
     // so flagging them now would be a new rejection.
     if (s.length >= 6 && isPeriodicWindow(s, 2)) return true;
+    // R11-A: digit-led alternation plus a short digit/symbol affix
+    // ('1b1b1b9!', '1b1b1b12'); see isPeriodicWithShortAffix above.
+    if (isPeriodicWithShortAffix(s)) return true;
     for (const row of KEYBOARD_ROWS) {
       const reversed = [...row].reverse().join('');
       for (const seq of [row, reversed]) {
@@ -1204,7 +1270,32 @@ function hasKeyboardWalk(v: string): boolean {
  * reject a password that normalizes to a listed word in full. */
 function isCommonPassword(lower: string): boolean {
   const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
-  for (const base of bases) {
+  // R11-F4: a doubled common password ('password1password1',
+  // 'welcome1welcome1', 'abc12345abc12345',
+  // 'letmein123letmein123') is still that common password, twice.
+  // The exact-match check below only ever saw the doubled whole,
+  // which is not in the list. Test each doubled base's half through
+  // the same normalizations (stripEdges/stripSeparators on the half,
+  // so 'welcome1' still folds to 'welcome', and a leet half like
+  // 'p@ssw0rd' still folds to 'password'). The doubling bases also
+  // include the symbol-only edge-stripped forms, so a doubled
+  // password with a symbol affix ('password1password1!') still
+  // reads as doubled: stripEdges() would eat the trailing '1!'
+  // run and hide the doubling. A doubled walk is not affected: the
+  // walk check runs on the whole form in hasKeyboardWalk below,
+  // and a doubled strong password's half is not common, so it
+  // still passes.
+  const candidates = [...bases];
+  const doublingBases = [...bases, stripSymbolEdges(lower), stripSymbolEdges(stripSeparators(lower))];
+  for (const base of doublingBases) {
+    if (base.length >= 2 && base.length % 2 === 0) {
+      const half = base.slice(0, base.length / 2);
+      if (base === half + half) {
+        candidates.push(half, stripEdges(half), stripSeparators(half), stripEdges(stripSeparators(half)));
+      }
+    }
+  }
+  for (const base of candidates) {
     if (COMMON_PASSWORDS.has(base)) return true;
     for (const one of ['l', 'i'] as const) {
       for (const two of ['z', 's'] as const) {
@@ -1265,6 +1356,10 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
   if (email) {
     const local = email.split('@')[0]?.toLowerCase();
     if (local && lower === local) return false;
+    // R11-F4: the email local part doubled ('sohailtestsohailtest'
+    // for local 'sohailtest') is still the local part, twice. Same
+    // whole-form-only gap as the common-password doubling above.
+    if (local && lower === local + local) return false;
   }
   if (hasSequentialRun(v)) return false;
   return true;
