@@ -123,6 +123,16 @@ export function toPostgres(sqlText: string): string {
       break;
     }
     if (j >= sqlText.length) return false;
+    // R6 NEW-R6-02: AND, OR and WHERE can never start a value, so a
+    // `?` followed by one of them is a placeholder, not the JSONB `?`
+    // operator. The whole word must match: identifiers that merely
+    // start with those letters (ANDROID, ORANGE, WHEREABOUTS) are
+    // still value starts.
+    const wordMatch = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(j));
+    if (wordMatch) {
+      const word = wordMatch[0].toUpperCase();
+      if (word === 'AND' || word === 'OR' || word === 'WHERE') return false;
+    }
     const c = sqlText[j];
     // R5: non-ASCII letters/digits are identifier chars too.
     // R5 startsValue '-' / '+': a unary sign before a number literal
@@ -180,15 +190,27 @@ export function toPostgres(sqlText: string): string {
       continue;
     }
     if (ch === '/' && next === '*') {
-      // Block comment: copy through to */.
+      // Block comment: copy through to the matching */.
+      // R6 NEW-R6-01: nested-aware, like startsValue() already is
+      // (Postgres allows nested block comments). The old loop stopped
+      // at the FIRST */, so the tail of an outer comment leaked out
+      // as code and a `?` in it became a phantom placeholder.
+      // Unterminated: copy to the end and let Postgres report it.
       out += '/*';
       i += 2;
-      while (i < sqlText.length && !(sqlText[i] === '*' && sqlText[i + 1] === '/')) {
-        out += sqlText[i++];
-      }
-      if (i < sqlText.length) {
-        out += '*/';
-        i += 2;
+      let depth = 1;
+      while (i < sqlText.length && depth > 0) {
+        if (sqlText[i] === '/' && sqlText[i + 1] === '*') {
+          depth++;
+          out += '/*';
+          i += 2;
+        } else if (sqlText[i] === '*' && sqlText[i + 1] === '/') {
+          depth--;
+          out += '*/';
+          i += 2;
+        } else {
+          out += sqlText[i++];
+        }
       }
       continue;
     }

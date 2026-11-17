@@ -239,6 +239,76 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? /* c */ -1 FROM t',
   ],
 
+  // R6 NEW-R6-01: the main-loop block-comment copy must be
+  // nested-aware, like startsValue() already is. A `?` in the tail
+  // of a nested comment (after the first */) is comment text, not a
+  // placeholder; pre-fix it leaked out and was numbered.
+  [
+    'nested block comment with ? in tail is not a placeholder',
+    'SELECT /* outer ? /* inner */ still ? here */ ?, ?',
+    'SELECT /* outer ? /* inner */ still ? here */ $1, $2',
+  ],
+  [
+    'nested block comment, ? alone in leaked tail',
+    'SELECT /* outer /* inner */ ? */ ?, ?',
+    'SELECT /* outer /* inner */ ? */ $1, $2',
+  ],
+  [
+    'three-level nested block comment',
+    'SELECT /* a /* b /* c ? */ d ? */ e ? */ ?, ?',
+    'SELECT /* a /* b /* c ? */ d ? */ e ? */ $1, $2',
+  ],
+  [
+    'unterminated nested block comment copies to end, no hang',
+    'SELECT /* outer /* inner ?, ?',
+    'SELECT /* outer /* inner ?, ?',
+  ],
+
+  // R6 NEW-R6-02: AND / OR / WHERE can never start a value, so a `?`
+  // followed by one of them is a placeholder, not the JSONB `?`
+  // operator. Identifiers that merely start with those letters
+  // (ANDROID, ORANGE, WHEREABOUTS) are still value starts.
+  [
+    '? before AND is a placeholder',
+    'SELECT * FROM t WHERE x ? AND y = ?',
+    'SELECT * FROM t WHERE x $1 AND y = $2',
+  ],
+  [
+    '? before OR is a placeholder, operator after OR kept',
+    "SELECT * FROM t WHERE a = ? OR b ? 'k'",
+    "SELECT * FROM t WHERE a = $1 OR b ? 'k'",
+  ],
+  [
+    '? before WHERE is a placeholder',
+    'SELECT data ? WHERE x = ?',
+    'SELECT data $1 WHERE x = $2',
+  ],
+  [
+    '? before lowercase and is a placeholder',
+    'SELECT * FROM t WHERE x ? and y = ?',
+    'SELECT * FROM t WHERE x $1 and y = $2',
+  ],
+  [
+    '? before AND after a block comment is a placeholder',
+    'SELECT * FROM t WHERE x ? /* c */ AND y = ?',
+    'SELECT * FROM t WHERE x $1 /* c */ AND y = $2',
+  ],
+  [
+    '? before ANDROID is still the operator',
+    'SELECT data ? ANDROID FROM t',
+    'SELECT data ? ANDROID FROM t',
+  ],
+  [
+    '? before ORANGE is still the operator',
+    'SELECT data ? ORANGE FROM t',
+    'SELECT data ? ORANGE FROM t',
+  ],
+  [
+    '? before WHEREABOUTS is still the operator',
+    'SELECT data ? WHEREABOUTS FROM t',
+    'SELECT data ? WHEREABOUTS FROM t',
+  ],
+
   // Regression: ordinary placeholders translate in order.
   ['SELECT ? is $1', 'SELECT ? FROM t', 'SELECT $1 FROM t'],
   [
