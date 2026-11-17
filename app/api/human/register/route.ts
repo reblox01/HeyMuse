@@ -103,6 +103,23 @@ export async function POST(req: Request) {
     if (e instanceof ScryptBusyError) return rateLimited(1);
     throw e;
   }
+  // NEW-R11-B9 (round 11, Group B): abort-during-INSERT residual,
+  // documented, not fixed by deleting the row. An abort that lands
+  // while this INSERT runs (on Neon, a network round-trip; on SQLite
+  // the run is synchronous so the window is ~1ms) can leave a
+  // committed, log-in-able account row with no session behind it.
+  // That state is harmless and self-healing, so the row is kept
+  // deliberately: the owner logs in normally with the same password,
+  // or a correct-password re-register recovers the SAME account id
+  // and created_at (live-proved round 10), and a wrong-password
+  // re-register still answers the indistinguishable 201 decoy.
+  // Deleting the row on abort was rejected: it would destroy an
+  // account the user did intend to create because of a transient
+  // disconnect, and it races a concurrent correct-password login /
+  // re-register that may already hold a session on this row. The
+  // tail below still guards the session: an abort observed after
+  // the INSERT (during the dummy scrypt, which yields to the event
+  // loop) answers 499 with no session minted.
   try {
     await dbRun('INSERT INTO humans (id, email, password_hash, created_at) VALUES (?, ?, ?, ?)', [
       id,
@@ -184,13 +201,39 @@ export async function POST(req: Request) {
     // close that window short of knowing the client received the
     // response. The delete is best-effort: a failed delete must not
     // turn a dead-client return into a 500.
+    // NEW-R11-B10 (round 11, Group B): the success log lives inside
+    // the success branch and only fires when deleteSession confirms
+    // exactly one row deleted. Round 10 logged "session deleted"
+    // unconditionally after the try/catch, so a throwing delete
+    // produced both "cleanup failed" and "session deleted".
+    // NEW-R11-B8Y (round 11, Group B): yield to the event loop
+    // BEFORE the re-check. On SQLite the INSERT above is synchronous
+    // (node:sqlite DatabaseSync.run never yields), so an abort that
+    // lands while the INSERT runs is still invisible to an immediate
+    // re-check: the socket-close event can only be delivered by a
+    // poll phase, and no poll phase runs between the pre-check and
+    // here. Live-proved round 11 with a lock-held INSERT (probe
+    // reg-abort-lock): the R10 guard left 1 orphan session. A
+    // 10ms timer is enough: the next poll phase delivers the pending
+    // disconnect before the timer fires, so the check below sees it.
+    // (A setTimeout(0) would NOT do: it fires in the timers phase
+    // before the next poll. On Neon the INSERT already awaits a
+    // network round-trip, so the yield is harmless there.) Cost is
+    // ~10ms on a path that already pays ~1s of scrypt.
+    await new Promise((resolve) => setTimeout(resolve, 10));
     if (req.signal.aborted) {
       try {
-        await deleteSession(session.id);
+        const deleted = await deleteSession(session.id);
+        if (deleted === 1) {
+          console.warn('[heymuse-auth] fresh register aborted after session creation, session deleted');
+        } else if (deleted === 0) {
+          console.warn('[heymuse-auth] fresh register aborted after session creation, cleanup deleted 0 rows');
+        } else {
+          console.warn('[heymuse-auth] fresh register aborted after session creation, cleanup result unknown');
+        }
       } catch (e) {
         console.warn('[heymuse-auth] fresh register aborted after session creation, cleanup failed', e);
       }
-      console.warn('[heymuse-auth] fresh register aborted after session creation, session deleted');
       return new Response(null, { status: 499 });
     }
     const headers = new Headers();
@@ -312,13 +355,26 @@ async function existingEmailResponseInner(
       // built must delete the just-minted row instead of leaving a
       // 7-day orphan. See the fresh-path comment for the residual
       // post-check window.
+      // NEW-R11-B10 (round 11, Group B): success log only on a
+      // confirmed deletion (see the fresh path).
+      // NEW-R11-B8Y: same 10ms event-loop yield as the fresh path
+      // before the re-check (see there for why a bare re-check
+      // misses aborts delivered during the synchronous SQLite
+      // INSERT).
+      await new Promise((resolve) => setTimeout(resolve, 10));
       if (req.signal.aborted) {
         try {
-          await deleteSession(session.id);
+          const deleted = await deleteSession(session.id);
+          if (deleted === 1) {
+            console.warn('[heymuse-auth] re-register aborted after session creation, session deleted');
+          } else if (deleted === 0) {
+            console.warn('[heymuse-auth] re-register aborted after session creation, cleanup deleted 0 rows');
+          } else {
+            console.warn('[heymuse-auth] re-register aborted after session creation, cleanup result unknown');
+          }
         } catch (e) {
           console.warn('[heymuse-auth] re-register aborted after session creation, cleanup failed', e);
         }
-        console.warn('[heymuse-auth] re-register aborted after session creation, session deleted');
         return new Response(null, { status: 499 });
       }
       const headers = new Headers();

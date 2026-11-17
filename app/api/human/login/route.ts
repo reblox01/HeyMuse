@@ -21,6 +21,7 @@ import { dbErrorResponse, err, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
   createSession,
+  deleteSession,
   DUMMY_PASSWORD_HASH,
   formErrorRedirect,
   hashPassword,
@@ -132,7 +133,58 @@ async function postLogin(req: Request): Promise<Response> {
       console.warn('[heymuse-auth] failed to re-hash legacy password', e);
     }
   }
+  // NEW-R11-B8 (round 11, Group B): same disconnect guard as the
+  // register paths (NEW-R8-02). The verify above and the legacy
+  // re-hash yield to the event loop, so a disconnect during either
+  // is visible here; do not mint a session row for a client that is
+  // already gone. 499 is never read by anyone; the point is skipping
+  // createSession, not the status. Logged (NEW-R10-F3): the server
+  // log is the only record of an aborted login, and no identifier
+  // is logged.
+  if (req.signal.aborted) {
+    console.warn('[heymuse-auth] login aborted before session creation, no session minted');
+    return new Response(null, { status: 499 });
+  }
   const session = await createSession(human.id);
+  // NEW-R11-B8 (round 11, Group B): login abort guard, copied from
+  // the register route (NEW-R10-F5). Round 10 added the
+  // post-createSession re-check to both register minting paths but
+  // login had no guard at all, so an abort after the session INSERT
+  // committed left a 7-day orphan row whose cookie never reached
+  // anyone. The pre-check below catches an abort observed during
+  // the verify / legacy re-hash above (both yield to the event loop,
+  // so the disconnect is visible here); the post-check catches one
+  // observed after the session INSERT committed. Residual window:
+  // an abort delivered after the post-check passes but before the
+  // socket flush still leaves an unusable row that expires in 7
+  // days (same residual as register). Best-effort delete: a failed
+  // delete must not turn a dead-client return into a 500.
+  // NEW-R11-B10: the success log fires only when deleteSession
+  // confirms exactly one row deleted (see register route).
+  // NEW-R11-B8Y (round 11, Group B): yield to the event loop BEFORE
+  // the re-check. On SQLite the INSERT above is synchronous
+  // (node:sqlite DatabaseSync.run never yields), so an abort that
+  // lands while the INSERT runs is still invisible to an immediate
+  // re-check; a 10ms timer lets the next poll phase deliver the
+  // pending disconnect first (see the register route for the full
+  // note and the live lock-held proof). Cost ~10ms on a path that
+  // already pays ~1s of scrypt.
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  if (req.signal.aborted) {
+    try {
+      const deleted = await deleteSession(session.id);
+      if (deleted === 1) {
+        console.warn('[heymuse-auth] login aborted after session creation, session deleted');
+      } else if (deleted === 0) {
+        console.warn('[heymuse-auth] login aborted after session creation, cleanup deleted 0 rows');
+      } else {
+        console.warn('[heymuse-auth] login aborted after session creation, cleanup result unknown');
+      }
+    } catch (e) {
+      console.warn('[heymuse-auth] login aborted after session creation, cleanup failed', e);
+    }
+    return new Response(null, { status: 499 });
+  }
   const headers = new Headers();
   headers.append('Set-Cookie', sessionCookieHeader(session.token));
   if (kind === 'form') {

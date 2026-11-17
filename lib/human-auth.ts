@@ -1425,8 +1425,15 @@ export async function getHumanSessionByCookie(cookieHeader: string | null): Prom
   return { sessionId: session.id, csrfToken: session.csrf_token, human };
 }
 
-export async function deleteSession(sessionId: string): Promise<void> {
-  await dbRun('DELETE FROM sessions WHERE id = ?', [sessionId]);
+/** NEW-R11-B10 (round 11, Group B): return the deleted-row count so
+ * abort-cleanup callers can log "session deleted" only when a row was
+ * actually deleted (round 10 logged it unconditionally, even when the
+ * delete threw). 1 = the row was deleted, 0 = no such row (already
+ * gone, never throws), -1 = backend could not report a count (Neon
+ * rowCount unknown, see dbRun). Deletes by id, never by token. */
+export async function deleteSession(sessionId: string): Promise<number> {
+  const { changes } = await dbRun('DELETE FROM sessions WHERE id = ?', [sessionId]);
+  return changes;
 }
 
 // ---------------------------------------------------------------- CSRF
