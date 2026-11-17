@@ -126,6 +126,68 @@ export function loginFailAccountKey(email: string): string {
   return `login-fail-acct:${crypto.createHash('sha256').update(email).digest('hex')}`;
 }
 
+/** Record one failed login in the per-IP bucket and, when the email
+ * parsed, in the per-account bucket too. Peeks BOTH buckets first and
+ * returns the first exhausted one (if any) so the caller can answer
+ * 429 without consuming the other bucket; only when both have budget
+ * is the failure recorded in each. Returns the first exhausted
+ * bucket (if any) so the caller can answer 429.
+ *
+ * Shared by the login route (wrong password / malformed attempt) and
+ * the register route's existing-email path (S-02, round 6: a
+ * wrong-password re-registration consumes a scrypt slot, so it must
+ * also charge the login failure budget; the register caller ignores
+ * the return and still answers its normal 201, so a 429 here never
+ * leaks existence). Callers must only call this AFTER a failed
+ * verification, never before: a correct password must never 429 on
+ * a burned budget.
+ *
+ * R5 item 5 (latent cross-bucket race): the "IP check succeeds but
+ * the account one fails on a race, so the IP budget was already
+ * consumed for a request answered 429" case cannot happen with the
+ * current store. This whole function contains no await: peek, peek,
+ * record, record run as one synchronous block, so no other request
+ * can interleave between the peeks and the recordings while the
+ * buckets live in the in-process Map in this file. The residual is
+ * for a future shared store (Redis/DB): if the buckets ever move to
+ * an async backend, peek-then-record must become one atomic
+ * operation (a Lua script or a transaction) or the race returns. Do
+ * not "fix" this by adding locking here; there is nothing to lock
+ * while the store is synchronous. */
+export async function recordLoginFailure(ipFailKey: string, acctFailKey: string | null) {
+  const ipPeek = peekRateLimit(
+    ipFailKey,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
+  );
+  if (!ipPeek.allowed) return ipPeek;
+  if (acctFailKey) {
+    const acctPeek = peekRateLimit(
+      acctFailKey,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
+    );
+    if (!acctPeek.allowed) return acctPeek;
+  }
+  // Both buckets have budget: the peeks above just proved it, and no
+  // other request can interleave before the recordings below (this
+  // function has no await; see the doc comment above).
+  const ipRl = checkRateLimit(
+    ipFailKey,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
+    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
+  );
+  if (acctFailKey) {
+    const acctRl = checkRateLimit(
+      acctFailKey,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
+      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
+    );
+    if (!acctRl.allowed) return acctRl;
+  }
+  return ipRl;
+}
+
 /** True only when the deployment guarantees the fronting proxy
  * strips or overwrites X-Forwarded-For before the app sees it
  * (HEYMUSE_TRUSTED_PROXY=1). Never set this behind an untrusted or

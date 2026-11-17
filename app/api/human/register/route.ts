@@ -8,12 +8,22 @@
 // is logged in immediately. A form post redirects to `next` (default /);
 // a JSON post returns { human_id, email, csrf_token }.
 
+import crypto from 'node:crypto';
+
 import { dbQuery, dbRun, ensureSchema, isUniqueViolation } from '@/lib/db';
 import { dbErrorResponse, err, json, newId } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
-import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from '@/lib/rate-limit';
+import {
+  RATE_LIMITS,
+  checkRateLimit,
+  clientIp,
+  loginFailAccountKey,
+  rateLimited,
+  recordLoginFailure,
+} from '@/lib/rate-limit';
 import {
   createSession,
+  DUMMY_PASSWORD_HASH,
   ensureAnonCsrf,
   formErrorRedirect,
   hashPassword,
@@ -95,17 +105,44 @@ export async function POST(req: Request) {
     // under a held write lock answers 503, not a bare 500.
     return dbErrorResponse(e);
   }
-  const session = await createSession(id);
-  const headers = new Headers();
-  headers.append('Set-Cookie', sessionCookieHeader(session.token));
-  if (kind === 'form') {
-    headers.append('Location', next);
-    return new Response(null, { status: 303, headers });
+  // NEW-R6-06 (round 6): the tail after the INSERT (createSession +
+  // response building) runs inside this try/catch so a DB error
+  // there (e.g. SQLITE_BUSY under a held write lock) answers
+  // through dbErrorResponse (503 on busy), not a bare 500. The
+  // form (303) paths below still redirect on success; only errors
+  // go through dbErrorResponse.
+  try {
+    // NEW-R6-05 (round 6): timing cover. A re-registration costs a
+    // second scrypt (verifyPassword against the existing hash), so a
+    // fresh registration must cost one too, or the timing leaks
+    // existence (fresh ~1 scrypt vs re-register ~2). This runs AFTER
+    // the INSERT succeeds, which is the only point where the request
+    // is known to be fresh: running it before the INSERT would also
+    // charge re-registrations and leave them a full scrypt slower
+    // than fresh. One dummy verify against DUMMY_PASSWORD_HASH,
+    // result discarded. Best-effort: the account already exists at
+    // this point, so a ScryptBusyError (or any other error) here is
+    // swallowed and registration still succeeds, it only loses the
+    // timing cover for this one request.
+    try {
+      await verifyPassword(crypto.randomBytes(16).toString('hex'), DUMMY_PASSWORD_HASH);
+    } catch (e) {
+      console.warn('[heymuse-auth] fresh-register dummy scrypt failed, continuing', e);
+    }
+    const session = await createSession(id);
+    const headers = new Headers();
+    headers.append('Set-Cookie', sessionCookieHeader(session.token));
+    if (kind === 'form') {
+      headers.append('Location', next);
+      return new Response(null, { status: 303, headers });
+    }
+    // Mint an anonymous CSRF token for the next login/register form too.
+    const anon = ensureAnonCsrf(req);
+    if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
+    return json({ human_id: id, email, created_at: createdAt, csrf_token: session.csrfToken }, 201, headers);
+  } catch (e) {
+    return dbErrorResponse(e);
   }
-  // Mint an anonymous CSRF token for the next login/register form too.
-  const anon = ensureAnonCsrf(req);
-  if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
-  return json({ human_id: id, email, created_at: createdAt, csrf_token: session.csrfToken }, 201, headers);
 }
 
 /** NEW-A3 (round 5): answer a re-registration of an existing email
@@ -115,14 +152,33 @@ export async function POST(req: Request) {
  * this is the owner re-registering, so they are logged in exactly
  * like a fresh account (real session, real session cookie). When it
  * does not verify, the response still carries 201 and the same keys,
- * but with freshly minted values and no session cookie: the caller
- * cannot tell it apart from a fresh registration, and repeated
- * probes do not even leak a stable human_id. The one deliberate
- * difference from a fresh registration is the missing session cookie
- * in the wrong-password case; minting a session there would hand the
- * account to anyone who guesses an email, so that channel stays
- * closed and the human logs in with their real password instead. */
+ * but with freshly minted values and a DECOY session cookie (item 8,
+ * round 6): a random token with no session row behind it, set with
+ * the same sessionCookieHeader() helper and attributes as a real
+ * session cookie, so the response is indistinguishable from a fresh
+ * registration in status, body shape, and Set-Cookie header count.
+ * Presenting the decoy later just yields 401 like having no cookie,
+ * so it hands the account to nobody.
+ *
+ * NEW-R6-06 (round 6): the whole helper body runs inside a
+ * try/catch (see the inner function) so a DB error in its dbQuery,
+ * verifyPassword-adjacent reads, or createSession answers through
+ * dbErrorResponse (503 on busy), not a bare 500. */
 async function existingEmailResponse(
+  req: Request,
+  kind: 'json' | 'form',
+  next: string,
+  email: string,
+  password: string,
+): Promise<Response> {
+  try {
+    return await existingEmailResponseInner(req, kind, next, email, password);
+  } catch (e) {
+    return dbErrorResponse(e);
+  }
+}
+
+async function existingEmailResponseInner(
   req: Request,
   kind: 'json' | 'form',
   next: string,
@@ -157,12 +213,29 @@ async function existingEmailResponse(
         headers,
       );
     }
+    // S-02 (round 6): a wrong-password re-registration consumed a
+    // scrypt slot, so charge the login failure budget in BOTH the
+    // per-IP and per-account buckets (same budgets as the login
+    // route). This runs only AFTER verifyPassword returned false, so
+    // a correct-password re-registration never touches the buckets
+    // and can never 429 here. The return is deliberately ignored:
+    // answering 429 would distinguish a re-registration from a
+    // fresh registration, so the normal 201 below is returned
+    // regardless of whether either bucket is exhausted.
+    await recordLoginFailure(`login-fail:${clientIp(req)}`, loginFailAccountKey(email));
   }
   // Wrong password (or, defensively, no row survived the race):
   // same 201 and same body shape as a fresh registration, fresh
-  // values, no session.
+  // values, and a decoy session cookie (item 8, round 6): a random
+  // token corresponding to NO session row, set with the same
+  // sessionCookieHeader() helper and attributes as a real session
+  // cookie, so the response matches a fresh registration in status,
+  // body keys, and Set-Cookie header count. Presenting it later
+  // just yields 401 like having no cookie. No session row is
+  // created for it.
   const anon = ensureAnonCsrf(req);
   const headers = new Headers();
+  headers.append('Set-Cookie', sessionCookieHeader(crypto.randomBytes(32).toString('hex')));
   if (anon.setCookie) headers.append('Set-Cookie', anon.setCookie);
   if (kind === 'form') {
     headers.append('Location', next);
