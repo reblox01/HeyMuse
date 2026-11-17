@@ -486,16 +486,120 @@ function wildcardMatchesCommon(v: string): boolean {
  * one row (either direction) is a walk, not a password. */
 const KEYBOARD_ROWS = ['qwertyuiop', 'asdfghjkl', 'zxcvbnm'];
 
+/** QWERTY columns, top to bottom, for the keyboard-COLUMN walk check
+ * (NEW-R6-04, round 6; the GPT round-6 Low is the same gap: rows
+ * only, no columns). A column walk rolls down/up adjacent columns:
+ * '1qazxsw2' (down column 1, up column 2), 'qazwsxedc' (down columns
+ * 1, 2 and 3), 'zaq1xsw2' (up columns 1 and 2), '!qaz2wsx',
+ * '3edcvfr4' (down column 3, up column 4). */
+const KEYBOARD_COLUMNS = [
+  '1qaz',
+  '2wsx',
+  '3edc',
+  '4rfv',
+  '5tgb',
+  '6yhn',
+  '7ujm',
+  '8ik,',
+  '9ol.',
+  '0p;/',
+];
+
+/** Key -> [column, row] for the column-walk check, built from
+ * KEYBOARD_COLUMNS so the two cannot drift apart. Shifted digits fold
+ * to their unshifted key ('!' is the '1' key, '@' the '2' key, ...),
+ * so a walk typed with Shift held still reads as a walk. Keys outside
+ * the ten columns (backtick, '-', '=', apostrophe, backslash) are not
+ * mapped and break a walk window: they sit outside the column grid,
+ * and a 6-key walk cannot run through them. */
+const KEYBOARD_KEY_POS = new Map<string, [number, number]>();
+for (let c = 0; c < KEYBOARD_COLUMNS.length; c++) {
+  const col = KEYBOARD_COLUMNS[c]!;
+  for (let r = 0; r < col.length; r++) KEYBOARD_KEY_POS.set(col[r]!, [c, r]);
+}
+for (let c = 0; c < 10; c++) KEYBOARD_KEY_POS.set('!@#$%^&*()'[c]!, [c, 0]);
+
+/** True when the 6-character window reads as a walk down/up adjacent
+ * QWERTY columns: the columns move monotonically left-to-right (or
+ * right-to-left) in steps of 0 or 1, spanning at least two columns,
+ * and inside each column the rows move monotonically up or down (a
+ * repeated key counts either way). The direction flips freely between
+ * columns ('1qazxsw2' goes down column 1 then up column 2,
+ * 'qazwsxedc' goes down columns 1, 2 and 3), so no single serpentine
+ * string can list these walks: the check is structural, not a
+ * substring lookup. A single serpentine traversal (columns left to
+ * right, alternating top-down / bottom-up, plus its reverse) catches
+ * only '1qazxsw2' and '3edcvfr4' of the five live cases and misses
+ * 'qazwsxedc', 'zaq1xsw2' and '!qaz2wsx', which is why this matcher
+ * is used instead. Deliberately NOT a fully general "any adjacent
+ * keys" walk: ordinary words step between adjacent keys all the time
+ * ('treasure' walks t-r-e-a-s-u-r-e across neighbouring keys) but
+ * their columns jump back and forth, so they fail the monotonic
+ * column test and still pass. */
+function isColumnWalk(window: string): boolean {
+  const pos: Array<[number, number]> = [];
+  for (const ch of window) {
+    const p = KEYBOARD_KEY_POS.get(ch);
+    if (!p) return false;
+    pos.push(p);
+  }
+  // Columns must move in one direction only, in steps of 0 or 1.
+  let colDir = 0; // +1 left-to-right, -1 right-to-left
+  for (let i = 1; i < pos.length; i++) {
+    const dc = pos[i]![0] - pos[i - 1]![0];
+    if (dc !== 0 && dc !== 1 && dc !== -1) return false;
+    if (dc !== 0) {
+      if (colDir === 0) colDir = dc;
+      else if (colDir !== dc) return false;
+    }
+  }
+  // Never left its column: mashing one column is not a walk across
+  // columns (a 6-key run in a single 4-key column needs repeats).
+  if (colDir === 0) return false;
+  // Inside each column, the rows must move monotonically up or down,
+  // in steps of 0 or 1: a jump of 2+ rows skips a key, so it is not a
+  // straight vertical run.
+  let i = 0;
+  while (i < pos.length) {
+    let j = i;
+    while (j + 1 < pos.length && pos[j + 1]![0] === pos[i]![0]) j++;
+    let rowDir = 0;
+    for (let k = i + 1; k <= j; k++) {
+      const dr = pos[k]![1] - pos[k - 1]![1];
+      if (dr !== 0 && dr !== 1 && dr !== -1) return false;
+      if (dr !== 0) {
+        if (rowDir === 0) rowDir = dr;
+        else if (rowDir !== dr) return false;
+      }
+    }
+    i = j + 1;
+  }
+  return true;
+}
+
 function hasKeyboardWalk(v: string): boolean {
-  const s = stripEdges(stripSeparators(v.toLowerCase()));
-  for (const row of KEYBOARD_ROWS) {
-    const reversed = [...row].reverse().join('');
-    for (const seq of [row, reversed]) {
-      for (let len = 6; len <= seq.length; len++) {
-        for (let i = 0; i + len <= seq.length; i++) {
-          if (s.includes(seq.slice(i, i + len))) return true;
+  // Check both the password as typed and the edge/separator-stripped
+  // form: stripEdges() can remove leading digits that are part of the
+  // walk ('1qazxsw2' -> 'qazxsw'), so the raw form must be checked
+  // too. Either form catching a walk rejects the password.
+  const forms = [v.toLowerCase(), stripEdges(stripSeparators(v.toLowerCase()))];
+  for (const s of forms) {
+    for (const row of KEYBOARD_ROWS) {
+      const reversed = [...row].reverse().join('');
+      for (const seq of [row, reversed]) {
+        for (let len = 6; len <= seq.length; len++) {
+          for (let i = 0; i + len <= seq.length; i++) {
+            if (s.includes(seq.slice(i, i + len))) return true;
+          }
         }
       }
+    }
+    // Any 6-character window of a longer column walk is itself a
+    // column walk (columns stay monotonic, row runs only shrink), so
+    // sliding 6-windows over the password catches walks of any
+    // length.
+    for (let i = 0; i + 6 <= s.length; i++) {
+      if (isColumnWalk(s.slice(i, i + 6))) return true;
     }
   }
   return false;
