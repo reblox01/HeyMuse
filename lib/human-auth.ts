@@ -559,6 +559,14 @@ const COMMON_PASSWORDS = new Set([
   'heymuse',
   '11111111',
   'abc12345',
+  // R13 (R12-NEW-3): 'abc123' itself was missing (only 'abc12345'
+  // was listed), so 'abc123abc123' escaped: the unit 'abc123' is
+  // not in the list, and hasSequentialRun does not catch it either
+  // (the letter/digit boundary resets the run at 3). Standalone
+  // 'abc123' is 6 chars so it can never register alone (min
+  // length 8); only its repetitions can, and the R13 repetition
+  // rule catches those now that the word is listed.
+  'abc123',
   'monkey',
   'dragon',
   'football',
@@ -630,15 +638,6 @@ function leetFold(v: string, oneFold: 'l' | 'i', twoFold: 'z' | 's'): string {
  * characters are untouched. */
 function stripEdges(v: string): string {
   return v.replace(/^[0-9!@#$%^&*_\-+=~.]+|[0-9!@#$%^&*_\-+=~.]+$/g, '');
-}
-
-/** Strip leading and trailing SYMBOLS only (not digits):
- * 'password1password1!' -> 'password1password1'. stripEdges()
- * above strips digits too, so it eats the '1' that belongs to the
- * second copy ('password1password1!' -> 'password1password') and
- * the doubling below would never see the doubled form. */
-function stripSymbolEdges(v: string): string {
-  return v.replace(/^[!@#$%^&*_\-+=~.]+|[!@#$%^&*_\-+=~.]+$/g, '');
 }
 
 /** Remove interior separator characters: 'let-mein' -> 'letmein'. */
@@ -1175,19 +1174,37 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
   return true;
 }
 
-/** R12: true when a 9-char window is a row-pair mash with one junk
- * char inserted anywhere inside it ('qw12xer34'): removing the
- * junk char leaves an 8-char mash. The junk may sit between blocks
- * or inside a block; removing each position in turn and testing
- * the 8-char remainder covers both. The junk itself is
+/** R13: true when a window of 8+d chars (d = 1..3) is a row-pair
+ * mash with d junk chars inserted anywhere inside it
+ * ('qw12xer34', 'qw12xxer34', 'qw12xxxer34'): removing the d junk
+ * chars leaves an 8-char mash. The junk may sit between blocks or
+ * inside a block, at any positions; trying every combination of d
+ * positions to remove covers all of them. The junk itself is
  * unconstrained (any char, keyboard key or symbol): only removing
- * it yields a mash, so a symbol junk char is caught the same way. */
-function isRowPairMashWithInsertion(window: string, keyPos: Map<string, [number, number]>): boolean {
-  if (window.length !== 9) return false;
-  for (let skip = 0; skip < 9; skip++) {
-    if (isRowPairMash(window.slice(0, skip) + window.slice(skip + 1), keyPos)) return true;
-  }
-  return false;
+ * it yields a mash, so a symbol junk char is caught the same way.
+ * This replaces the R12 one-junk-char rule (9-char window, exactly
+ * one removal): that rule had a parameter an attacker could step
+ * past by inserting a second junk char. The cap is 3, not
+ * unbounded: beyond 3 deletions the remaining 8 chars are a
+ * small fraction of the window and the shape stops meaning
+ * "typed a mash with junk in it". */
+function isRowPairMashWithDeletions(window: string, keyPos: Map<string, [number, number]>): boolean {
+  const d = window.length - 8;
+  if (d < 1 || d > 3) return false;
+  const chosen: number[] = [];
+  const rec = (start: number): boolean => {
+    if (chosen.length === d) {
+      const rest = [...window].filter((_, i) => !chosen.includes(i)).join('');
+      return isRowPairMash(rest, keyPos);
+    }
+    for (let i = start; i < window.length; i++) {
+      chosen.push(i);
+      if (rec(i + 1)) return true;
+      chosen.pop();
+    }
+    return false;
+  };
+  return rec(0);
 }
 
 /** R11-A: a two-key alternation with a short digit/symbol affix is
@@ -1274,13 +1291,16 @@ function hasKeyboardWalk(v: string): boolean {
         if (isRowPairMash(window8, keyPos)) return true;
       }
     }
-    // R12: row-pair mash with a single junk char inserted
-    // ('qw12xer34'): a 9-window that becomes a mash when one
-    // interior char is removed.
-    for (let i = 0; i + 9 <= s.length; i++) {
-      const window9 = s.slice(i, i + 9);
-      for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
-        if (isRowPairMashWithInsertion(window9, keyPos)) return true;
+    // R13: row-pair mash with up to 3 junk chars inserted
+    // ('qw12xer34', 'qw12xxer34', 'qw12xxxer34'): a 9/10/11-window
+    // that becomes a mash when up to 3 interior chars are removed.
+    // Replaces the R12 single-junk-char 9-window rule.
+    for (let len = 9; len <= 11; len++) {
+      for (let i = 0; i + len <= s.length; i++) {
+        const window = s.slice(i, i + len);
+        for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
+          if (isRowPairMashWithDeletions(window, keyPos)) return true;
+        }
       }
     }
     // R10-F3: bridged column walk, checked on the whole form (it
@@ -1292,37 +1312,91 @@ function hasKeyboardWalk(v: string): boolean {
   return false;
 }
 
-/** R12: units of an exact repetition. Returns every unit U (length
- * >= 2) such that `base`, after trimming up to 3 digit/symbol
- * chars from each end, is U repeated 2+ times. The trim mirrors
- * isPeriodicWithShortAffix: a repeated password with junk at an
- * edge ('password1password12', 'password1password1!') still reads
- * as repeated. The count is not fixed at 2: tripling
- * ('passwordpasswordpassword') is the same password three times,
- * and a higher count is no stronger. A unit only matters if it
- * normalizes to a listed common password, so a short unit ('ab'
- * in 'abababab') is harmless: it can never match a 5+ letter
- * listed word (normalizations only shorten or preserve length,
- * and the exact/wildcard matches require equal length). */
-function repeatedUnits(base: string): string[] {
-  const out: string[] = [];
-  const EDGE = /^[0-9!@#$%^&*_\-+=~.]+$/;
-  for (let start = 0; start <= 3; start++) {
-    for (let end = 0; end <= 3; end++) {
-      if (start > 0 && !EDGE.test(base.slice(0, start))) continue;
-      if (end > 0 && !EDGE.test(base.slice(base.length - end))) continue;
-      const core = base.slice(start, base.length - end);
-      if (core.length < 4) continue;
-      for (let unitLen = 2; unitLen <= core.length / 2; unitLen++) {
-        if (core.length % unitLen !== 0) continue;
-        const unit = core.slice(0, unitLen);
-        if (core === unit.repeat(core.length / unitLen) && !out.includes(unit)) {
-          out.push(unit);
-        }
+/** Count non-overlapping occurrences of `word` (all letters) in
+ * `text`, where a '?' in `text` stands for any single letter. Used
+ * by the repetition rules below. */
+function countWordOccurrences(text: string, word: string): number {
+  let count = 0;
+  let i = 0;
+  while (i + word.length <= text.length) {
+    let match = true;
+    for (let k = 0; k < word.length; k++) {
+      const tc = text[i + k]!;
+      if (tc !== '?' && tc !== word[k]) {
+        match = false;
+        break;
       }
     }
+    if (match) {
+      count++;
+      i += word.length;
+    } else {
+      i++;
+    }
   }
-  return out;
+  return count;
+}
+
+/** The four leet-fold variants of a lowercased string, each with
+ * every non-letter replaced by '?' (a wildcard standing for one
+ * letter). Digits with a leet reading fold to that letter first
+ * ('1' -> 'l'/'i', '0' -> 'o', '3' -> 'e'); every other digit,
+ * symbol, separator, glue char or space becomes '?', so junk of
+ * any kind between or around two copies of a word cannot hide
+ * the repetition. */
+function foldedWildcardForms(lower: string): Array<{ one: 'l' | 'i'; two: 'z' | 's'; wild: string }> {
+  const forms: Array<{ one: 'l' | 'i'; two: 'z' | 's'; wild: string }> = [];
+  for (const one of ['l', 'i'] as const) {
+    for (const two of ['z', 's'] as const) {
+      const folded = leetFold(lower, one, two);
+      let wild = '';
+      for (const ch of folded) wild += ch >= 'a' && ch <= 'z' ? ch : '?';
+      forms.push({ one, two, wild });
+    }
+  }
+  return forms;
+}
+
+/** Most times `word` occurs in the password, over the four
+ * leet-fold variants: the word is folded the same way as the
+ * password, then counted with '?' wildcards. Returns 0 when the
+ * word is shorter than 4 letters or has no letters at all
+ * (digit-only words are covered by hasSequentialRun / exact match
+ * instead, and a 1-3 letter word occurring twice is meaningless
+ * noise, not a repeated password). */
+function repeatedWordCount(lower: string, word: string): number {
+  const w = word.toLowerCase();
+  if (w.length < 4 || !/[a-z]/.test(w)) return 0;
+  let best = 0;
+  for (const { one, two, wild } of foldedWildcardForms(lower)) {
+    const foldedWord = leetFold(w, one, two);
+    if (!/^[a-z]+$/.test(foldedWord)) continue;
+    const count = countWordOccurrences(wild, foldedWord);
+    if (count > best) best = count;
+  }
+  return best;
+}
+
+/** R13: true when a listed common word appears 2+ times in the
+ * password, under leet folding with any junk (digits, symbols,
+ * separators, glue, spaces, letter junk) between or around the
+ * copies. This REPLACES the round-11/12 enumerated repetition
+ * rules (repeatedUnits: trim cap 3, exact units): every one of
+ * those rules had a parameter an attacker could step past (a
+ * 5-char tail, a second junk char, junk between the copies,
+ * non-separator glue, a symbol standing for a letter, a letter
+ * at an edge), and this one rule holds for any junk, because the
+ * junk is folded or wildcarded away before the word is counted.
+ * It also replaces stripSymbolEdges (the '?' and every other
+ * symbol are wildcards here, so no edge class is needed).
+ * Single occurrences are still allowed (a strong password that
+ * merely contains a common word, 'M0nkeyBusiness!', still
+ * passes): only repetition is weak. */
+function hasRepeatedCommonWord(lower: string): boolean {
+  for (const word of COMMON_PASSWORDS) {
+    if (repeatedWordCount(lower, word) >= 2) return true;
+  }
+  return false;
 }
 
 /** True when the lowercased password is a listed common password
@@ -1336,40 +1410,16 @@ function repeatedUnits(base: string): string[] {
  * ('qwertyuiop', 'asdfghjkl', '1qaz2wsx'). Only EXACT matches count
  * (after normalization), so a strong password that merely contains a
  * common word ('M0nkeyBusiness!') still passes; the fold can only
- * reject a password that normalizes to a listed word in full. */
+ * reject a password that normalizes to a listed word in full.
+ * Repetition is the one exception to exact-match-only: a listed
+ * word appearing 2+ times (hasRepeatedCommonWord, R13) is rejected
+ * no matter what junk sits between or around the copies. */
 function isCommonPassword(lower: string): boolean {
   const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
-  // R12 (generalizes R11-F4): a REPEATED common password
-  // ('password1password1', 'passwordpasswordpassword',
-  // 'password1password12') is still that common password,
-  // repeated. The exact-match check below only ever saw the whole,
-  // which is not in the list. Test each repeated base's unit
-  // through the same normalizations (stripEdges/stripSeparators
-  // on the unit, so 'welcome1' still folds to 'welcome', and a
-  // leet unit like 'p@ssw0rd' still folds to 'password').
-  // repeatedUnits() (above) covers any count (doubling, tripling,
-  // ...) and a short digit/symbol junk affix at an edge, so a
-  // repeated password with a symbol affix
-  // ('password1password1!') or junk digits
-  // ('password1password12') still reads as repeated: stripEdges()
-  // would eat the trailing '1!' / '12' run and hide the
-  // repetition. The repetition bases also include the
-  // symbol-only edge-stripped forms for the same reason. A
-  // repeated walk is not affected: the walk check runs on the
-  // whole form in hasKeyboardWalk below, and a repeated strong
-  // password's unit is not common, so it still passes. R12
-  // (Claude NEW-R11-2): the edge-then-symbol repetition
-  // ('!p.ssword1!p.ssword1!') is caught here too: the raw base is
-  // an exact repetition of '!p.ssword1', and its stripEdges form
-  // 'p.ssword' matches 'password' through the separator-wildcard
-  // in wildcardMatchesCommon above (the dot stands for the 'a').
+  // R13 (replaces the R11-F4/R12 repeatedUnits rule): a listed
+  // word repeated 2+ times, with any junk, is still that word.
+  if (hasRepeatedCommonWord(lower)) return true;
   const candidates = [...bases];
-  const repetitionBases = [...bases, stripSymbolEdges(lower), stripSymbolEdges(stripSeparators(lower))];
-  for (const base of repetitionBases) {
-    for (const unit of repeatedUnits(base)) {
-      candidates.push(unit, stripEdges(unit), stripSeparators(unit), stripEdges(stripSeparators(unit)));
-    }
-  }
   for (const base of candidates) {
     if (COMMON_PASSWORDS.has(base)) return true;
     for (const one of ['l', 'i'] as const) {
@@ -1431,14 +1481,18 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
   if (email) {
     const local = email.split('@')[0]?.toLowerCase();
     if (local && lower === local) return false;
-    // R12 (generalizes R11-F4): the email local part repeated
-    // ('sohailtestsohailtest', 'sohailtestsohailtestsohailtest'
-    // for local 'sohailtest') is still the local part, repeated.
-    // Same whole-form-only gap as the common-password repetition
-    // above; any count k >= 2 is the same gap.
+    // R13 (generalizes R12/R11-F4): the email local part repeated
+    // with any junk ('sohailtestsohailtest',
+    // 'sohailtestsohailtestsohailtest', 'sohailtest1sohailtest1',
+    // 'sohailtest-sohailtest') is still the local part, repeated.
+    // Same rule as the common-word repetition above
+    // (repeatedWordCount): fold leet and wildcard the junk, then
+    // count the local part. The exact whole-form check stays for
+    // short locals (< 4 letters), which the count rule ignores.
     if (local && lower.length > local.length && lower.length % local.length === 0) {
       if (lower === local.repeat(lower.length / local.length)) return false;
     }
+    if (local && repeatedWordCount(lower, local) >= 2) return false;
   }
   if (hasSequentialRun(v)) return false;
   return true;

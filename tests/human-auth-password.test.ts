@@ -183,6 +183,56 @@ const cases: Array<[string, boolean, string]> = [
   ['qw12xer34', false, 'R12 middle-insertion mash qw12xer34 rejected'],
   ['qw1x2er34', false, 'R12 mash with junk inside a block qw1x2er34 rejected'],
   ['qw12erx34', false, 'R12 mash with junk inside a block qw12erx34 rejected'],
+  // R13: one general repetition rule (hasRepeatedCommonWord)
+  // replaces the R11/R12 enumerated rules. RedMuse and Claude
+  // live-proved / traced these escapes in round 12: every one of
+  // them steps past a parameter of the old rules (trim cap 3, one
+  // junk char, exact units, separator-only wildcard, EDGE class).
+  ['password1password12345', false, 'R13 R12-NEW-1 repeated common + 5-char tail rejected'],
+  ['welcome1welcome12345', false, 'R13 R12-NEW-1 repeated common + 5-char tail rejected'],
+  ['password1password!!!!!', false, 'R13 repeated common + trailing symbols rejected'],
+  ['12345password1password1', false, 'R13 repeated common + leading digits rejected'],
+  ['password1password2', false, 'R13 R12-NEW-4 near-repetition rejected'],
+  ['password1passw0rd1', false, 'R13 R12-NEW-4 near-repetition with leet rejected'],
+  ['password1password', false, 'R13 asymmetric junk between copies rejected'],
+  ['password123password', false, 'R13 asymmetric junk between copies rejected'],
+  ['passwordxpassword', false, 'R13 letter junk between copies rejected'],
+  ['password!password', false, 'R13 non-separator glue ! rejected'],
+  ['password@password', false, 'R13 non-separator glue @ rejected'],
+  ['password#password', false, 'R13 non-separator glue # rejected'],
+  ['p*ssword1p*ssword1', false, 'R13 symbol-for-letter * rejected'],
+  ['p#ssword1p#ssword1', false, 'R13 symbol-for-letter # rejected'],
+  ['xpasswordpassword', false, 'R13 letter junk at edge rejected'],
+  ['password1password1?', false, 'R13 EDGE-class gap ? rejected'],
+  ['password1password1 ', false, 'R13 EDGE-class gap space rejected'],
+  ['abc123abc123', false, 'R13 R12-NEW-3 abc123 repeated rejected'],
+  ['abc123abc123abc123', false, 'R13 R12-NEW-3 abc123 tripled rejected'],
+  // R13: the general rule must not over-reach. A listed word once,
+  // with junk around it, is still a password (single occurrence is
+  // allowed by design); repeated words that are NOT listed are
+  // still passwords.
+  ['password99Xy!', true, 'R13 single common word with junk still accepted'],
+  ['Sunshine!Rain42', true, 'R13 single common word, mixed, still accepted'],
+  ['HorseBattery99HorseBattery', true, 'R13 repeated non-listed words still accepted'],
+  // R13: mash with up to 3 junk chars (generalized from the R12
+  // one-junk-char rule). RedMuse live-proved qw12xxer34 and
+  // qw12xxxer34 in round 12.
+  ['qw12xxer34', false, 'R13 R12-NEW-2 mash with two junk chars rejected'],
+  ['qw12xxxer34', false, 'R13 mash with three junk chars rejected'],
+  ['qw1x2xer34', false, 'R13 mash with junk at different positions rejected'],
+  // R13: near-miss accepts for the 1-key bridge. The bridge rule
+  // needs two 3+ key monotonic single-column runs in ADJACENT
+  // columns joined by digit-row keys; these miss it on purpose
+  // (non-adjacent columns, a 2-key run, a non-column first run)
+  // and must still pass, so the narrowed threshold does not
+  // over-reject. (Note 'qa1wsx99' is NOT here: it is a plain
+  // column walk, rejected for that reason, not a bridge
+  // near-miss.)
+  ['qaz1edc9!', true, 'R13 bridge near-miss: runs in non-adjacent cols still accepted'],
+  ['qa1edc99', true, 'R13 bridge near-miss: first run 2 keys still accepted'],
+  ['qaz9ed99', true, 'R13 bridge near-miss: second run 2 keys still accepted'],
+  ['qza1wsx99', true, 'R13 bridge near-miss: first run not single-column still accepted'],
+  ['qaz1ws99', true, 'R13 bridge near-miss: second run 2 keys still accepted'],
   // R10 guards: near-misses that must still pass. 'treehouse99'
   // starts with 'tree', which is neither a row run nor a strict
   // column run; 'freedom12' steps between two columns like the
@@ -243,6 +293,12 @@ async function main(): Promise<void> {
   for (const [pw, email, expected, name] of [
     ['sohailtestsohailtest', 'sohailtest@example.com', false, 'R11-F4 doubled email-local sohailtestsohailtest rejected'],
     ['sohailtestsohailtestsohailtest', 'sohailtest@example.com', false, 'R12 tripled email-local sohailtestsohailtestsohailtest rejected'],
+    // R13: the local-part check now tolerates junk and separators
+    // the same way the common-word rule does.
+    ['sohailtest1sohailtest1', 'sohailtest@example.com', false, 'R13 email-local with junk digits sohailtest1sohailtest1 rejected'],
+    ['sohailtest-sohailtest', 'sohailtest@example.com', false, 'R13 email-local with separator sohailtest-sohailtest rejected'],
+    ['sohailtest1sohailtest', 'sohailtest@example.com', false, 'R13 email-local with asymmetric junk rejected'],
+    ['sohailtest99Xy!', 'sohailtest@example.com', true, 'R13 single local part with junk still accepted'],
     ['sohailtest', 'sohailtest@example.com', false, 'R11-F4 single email-local sohailtest still rejected'],
     ['K7$mQ2!vX9pL4#z', 'sohailtest@example.com', true, 'R11-F4 strong password with unrelated email still accepted'],
   ] as Array<[string, string, boolean, string]>) {
