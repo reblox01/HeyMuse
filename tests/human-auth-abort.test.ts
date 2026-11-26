@@ -29,16 +29,28 @@
 // lock (BEGIN IMMEDIATE from a second connection) so the server-side
 // INSERT blocks in its 5s busy_timeout instead of committing in ~1ms:
 // the abort then lands deterministically inside the blocked INSERT
-// instead of in a millisecond-wide race. No sleep is added to any
-// production code; the delay lives entirely in this harness (the
-// lock, plus the abort/release timers below).
+// instead of in a millisecond-wide race. The delay lives entirely
+// in this harness (the lock, plus the abort/release timers below),
+// with one exception, added round 11 (NEW-R11-B8Y): the routes
+// themselves yield 10ms to the event loop before the
+// post-createSession re-check, because on SQLite the INSERT is
+// synchronous and never yields, so an abort delivered during it is
+// invisible to an immediate re-check. That yield is not a timing
+// delay in the harness sense: it only lets the next poll phase
+// deliver a pending disconnect before the check runs, and it is
+// best-effort, not a guarantee (see the route comments, and the
+// case-5 note below).
 //
 // Case 5 depends on the 10ms event-loop yield the routes do before
 // the post-createSession re-check (NEW-R11-B8Y): on SQLite the
 // INSERT is synchronous and never yields, so without that yield an
 // abort delivered during the INSERT is invisible to the re-check
 // and the case fails with 1 orphan session. That is the point of
-// the case: it guards the yield.
+// the case: it guards the yield. The yield is best-effort, not a
+// guarantee (NEW-R11-7, round 12): under load a poll phase may not
+// run before the timers phase, and the yield then misses the
+// abort. If this case ever fails under load, that is the honest
+// limit of the guard, not a flaw in the case.
 //
 // This file is a self-running harness in the same style as
 // tests/to-postgres.test.ts: it prints a per-case PASS/FAIL line and

@@ -167,8 +167,12 @@ async function postLogin(req: Request): Promise<Response> {
   // lands while the INSERT runs is still invisible to an immediate
   // re-check; a 10ms timer lets the next poll phase deliver the
   // pending disconnect first (see the register route for the full
-  // note and the live lock-held proof). Cost ~10ms on a path that
-  // already pays ~1s of scrypt.
+  // note and the live lock-held proof). Best-effort, not a
+  // guarantee (NEW-R11-7, round 12, item 6): under load the poll
+  // phase may not run before the timers phase, and the yield then
+  // misses the abort; the residual is a bounded 7-day cookie-less
+  // orphan session. Cost ~10ms on a path that already pays ~1s of
+  // scrypt.
   await new Promise((resolve) => setTimeout(resolve, 10));
   if (req.signal.aborted) {
     try {

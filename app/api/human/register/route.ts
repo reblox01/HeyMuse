@@ -214,11 +214,22 @@ export async function POST(req: Request) {
     // poll phase, and no poll phase runs between the pre-check and
     // here. Live-proved round 11 with a lock-held INSERT (probe
     // reg-abort-lock): the R10 guard left 1 orphan session. A
-    // 10ms timer is enough: the next poll phase delivers the pending
-    // disconnect before the timer fires, so the check below sees it.
+    // 10ms timer is the best-effort form of that yield (round 12,
+    // item 6): the next poll phase USUALLY delivers the pending
+    // disconnect before the timer fires, so the check below sees
+    // it, but it is a heuristic, not a guarantee (NEW-R11-7):
+    // under load a poll phase may not run before the timers phase,
+    // and the yield then misses the abort. The residual is bounded
+    // and self-healing: the orphan session's cookie was never
+    // delivered, so it is unreachable by anyone, and it expires in
+    // 7 days. No stronger mechanism is used here: waitUntil-style
+    // tracking would need the platform to keep the handler alive
+    // past the response, which this route does not do; documenting
+    // the yield as best-effort is the honest fix.
     // (A setTimeout(0) would NOT do: it fires in the timers phase
     // before the next poll. On Neon the INSERT already awaits a
-    // network round-trip, so the yield is harmless there.) Cost is
+    // network round-trip, so the yield is harmless there, and the
+    // abort is visible to the re-check without it.) Cost is
     // ~10ms on a path that already pays ~1s of scrypt.
     await new Promise((resolve) => setTimeout(resolve, 10));
     if (req.signal.aborted) {
@@ -360,7 +371,7 @@ async function existingEmailResponseInner(
       // NEW-R11-B8Y: same 10ms event-loop yield as the fresh path
       // before the re-check (see there for why a bare re-check
       // misses aborts delivered during the synchronous SQLite
-      // INSERT).
+      // INSERT, and why the yield is best-effort, not a guarantee).
       await new Promise((resolve) => setTimeout(resolve, 10));
       if (req.signal.aborted) {
         try {
