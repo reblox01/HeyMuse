@@ -649,16 +649,20 @@ function stripSeparators(v: string): string {
 /** True when v matches a listed password with every digit standing
  * for any single character ('passw8rd' and 'pa22w0rd' both read as
  * 'password': the digit is doing the work of a letter, so the exact
- * leet reading does not matter). Same length required, non-digit
+ * leet reading does not matter). R12: a separator ('.', '-', '_')
+ * stands for a letter the same way ('p.ssword' reads as
+ * 'password': the dot replaced the 'a', it was not inserted
+ * between letters, so stripping separators would lose the letter
+ * entirely). Same length required, non-digit non-separator
  * characters must match exactly. */
 function wildcardMatchesCommon(v: string): boolean {
-  if (!/\d/.test(v)) return false;
+  if (!/[\d.\-_]/.test(v)) return false;
   for (const common of COMMON_PASSWORDS) {
     if (common.length !== v.length) continue;
     let match = true;
     for (let i = 0; i < v.length; i++) {
       const c = v[i]!;
-      if (c >= '0' && c <= '9') continue;
+      if ((c >= '0' && c <= '9') || c === '.' || c === '-' || c === '_') continue;
       if (c !== common[i]) {
         match = false;
         break;
@@ -1044,7 +1048,15 @@ function isShortWalkWindow(window: string, keyPos: Map<string, [number, number]>
  * single-column run where the digits begin, and 'excess99' /
  * 'murmur99' have a '99' bridge that does not step columns. The
  * bridge cap is raised 5 -> 8 keys so a long digit run
- * ('qaz123456wsx') is caught the same way. */
+ * ('qaz123456wsx') is caught the same way.
+ * R12: a 1-key bridge ('qaz1wsx9': a single digit key joining
+ * the two column runs) is a walk too, so the bridge minimum drops
+ * 2 -> 1 key and the total minimum drops 8 -> 7 keys. The shape
+ * stays narrow (two 3+ key monotonic single-column runs in
+ * adjacent columns, joined by digit-row keys), so the guards
+ * still fail it: none of them has two such runs joined by a
+ * digit key ('deeded12' / 'deeded99' sit in one column
+ * throughout, with no digit key between two runs). */
 function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): boolean {
   const pos: Array<[number, number] | undefined> = [...s].map((ch) => keyPos.get(ch));
   const segColumn = (a: number, b: number): number => {
@@ -1081,11 +1093,11 @@ function isBridgedColumnWalk(s: string, keyPos: Map<string, [number, number]>): 
     }
     return true;
   };
-  for (let a = 0; a + 8 <= s.length; a++) {
-    for (let i = a + 3; i <= Math.min(a + 6, s.length - 5); i++) {
+  for (let a = 0; a + 7 <= s.length; a++) {
+    for (let i = a + 3; i <= Math.min(a + 6, s.length - 4); i++) {
       const c1 = segColumn(a, i);
       if (c1 === -1 || !segRowsMonotonic(a, i)) continue;
-      for (let j = i + 2; j <= Math.min(i + 8, s.length - 3); j++) {
+      for (let j = i + 1; j <= Math.min(i + 8, s.length - 3); j++) {
         let dir = 0;
         let ok = true;
         for (let k = i; k < j; k++) {
@@ -1161,6 +1173,21 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
     if (rows[b] === rows[b - 1]) return false;
   }
   return true;
+}
+
+/** R12: true when a 9-char window is a row-pair mash with one junk
+ * char inserted anywhere inside it ('qw12xer34'): removing the
+ * junk char leaves an 8-char mash. The junk may sit between blocks
+ * or inside a block; removing each position in turn and testing
+ * the 8-char remainder covers both. The junk itself is
+ * unconstrained (any char, keyboard key or symbol): only removing
+ * it yields a mash, so a symbol junk char is caught the same way. */
+function isRowPairMashWithInsertion(window: string, keyPos: Map<string, [number, number]>): boolean {
+  if (window.length !== 9) return false;
+  for (let skip = 0; skip < 9; skip++) {
+    if (isRowPairMash(window.slice(0, skip) + window.slice(skip + 1), keyPos)) return true;
+  }
+  return false;
 }
 
 /** R11-A: a two-key alternation with a short digit/symbol affix is
@@ -1247,6 +1274,15 @@ function hasKeyboardWalk(v: string): boolean {
         if (isRowPairMash(window8, keyPos)) return true;
       }
     }
+    // R12: row-pair mash with a single junk char inserted
+    // ('qw12xer34'): a 9-window that becomes a mash when one
+    // interior char is removed.
+    for (let i = 0; i + 9 <= s.length; i++) {
+      const window9 = s.slice(i, i + 9);
+      for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
+        if (isRowPairMashWithInsertion(window9, keyPos)) return true;
+      }
+    }
     // R10-F3: bridged column walk, checked on the whole form (it
     // spans 8+ keys and no 6-window holds both column runs).
     for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
@@ -1254,6 +1290,39 @@ function hasKeyboardWalk(v: string): boolean {
     }
   }
   return false;
+}
+
+/** R12: units of an exact repetition. Returns every unit U (length
+ * >= 2) such that `base`, after trimming up to 3 digit/symbol
+ * chars from each end, is U repeated 2+ times. The trim mirrors
+ * isPeriodicWithShortAffix: a repeated password with junk at an
+ * edge ('password1password12', 'password1password1!') still reads
+ * as repeated. The count is not fixed at 2: tripling
+ * ('passwordpasswordpassword') is the same password three times,
+ * and a higher count is no stronger. A unit only matters if it
+ * normalizes to a listed common password, so a short unit ('ab'
+ * in 'abababab') is harmless: it can never match a 5+ letter
+ * listed word (normalizations only shorten or preserve length,
+ * and the exact/wildcard matches require equal length). */
+function repeatedUnits(base: string): string[] {
+  const out: string[] = [];
+  const EDGE = /^[0-9!@#$%^&*_\-+=~.]+$/;
+  for (let start = 0; start <= 3; start++) {
+    for (let end = 0; end <= 3; end++) {
+      if (start > 0 && !EDGE.test(base.slice(0, start))) continue;
+      if (end > 0 && !EDGE.test(base.slice(base.length - end))) continue;
+      const core = base.slice(start, base.length - end);
+      if (core.length < 4) continue;
+      for (let unitLen = 2; unitLen <= core.length / 2; unitLen++) {
+        if (core.length % unitLen !== 0) continue;
+        const unit = core.slice(0, unitLen);
+        if (core === unit.repeat(core.length / unitLen) && !out.includes(unit)) {
+          out.push(unit);
+        }
+      }
+    }
+  }
+  return out;
 }
 
 /** True when the lowercased password is a listed common password
@@ -1270,29 +1339,35 @@ function hasKeyboardWalk(v: string): boolean {
  * reject a password that normalizes to a listed word in full. */
 function isCommonPassword(lower: string): boolean {
   const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
-  // R11-F4: a doubled common password ('password1password1',
-  // 'welcome1welcome1', 'abc12345abc12345',
-  // 'letmein123letmein123') is still that common password, twice.
-  // The exact-match check below only ever saw the doubled whole,
-  // which is not in the list. Test each doubled base's half through
-  // the same normalizations (stripEdges/stripSeparators on the half,
-  // so 'welcome1' still folds to 'welcome', and a leet half like
-  // 'p@ssw0rd' still folds to 'password'). The doubling bases also
-  // include the symbol-only edge-stripped forms, so a doubled
-  // password with a symbol affix ('password1password1!') still
-  // reads as doubled: stripEdges() would eat the trailing '1!'
-  // run and hide the doubling. A doubled walk is not affected: the
-  // walk check runs on the whole form in hasKeyboardWalk below,
-  // and a doubled strong password's half is not common, so it
-  // still passes.
+  // R12 (generalizes R11-F4): a REPEATED common password
+  // ('password1password1', 'passwordpasswordpassword',
+  // 'password1password12') is still that common password,
+  // repeated. The exact-match check below only ever saw the whole,
+  // which is not in the list. Test each repeated base's unit
+  // through the same normalizations (stripEdges/stripSeparators
+  // on the unit, so 'welcome1' still folds to 'welcome', and a
+  // leet unit like 'p@ssw0rd' still folds to 'password').
+  // repeatedUnits() (above) covers any count (doubling, tripling,
+  // ...) and a short digit/symbol junk affix at an edge, so a
+  // repeated password with a symbol affix
+  // ('password1password1!') or junk digits
+  // ('password1password12') still reads as repeated: stripEdges()
+  // would eat the trailing '1!' / '12' run and hide the
+  // repetition. The repetition bases also include the
+  // symbol-only edge-stripped forms for the same reason. A
+  // repeated walk is not affected: the walk check runs on the
+  // whole form in hasKeyboardWalk below, and a repeated strong
+  // password's unit is not common, so it still passes. R12
+  // (Claude NEW-R11-2): the edge-then-symbol repetition
+  // ('!p.ssword1!p.ssword1!') is caught here too: the raw base is
+  // an exact repetition of '!p.ssword1', and its stripEdges form
+  // 'p.ssword' matches 'password' through the separator-wildcard
+  // in wildcardMatchesCommon above (the dot stands for the 'a').
   const candidates = [...bases];
-  const doublingBases = [...bases, stripSymbolEdges(lower), stripSymbolEdges(stripSeparators(lower))];
-  for (const base of doublingBases) {
-    if (base.length >= 2 && base.length % 2 === 0) {
-      const half = base.slice(0, base.length / 2);
-      if (base === half + half) {
-        candidates.push(half, stripEdges(half), stripSeparators(half), stripEdges(stripSeparators(half)));
-      }
+  const repetitionBases = [...bases, stripSymbolEdges(lower), stripSymbolEdges(stripSeparators(lower))];
+  for (const base of repetitionBases) {
+    for (const unit of repeatedUnits(base)) {
+      candidates.push(unit, stripEdges(unit), stripSeparators(unit), stripEdges(stripSeparators(unit)));
     }
   }
   for (const base of candidates) {
@@ -1356,10 +1431,14 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
   if (email) {
     const local = email.split('@')[0]?.toLowerCase();
     if (local && lower === local) return false;
-    // R11-F4: the email local part doubled ('sohailtestsohailtest'
-    // for local 'sohailtest') is still the local part, twice. Same
-    // whole-form-only gap as the common-password doubling above.
-    if (local && lower === local + local) return false;
+    // R12 (generalizes R11-F4): the email local part repeated
+    // ('sohailtestsohailtest', 'sohailtestsohailtestsohailtest'
+    // for local 'sohailtest') is still the local part, repeated.
+    // Same whole-form-only gap as the common-password repetition
+    // above; any count k >= 2 is the same gap.
+    if (local && lower.length > local.length && lower.length % local.length === 0) {
+      if (lower === local.repeat(lower.length / local.length)) return false;
+    }
   }
   if (hasSequentialRun(v)) return false;
   return true;

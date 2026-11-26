@@ -162,6 +162,27 @@ const cases: Array<[string, boolean, string]> = [
   ['qw12er34x', false, 'R11-NEW-3 9-char mash qw12er34x rejected'],
   ['qw12er345', false, 'R11-NEW-3 9-char mash qw12er345 rejected'],
   ['xqw12er34', false, 'R11-NEW-3 9-char mash xqw12er34 rejected'],
+  // R12: generalized repetition (tripling, doubled-plus-junk,
+  // edge-then-symbol). RedMuse live-proved these still returned
+  // 201 in round 11; Claude NEW-R11-2 is the edge-then-symbol
+  // form, caught through the separator-wildcard.
+  ['passwordpasswordpassword', false, 'R12 tripled common passwordpasswordpassword rejected'],
+  ['welcomewelcomewelcome', false, 'R12 tripled common welcomewelcomewelcome rejected'],
+  ['letmeinletmeinletmein', false, 'R12 tripled common letmeinletmeinletmein rejected'],
+  ['password1password12', false, 'R12 doubled common + junk digit password1password12 rejected'],
+  ['password1password123', false, 'R12 doubled common + junk digits password1password123 rejected'],
+  ['welcome1welcome12', false, 'R12 doubled common + junk digit welcome1welcome12 rejected'],
+  ['!p.ssword1!p.ssword1!', false, 'R12 edge-then-symbol doubled !p.ssword1!p.ssword1! rejected'],
+  ['p.ssword1p.ssword1', false, 'R12 separator-doubled p.ssword1p.ssword1 rejected'],
+  ['K7$mQ2!vX9pL4#zK7$mQ2!vX9pL4#zK7$mQ2!vX9pL4#z', true, 'R12 tripled strong password still accepted'],
+  // R12: 1-key bridge and middle-insertion mash. RedMuse
+  // live-proved these still returned 201 in round 11.
+  ['qaz1wsx9', false, 'R12 1-key bridge qaz1wsx9 rejected'],
+  ['zaq9xsw1', false, 'R12 reversed 1-key bridge zaq9xsw1 rejected'],
+  ['qaz2wsx', false, 'R12 1-key bridge qaz2wsx rejected'],
+  ['qw12xer34', false, 'R12 middle-insertion mash qw12xer34 rejected'],
+  ['qw1x2er34', false, 'R12 mash with junk inside a block qw1x2er34 rejected'],
+  ['qw12erx34', false, 'R12 mash with junk inside a block qw12erx34 rejected'],
   // R10 guards: near-misses that must still pass. 'treehouse99'
   // starts with 'tree', which is neither a row run nor a strict
   // column run; 'freedom12' steps between two columns like the
@@ -221,6 +242,7 @@ async function main(): Promise<void> {
   // strong password still passes.
   for (const [pw, email, expected, name] of [
     ['sohailtestsohailtest', 'sohailtest@example.com', false, 'R11-F4 doubled email-local sohailtestsohailtest rejected'],
+    ['sohailtestsohailtestsohailtest', 'sohailtest@example.com', false, 'R12 tripled email-local sohailtestsohailtestsohailtest rejected'],
     ['sohailtest', 'sohailtest@example.com', false, 'R11-F4 single email-local sohailtest still rejected'],
     ['K7$mQ2!vX9pL4#z', 'sohailtest@example.com', true, 'R11-F4 strong password with unrelated email still accepted'],
   ] as Array<[string, string, boolean, string]>) {
