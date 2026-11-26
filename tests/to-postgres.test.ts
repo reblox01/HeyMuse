@@ -764,6 +764,39 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   // MICROSECOND are not Postgres interval qualifiers after
   // INTERVAL. The whole-word rule still applies (YEARLY, DAILY
   // stay value starts).
+  //
+  // R13 (INTERVAL trade-off, Claude round-12): the uncovered
+  // shapes are scoped, not fixed. (a) The unit lookahead DOES
+  // skip whitespace (including newlines) and both comment styles
+  // (lib/db.ts startsValue), now covered by tests below. A string
+  // after the comment still makes `?` the operator
+  // (`INTERVAL ? /* c */ 'k'` stays untranslated): the comment
+  // is skipped, the quote is the operator's operand, not a
+  // placeholder value. (b)
+  // Plural units (DAYS, HOURS, MINUTES, SECONDS, MONTHS, YEARS)
+  // and WEEK are NOT Postgres interval qualifiers: gram.y
+  // opt_interval lists only the six singular forms, and a word
+  // after an interval value that is not a Postgres field parses
+  // as an alias (DataFusion sqlparser-rs
+  // PostgreSqlDialect::is_interval_qualifier matches only
+  // YEAR|MONTH|DAY|HOUR|MINUTE|SECOND). So `INTERVAL ? DAYS`
+  // reads as the JSONB `?` operator and correctly stays
+  // untranslated; the R11 "MONTHS are NOT units" note was
+  // right. (c) A cast, `INTERVAL ?::interval`, translates: the
+  // `:` is not a value start, so `?` is a placeholder, and the
+  // result `$1::interval` is the correct parameterized form.
+  // (d) VALIDITY: `INTERVAL $1 DAY` is NOT valid Postgres.
+  // Postgres rejects it with 42601 syntax error at or near
+  // "$1" (the `INTERVAL something` syntax is only legal when
+  // something is a bare string literal; Tom Lane, pgsql
+  // 2005-11-07). So the R11-C4 translation above produces SQL
+  // the server rejects. No app query uses INTERVAL, so there is
+  // no live impact; the correct parameterized form is
+  // `$1::interval`. Whether the translator should emit that
+  // instead of `$1 UNIT` is left for a follow-up round. No Neon
+  // database was provisioned to re-prove this: the grammar
+  // evidence plus the verbatim 42601 for the exact shape
+  // `interval $1 day` settles it.
   [
     'INTERVAL ? SECOND translates',
     'SELECT INTERVAL ? SECOND FROM t',
@@ -823,6 +856,62 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     '? before DAILY is still the operator',
     'SELECT data ? DAILY FROM t',
     'SELECT data ? DAILY FROM t',
+  ],
+
+  // R13 item 6: the INTERVAL lookahead skips newlines and both
+  // comment styles, so the unit still reads as a unit; plural
+  // units and WEEK are not Postgres qualifiers, so the `?` stays
+  // the JSONB operator there; a cast after `?` still translates
+  // (and the result is the correct parameterized form).
+  [
+    'INTERVAL ? newline DAY translates',
+    'SELECT INTERVAL ?\nDAY FROM t',
+    'SELECT INTERVAL $1\nDAY FROM t',
+  ],
+  [
+    'INTERVAL ? line comment DAY translates',
+    'SELECT INTERVAL ? -- unit\nDAY FROM t',
+    'SELECT INTERVAL $1 -- unit\nDAY FROM t',
+  ],
+  [
+    'INTERVAL ? block comment DAY translates',
+    'SELECT INTERVAL ? /* unit */ DAY FROM t',
+    'SELECT INTERVAL $1 /* unit */ DAY FROM t',
+  ],
+  [
+    'INTERVAL ? DAYS stays the operator (DAYS is not a qualifier)',
+    'SELECT INTERVAL ? DAYS FROM t',
+    'SELECT INTERVAL ? DAYS FROM t',
+  ],
+  [
+    'INTERVAL ? HOURS stays the operator (HOURS is not a qualifier)',
+    'SELECT INTERVAL ? HOURS FROM t',
+    'SELECT INTERVAL ? HOURS FROM t',
+  ],
+  [
+    'INTERVAL ? MONTHS stays the operator (MONTHS is not a qualifier)',
+    'SELECT INTERVAL ? MONTHS FROM t',
+    'SELECT INTERVAL ? MONTHS FROM t',
+  ],
+  [
+    'INTERVAL ? YEARS stays the operator (YEARS is not a qualifier)',
+    'SELECT INTERVAL ? YEARS FROM t',
+    'SELECT INTERVAL ? YEARS FROM t',
+  ],
+  [
+    'INTERVAL ? WEEK stays the operator (WEEK is not a qualifier)',
+    'SELECT INTERVAL ? WEEK FROM t',
+    'SELECT INTERVAL ? WEEK FROM t',
+  ],
+  [
+    'INTERVAL ? block comment string stays the operator (comment skipped, quote is the operator operand)',
+    "SELECT INTERVAL ? /* c */ 'k' FROM t",
+    "SELECT INTERVAL ? /* c */ 'k' FROM t",
+  ],
+  [
+    'INTERVAL ? cast translates to $1::interval',
+    'SELECT INTERVAL ?::interval FROM t',
+    'SELECT INTERVAL $1::interval FROM t',
   ],
 
   // R11-C5 (FIX, not a documented side effect): FIRST and NEXT only

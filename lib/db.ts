@@ -215,7 +215,13 @@ export function toPostgres(sqlText: string): string {
     // VALUE_KEYWORDS, so no entry is needed) and WEEK, MILLISECOND
     // and MICROSECOND (not Postgres interval qualifiers after
     // INTERVAL; they occur only inside interval string literals,
-    // where a `?` is protected as string data). The whole-word
+    // where a `?` is protected as string data). R13: plural units
+    // (DAYS, HOURS, MINUTES, SECONDS, MONTHS, YEARS) stay out
+    // for the same reason: gram.y opt_interval lists only the
+    // six singular forms, and a word after an interval value
+    // that is not a Postgres field parses as an alias, so
+    // `INTERVAL ? DAYS` reads as the JSONB ? operator and must
+    // stay untranslated. The whole-word
     // rule extends: RANGEX, GROUPSOME, ROWDY, FETCHY, NEXTLY,
     // SIMILARLY, ESCAPED, YEARLY, MONTHLY, DAILY, HOURLY, MINUTELY
     // and SECONDLY are still value starts.
