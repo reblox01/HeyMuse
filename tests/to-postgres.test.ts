@@ -754,12 +754,16 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'SELECT data ? ESCAPED FROM t',
   ],
 
-  // R11-C4: INTERVAL ? SECOND / ? DAY. INTERVAL is now in
-  // VALUE_KEYWORDS and the interval units YEAR, MONTH, DAY, HOUR,
-  // MINUTE, SECOND are in the startsValue blocklist. Scoped out
-  // (see lib/db.ts): WEEK, MILLISECOND, MICROSECOND are not
-  // Postgres interval qualifiers after INTERVAL. The whole-word
-  // rule still applies (YEARLY, DAILY stay value starts).
+  // R11-C4: INTERVAL ? SECOND / ? DAY. The interval units YEAR,
+  // MONTH, DAY, HOUR, MINUTE, SECOND are in the startsValue
+  // blocklist, so the `?` in the interval literal is a
+  // placeholder. R12: INTERVAL itself is NOT in VALUE_KEYWORDS
+  // any more (see R12-C1 below): a column named `interval` kept
+  // mistranslating, and the unit blocklist already covers the
+  // literal. Scoped out (see lib/db.ts): WEEK, MILLISECOND,
+  // MICROSECOND are not Postgres interval qualifiers after
+  // INTERVAL. The whole-word rule still applies (YEARLY, DAILY
+  // stay value starts).
   [
     'INTERVAL ? SECOND translates',
     'SELECT INTERVAL ? SECOND FROM t',
@@ -852,6 +856,44 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'FETCH /* comment */ FIRST still counts as FETCH FIRST',
     'SELECT * FROM t FETCH /* c */ FIRST ? ROWS ONLY',
     'SELECT * FROM t FETCH /* c */ FIRST $1 ROWS ONLY',
+  ],
+
+  // R12-C1 (RedMuse C-NEW-1, FIX, not a documented side effect):
+  // INTERVAL only introduces a value as the interval-literal
+  // keyword, so a column literally named `interval` keeps the
+  // JSONB `?` operator, like FIRST/NEXT in R11-C5. R11-C4 put
+  // INTERVAL in VALUE_KEYWORDS, which mistranslated
+  // `interval ? 'k'` to `interval $1 'k'` on Neon. The fix is
+  // to drop INTERVAL from VALUE_KEYWORDS entirely: the
+  // interval-literal `?` is still a placeholder because the unit
+  // keyword after it is in the startsValue blocklist, so the
+  // R11-C4 cases above still translate. No prevWord guard is
+  // needed (unlike FIRST/NEXT): the unit blocklist already
+  // distinguishes the literal from the column.
+  [
+    "column interval ? 'k' stays the operator",
+    "SELECT interval ? 'k' FROM t",
+    "SELECT interval ? 'k' FROM t",
+  ],
+  [
+    "column interval ? 'k', lowercase, stays the operator",
+    "select interval ? 'k' from t",
+    "select interval ? 'k' from t",
+  ],
+  [
+    "column interval after = keeps the operator",
+    "SELECT * FROM t WHERE x = interval ? 'k'",
+    "SELECT * FROM t WHERE x = interval ? 'k'",
+  ],
+  [
+    "column interval ? 'k' with a second placeholder still translates the second",
+    "SELECT interval ? 'k', ? FROM t",
+    "SELECT interval ? 'k', $1 FROM t",
+  ],
+  [
+    'interval literal and interval column in one query',
+    "SELECT INTERVAL ? DAY, interval ? 'k' FROM t",
+    "SELECT INTERVAL $1 DAY, interval ? 'k' FROM t",
   ],
 
   // Regression: ordinary placeholders translate in order.

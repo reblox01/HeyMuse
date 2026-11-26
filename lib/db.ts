@@ -81,8 +81,13 @@ function getNeon() {
  * the INTERVAL units YEAR, MONTH, DAY, HOUR, MINUTE, SECOND in the
  * blocklist), and FIRST/NEXT are now only value-introducing after
  * FETCH (R11-C5), so a column named `first`/`next` keeps the JSONB
- * `?` operator. The sibling rule from R10 still applies: enumerate
- * the whole clause family or scope the rest out in a comment.
+ * `?` operator.
+ * R12 (C-NEW-1): INTERVAL left VALUE_KEYWORDS again: a column
+ * named `interval` keeps the JSONB `?` operator, like `first` /
+ * `next` in R11-C5, and the interval-literal `?` stays a
+ * placeholder via the unit blocklist. The sibling rule from R10
+ * still applies: enumerate the whole clause family or scope the
+ * rest out in a comment.
  */
 export function toPostgres(sqlText: string): string {
   let out = '';
@@ -108,13 +113,29 @@ export function toPostgres(sqlText: string): string {
     'RETURNING', 'ON', 'WHEN', 'THEN', 'ELSE', 'CASE', 'HAVING',
     'BETWEEN', 'LIKE', 'ILIKE', 'IS', 'DISTINCT', 'ALL', 'UNION',
     'EXCEPT', 'INTERSECT', 'LIMIT', 'OFFSET', 'FIRST',
-    // R11-C2/C3/C4: NEXT (FETCH NEXT row count), TO (SIMILAR TO value,
-    // interval range end: INTERVAL ? DAY TO SECOND), INTERVAL (the
-    // interval value itself: INTERVAL ? SECOND). FIRST and NEXT are
-    // only value-introducing after FETCH; see the R11-C5 guard in the
-    // identifier branch below (a column literally named `first` or
-    // `next` is a value, not the FETCH keyword).
-    'NEXT', 'TO', 'INTERVAL',
+    // R11-C2/C3: NEXT (FETCH NEXT row count), TO (SIMILAR TO value,
+    // interval range end: INTERVAL ? DAY TO SECOND). FIRST and NEXT
+    // are only value-introducing after FETCH; see the R11-C5 guard
+    // in the identifier branch below (a column literally named
+    // `first` or `next` is a value, not the FETCH keyword).
+    // R12 (RedMuse C-NEW-1): INTERVAL is NOT here, even though
+    // R11-C4 put it here. A column literally named `interval`
+    // mistranslated on Neon (`interval ? 'k'` became
+    // `interval $1 'k'`): after the identifier, expectValue was
+    // true, so the `?` read as a placeholder. Removing it is safe
+    // because the interval-literal `?` is still a placeholder by
+    // the other mechanism: the unit keyword after it (SECOND, DAY,
+    // YEAR, MONTH, HOUR, MINUTE) is in the startsValue blocklist
+    // below, so startsValue() is false there and the `?` is a
+    // placeholder anyway. Same treatment as FIRST/NEXT in R11-C5,
+    // except INTERVAL needs no prevWord guard: the unit blocklist
+    // already distinguishes the literal from the column. Scoped
+    // out: `INTERVAL ?` followed directly by an operator
+    // (`INTERVAL ? + 1`, a bare placeholder interval in
+    // arithmetic) would now read as the JSONB `?` operator; no
+    // app query uses that shape (interval placeholders always
+    // carry a unit).
+    'NEXT', 'TO',
   ]);
   // The next non-space char can start a value (right-hand side of the
   // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
