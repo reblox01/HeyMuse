@@ -538,15 +538,48 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
  * update landed (rotate: stored api_key_hash equals the new key's
  * hash; claim: stored owner_id equals this human's id), never on a
  * state-only match that a concurrent winner could also satisfy.
- * Pure function, unit-tested in isolation in tests/n-r4-04.test.ts:
- * the -1 branch itself can only be verified live on Neon (no Neon
- * database is provisioned for this round; LIVE Neon verification is
- * still pending, see the rotate/claim route comments).
+ * Pure function, unit-tested in isolation in tests/n-r4-04.test.ts.
+ *
+ * R13 (NO_MINUS_ONE conclusion, round 12): a live probe of 11 DML
+ * operations on a real Neon database never returned rowCount -1
+ * (always numeric 1 or 0), so for DML the -1 branch does not
+ * trigger in practice. But -1 IS reachable via dbRun with DDL: a
+ * CREATE/ALTER TABLE returns a count-less command tag, rowCount
+ * is null, and dbRun maps that to -1. No caller branches on
+ * `changes` for DDL (ensureSchema and the migrations ignore the
+ * count), so there is no behavioral effect there. The precise
+ * statement is therefore NOT "the -1 branch is dead code": only
+ * the rotate/claim follow-up-read path is untriggerable live, and
+ * it stays as a safety net. Its decision is covered by the
+ * mocked-driver test in tests/neon-minus-one.test.ts, which
+ * drives resolveLanded() below with a run returning -1.
  */
 export function updateLanded(changes: number, verifiedByRead: boolean): boolean {
   if (changes === 1) return true;
   if (changes === -1) return verifiedByRead;
   return false;
+}
+
+/**
+ * N-R4-04 (round 13): resolve a conditional write from its
+ * affected-row count, running the caller's follow-up read ONLY
+ * when the count is unknown (-1). `verify` re-reads the row and
+ * returns true only when the read proves THIS request's write
+ * landed (same attribution rule as updateLanded). This is the
+ * same decision updateLanded makes, but the read is lazy: the
+ * caller passes the read as a function instead of a precomputed
+ * boolean, so a definite 0 or 1 never pays for (or depends on)
+ * a follow-up read, and the -1 path is unit-testable with a
+ * mocked verify (tests/neon-minus-one.test.ts). A verify that
+ * throws propagates to the caller unchanged.
+ */
+export async function resolveLanded(
+  changes: number,
+  verify: () => Promise<boolean>,
+): Promise<boolean> {
+  let verified = false;
+  if (changes === -1) verified = await verify();
+  return updateLanded(changes, verified);
 }
 
 /**

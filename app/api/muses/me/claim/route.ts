@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbRun, isSqliteBusy, updateLanded } from '@/lib/db';
+import { ensureSchema, dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
@@ -29,13 +29,14 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  * (attributive: a concurrent claim by a different human still 409s;
  * a same-human double claim reports success, which is the true end
  * state and idempotent). 409 now means the follow-up read proved the
- * update did NOT land (or a non-negative count other than 1). LIVE
- * Neon verification is still pending: no Neon database is
- * provisioned for this round, so the -1 branch is unit-tested only
- * via the updateLanded() helper in isolation
- * (tests/n-r4-04.test.ts) and the SQLite path is verified live
- * (changes is always 0 or 1 there, so the branch never triggers on
- * SQLite).
+ * update did NOT land (or a non-negative count other than 1). R13
+ * (NO_MINUS_ONE conclusion, round 12): a live probe of 11 DML
+ * operations on a real Neon database never returned rowCount -1, so
+ * this -1 branch does not trigger in practice for DML; it stays as
+ * a safety net, and its decision is covered by the mocked-driver
+ * test in tests/neon-minus-one.test.ts (resolveLanded with a run
+ * returning -1). The SQLite path is verified live (changes is
+ * always 0 or 1 there, so the branch never triggers on SQLite).
  */
 export async function POST(req: Request) {
   try {
@@ -58,22 +59,20 @@ export async function POST(req: Request) {
     if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
     throw e;
   }
-  // N-R4-04: only consulted when changes is -1 (see below); false
-  // by default so a definite 0 (already owned) still 409s.
-  let verified = false;
-  if (result.changes === -1) {
-    // N-R4-04: Neon reports an unknown rowCount (-1): verify with a
-    // follow-up read instead of failing. The claim landed only if
-    // the stored owner_id is this human's id (see the header note).
-    // On SQLite changes is always 0 or 1, so this path never
-    // triggers there.
+  // N-R4-04: resolveLanded runs the follow-up read only when
+  // changes is -1 (see below); a definite 0 (already owned) still
+  // 409s without paying for a read. The read itself is unchanged:
+  // the claim landed only if the stored owner_id is this human's
+  // id (see the header note). On SQLite changes is always 0 or 1,
+  // so this path never triggers there.
+  const landed = await resolveLanded(result.changes, async () => {
     const check = await dbQuery<{ owner_id: string | null }>(
       'SELECT owner_id FROM muses WHERE id = ?',
       [me.id],
     );
-    verified = check[0]?.owner_id === session.human.id;
-  }
-  if (!updateLanded(result.changes, verified)) {
+    return check[0]?.owner_id === session.human.id;
+  });
+  if (!landed) {
     return err('Muse is already owned', 409);
   }
   return json({ claimed: true, muse_id: me.id, owner_id: session.human.id });

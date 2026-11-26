@@ -12,11 +12,17 @@
 // helper in isolation (every changes value x verified true/false).
 // It does NOT test the route wiring: the follow-up read SQL in the
 // rotate/claim routes only runs when changes is -1, which never
-// happens on SQLite (changes is always 0 or 1 there), and no Neon
-// database is provisioned for this round. The SQLite path of both
-// routes (changes === 1 success, changes === 0 409) is verified live
-// in the round-11 smoke run; the -1 path itself still needs a live
-// Neon verification (pending, not claimed).
+// happens on SQLite (changes is always 0 or 1 there). The SQLite
+// path of both routes (changes === 1 success, changes === 0 409)
+// is verified live in the round-11 smoke run. The -1 decision
+// itself, including that the follow-up read is only consulted on
+// -1, is covered by the mocked-driver test in
+// tests/neon-minus-one.test.ts (resolveLanded with a run returning
+// -1). R13 (NO_MINUS_ONE, round 12): a live probe of 11 DML
+// operations on a real Neon database never returned rowCount -1,
+// so the -1 branch does not trigger in practice for DML; it stays
+// as a safety net. The -1 value IS reachable via dbRun with DDL,
+// but no caller branches on `changes` for DDL.
 //
 // The repo has no test runner, so this file is a self-running harness
 // like tests/to-postgres.test.ts: it imports the real updateLanded

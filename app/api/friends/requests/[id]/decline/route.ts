@@ -46,9 +46,10 @@ export async function POST(
   // /api/muses/me/claim now DO have -1 handling (R11): on changes
   // === -1 each does a follow-up read and succeeds only if the
   // read proves the write landed (rotate: stored hash equals the
-  // new key's hash; claim: owner_id is this human). Live Neon
-  // verification of those branches is still pending. See the full
-  // surface note in friends accept (R4-04).
+  // new key's hash; claim: owner_id is this human). R13
+  // (NO_MINUS_ONE, round 12): those branches do not trigger in
+  // practice for DML (see the full surface note in friends accept
+  // (R4-04)).
   const { changes } = await dbRun(
     `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
     [id],

@@ -74,23 +74,27 @@ export async function POST(
   // when the read proves the write landed (rotate: stored hash
   // equals the new key's hash; claim: owner_id is this human), so
   // on Neon a successful rotate/claim no longer answers a false
-  // 409. Live Neon verification of those branches is still
-  // pending. Before R11, a successful rotate/claim (changes ===
-  // -1, rowCount unknown) answered a false 409 ("Key changed
-  // concurrently, retry" / "Muse is already owned") even though
-  // the write landed. That was a false failure, not the phantom
-  // success above, and it was arguably worse: the caller retried
-  // a rotate that already issued a new key, or believed a
-  // claim failed that succeeded. key/revoke never reads changes
-  // (unconditional UPDATE by id) and is unaffected; no other route
-  // consumes `.changes` (verified by grep over app/ and lib/ on
-  // round 10). Fixing the attribution gap still needs the schema
+  // 409. R13 (NO_MINUS_ONE conclusion, round 12): a live probe of
+  // 11 DML operations on a real Neon database never returned
+  // rowCount -1, so those -1 branches do not trigger in practice
+  // for DML; they stay as safety nets. The -1 value IS reachable
+  // via dbRun with DDL (count-less command tag), but no caller
+  // branches on `changes` for DDL. Before R11, a successful
+  // rotate/claim (changes === -1, rowCount unknown) answered a
+  // false 409 ("Key changed concurrently, retry" / "Muse is already
+  // owned") even though the write landed. That was a false failure,
+  // not the phantom success above, and it was arguably worse: the
+  // caller retried a rotate that already issued a new key, or
+  // believed a claim failed that succeeded. key/revoke never reads
+  // changes (unconditional UPDATE by id) and is unaffected; no other
+  // route consumes `.changes` (verified by grep over app/ and lib/
+  // on round 10). Fixing the attribution gap still needs the schema
   // change above and is a product decision; fixing rotate/claim
   // needs only a follow-up read each (rotate: re-read the Muse row
   // and compare api_key_hash to the new key's hash; claim: re-read
-  // owner_id), no schema change. That code fix landed in R11;
-  // only live Neon verification of those branches is still
-  // pending.
+  // owner_id), no schema change. That code fix landed in R11, and
+  // its decision is covered since R13 by the mocked-driver test
+  // in tests/neon-minus-one.test.ts.
   const [museA, museB] = [fr.from_muse_id, fr.to_muse_id].sort();
   const friendshipId = newId('fs_');
   const createdAt = Date.now();
