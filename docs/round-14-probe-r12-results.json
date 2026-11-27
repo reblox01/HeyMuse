@@ -1,0 +1,641 @@
+{
+  "branch": "fix/round-14",
+  "base": "http://127.0.0.1:5313",
+  "total": 79,
+  "passed": 42,
+  "failed": 37,
+  "results": [
+    {
+      "password": "pass-word1pass-word1",
+      "label": "r14-1a-sep-word",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "pass_word_pass_word",
+      "label": "r14-1a-sep-under",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "pass.word.pass.word",
+      "label": "r14-1a-sep-dot",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "let-meinlet-mein",
+      "label": "r14-1a-sep-letmein",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "1etme1n1etme1n",
+      "label": "r14-1b-mixed-1",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "m1chae1m1chae1",
+      "label": "r14-1b-mixed-1b",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "john.smith1john.smith1",
+      "label": "r14-2-dotted-local",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "john.smith@example.com"
+    },
+    {
+      "password": "user99!user99!",
+      "label": "r14-2-digit-local",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "user99@example.com"
+    },
+    {
+      "password": "sohailtest7!",
+      "label": "r14-2-local-single",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "sohailtest@example.com"
+    },
+    {
+      "password": "passwordletmein",
+      "label": "r14-3-two-words",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "welcomeadmin1",
+      "label": "r14-3-two-words-b",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "dragonmonkey1",
+      "label": "r14-3-two-words-c",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "sunshinesuperman",
+      "label": "r14-3-two-words-d",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12abcder34",
+      "label": "r14-4-mash4-abcd",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12aXbXer34",
+      "label": "r14-4-mash4-aXbX",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12a1b2er34",
+      "label": "r14-4-mash4-a1b2",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12xxxxer34",
+      "label": "r14-4-mash4-xxxx",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qw12xxxxer34",
+      "label": "r14-4-mash4-xxxx4",
+      "expected_status": 400,
+      "actual_status": 400,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "1b1b1b9!!!!",
+      "label": "r14-4-affix5",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "passxword1passxword1",
+      "label": "r14-4-letterjunk",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "Xsunshine        ",
+      "label": "r14-8-spaces8",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "        password",
+      "label": "r14-8-spaces8b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "Xsunshine       ",
+      "label": "r14-8-spaces7",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "iloveyou1iloveyou1",
+      "label": "r14-7-wordlist",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "princessprincess",
+      "label": "r14-7-wordlist-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "baseball1baseball1",
+      "label": "r14-7-wordlist-c",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "trustno1trustno1",
+      "label": "r14-7-wordlist-d",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "motdepasse1motdepasse1",
+      "label": "r14-7-wordlist-e",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qw12aXbXqer34",
+      "label": "r14-4-risk-5junk",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qw12a1b2cer34",
+      "label": "r14-4-risk-5junk-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qw12XaXbXer34",
+      "label": "r14-4-risk-5junk-c",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "password1password12345",
+      "label": "r13-5junk",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "welcome1welcome12345",
+      "label": "r13-5junk-w",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1password!!!!!",
+      "label": "r13-trailsym",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "12345password1password1",
+      "label": "r13-leaddig",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1password2",
+      "label": "r13-nearrep",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1passw0rd1",
+      "label": "r13-nearrep-leet",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1password",
+      "label": "r13-asym",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password123password",
+      "label": "r13-asym-b",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "passwordxpassword",
+      "label": "r13-letterjunk-mid",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password!password",
+      "label": "r13-glue-bang",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password@password",
+      "label": "r13-glue-at",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password#password",
+      "label": "r13-glue-hash",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "p*ssword1p*ssword1",
+      "label": "r13-sym-star",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "p#ssword1p#ssword1",
+      "label": "r13-sym-hash",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "xpasswordpassword",
+      "label": "r13-edge-letter",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1password1?",
+      "label": "r13-edge-q",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "password1password1 ",
+      "label": "r13-edge-space",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12xxer34",
+      "label": "r13-mash2",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw12xxxer34",
+      "label": "r13-mash3",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "qw1x2xer34",
+      "label": "r13-mash-pos",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "abc123abc123",
+      "label": "r13-abc123",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "abc123abc123abc123",
+      "label": "r13-abc123-3",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": null
+    },
+    {
+      "password": "sohailtest1sohailtest1",
+      "label": "r13-local-a",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "sohailtest@example.com"
+    },
+    {
+      "password": "sohailtest-sohailtest",
+      "label": "r13-local-b",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "sohailtest@example.com"
+    },
+    {
+      "password": "sohailtest1sohailtest",
+      "label": "r13-local-c",
+      "expected_status": 400,
+      "actual_status": 201,
+      "pass": false,
+      "email": "sohailtest@example.com"
+    },
+    {
+      "password": "K7$mQ2!vX9pL4#z",
+      "label": "acc-strong",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "K7$mQ2!vX9pL4#zK7$mQ2!vX9pL4#z",
+      "label": "acc-strong2",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "BlueSky$42FalconBlueSky$42Falcon",
+      "label": "acc-bluesky2",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "Treasure9!Treasure9!",
+      "label": "acc-treasure2",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "password99Xy!",
+      "label": "acc-single",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "Sunshine!Rain42",
+      "label": "acc-single-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "HorseBattery99HorseBattery",
+      "label": "acc-nonlisted",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "M0nkeyBusiness!",
+      "label": "acc-monkey",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "seeded12",
+      "label": "acc-guard",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "deferred1",
+      "label": "acc-guard-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "excess99",
+      "label": "acc-guard-c",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "murmur99",
+      "label": "acc-guard-d",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "deeded12",
+      "label": "acc-guard-e",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "deeded99",
+      "label": "acc-guard-f",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qaz1edc9!",
+      "label": "acc-bridge",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qa1edc99",
+      "label": "acc-bridge-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qaz9ed99",
+      "label": "acc-bridge-c",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qza1wsx99",
+      "label": "acc-bridge-d",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "qaz1ws99",
+      "label": "acc-bridge-e",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "Qw9!abc456",
+      "label": "acc-control",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "sohailtest99Xy!",
+      "label": "acc-local-single",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": "sohailtest@example.com"
+    },
+    {
+      "password": "correct horse battery staple",
+      "label": "acc-diceware",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    },
+    {
+      "password": "correcthorsebatterystaple",
+      "label": "acc-diceware-b",
+      "expected_status": 201,
+      "actual_status": 201,
+      "pass": true,
+      "email": null
+    }
+  ]
+}
