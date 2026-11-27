@@ -233,6 +233,80 @@ const cases: Array<[string, boolean, string]> = [
   ['qaz9ed99', true, 'R13 bridge near-miss: second run 2 keys still accepted'],
   ['qza1wsx99', true, 'R13 bridge near-miss: first run not single-column still accepted'],
   ['qaz1ws99', true, 'R13 bridge near-miss: second run 2 keys still accepted'],
+  // R14: the two R13 regressions (RedMuse R13-NEW-1, R13-NEW-2).
+  // Both were rejected on fix/round-12 and accepted on
+  // fix/round-13; the per-character matcher plus the three
+  // repetition forms close them again. The r12-vs-r14 live
+  // comparison in the round-14 report is the proof, these cases
+  // lock it into the suite.
+  ['pass-word1pass-word1', false, 'R14 R13-NEW-1 separator inside a copy rejected'],
+  ['pass_word_pass_word', false, 'R14 R13-NEW-1 separator _ inside a copy rejected'],
+  ['pass.word.pass.word', false, 'R14 R13-NEW-1 separator . inside a copy rejected'],
+  ['let-meinlet-mein', false, 'R14 R13-NEW-1 separator inside letmein rejected'],
+  ['1etme1n1etme1n', false, 'R14 R13-NEW-2 mixed 1-as-l and 1-as-i rejected'],
+  ['m1chae1m1chae1', false, 'R14 R13-NEW-2 mixed 1 in michael rejected'],
+  ['p@ss-w0rd1p@ss-w0rd1', false, 'R14 leet + separator inside a copy rejected'],
+  ['pass word1pass word1', false, 'R14 space inside a copy rejected'],
+  // R14: coverage clause (R13-NEW-4). Two different listed words
+  // glued together are still those words.
+  ['passwordletmein', false, 'R14 R13-NEW-4 password+letmein coverage rejected'],
+  ['welcomeadmin1', false, 'R14 R13-NEW-4 welcome+admin coverage rejected'],
+  ['dragonmonkey1', false, 'R14 R13-NEW-4 dragon+monkey coverage rejected'],
+  ['sunshinesuperman', false, 'R14 R13-NEW-4 sunshine+superman coverage rejected'],
+  ['letmeinwelcome', false, 'R14 letmein+welcome coverage rejected'],
+  ['adminwelcome', false, 'R14 admin+welcome coverage rejected'],
+  ['passxwordletmein', false, 'R14 1-edit password + letmein coverage rejected'],
+  // R14: mash cap 3 -> 4 (R13-NEW-5). Walk-neutral junk no longer
+  // steps past the cap. 'qw12xxxxer34' stays rejected (column
+  // walk on the '12xxxx' run, not the mash rule).
+  ['qw12abcder34', false, 'R14 R13-NEW-5 mash + abcd junk rejected'],
+  ['qw12aXbXer34', false, 'R14 R13-NEW-5 mash + aXbX junk rejected'],
+  ['qw12a1b2er34', false, 'R14 R13-NEW-5 mash + a1b2 junk rejected'],
+  ['qw12xxxxer34', false, 'R14 mash + xxxx junk still rejected'],
+  // R14: 5-junk mash is the documented residual risk (cap 4): the
+  // mash is under 2/3 of a 13-char window there. Locked in as
+  // accepted so a future round sees the boundary, not a gap. Note
+  // the boundary is about the MASH rule: other rules still catch
+  // some 5-junk shapes ('qw12abcdeer34' is rejected, via the
+  // AZERTY column walk on its 'cdeer3' window, not the mash rule).
+  ['qw12aXbXqer34', true, 'R14 5-junk mash accepted (residual risk, cap 4)'],
+  // R14: affix cap removed (R13-NEW-8). Any length of digit/symbol
+  // affix around a two-key alternation is still mashing.
+  ['1b1b1b9!!!!', false, 'R14 R13-NEW-8 alternation + 5-char affix rejected'],
+  ['1b1b1b9!!!!!!', false, 'R14 alternation + 6-char affix rejected'],
+  ['1b1b1b123456', false, 'R14 alternation + 6-digit affix rejected'],
+  // R14: inside-copy letter junk (R13-NEW-9). One edit per copy:
+  // an inserted letter, a substituted letter, a dropped letter.
+  ['passxword1passxword1', false, 'R14 R13-NEW-9 inserted letter in copy rejected'],
+  ['passworf1passworf1', false, 'R14 substituted letter in copy rejected'],
+  ['passwrd1passwrd1', false, 'R14 dropped letter in copy rejected'],
+  // R14: wildcard over-reach fixed (R13-NEW-7). A run of pure junk
+  // is not a second occurrence of a word: these were 400 in r13
+  // and are accepted now. 'Xpassword!!!!!!!!' stays rejected,
+  // but by the 6-'!' single-column walk, not the repetition rule.
+  ['Xsunshine        ', true, 'R14 R13-NEW-7 single sunshine + 8 spaces accepted'],
+  ['        password', true, 'R14 R13-NEW-7 8 leading spaces + password accepted'],
+  ['Xsunshine       ', true, 'R14 single sunshine + 7 spaces accepted'],
+  ['Xpassword!!!!!!!!', false, 'R14 8 ! after password still rejected (walk)'],
+  ['correct horse battery staple', true, 'R14 diceware passphrase still accepted'],
+  ['sunshine falls softly down', true, 'R14 single sunshine in a phrase still accepted'],
+  // R14: word-list parameter (R13-NEW-11). These are NOT listed,
+  // so they pass by construction; the explicit product decision is
+  // documented on COMMON_PASSWORDS. Locked in as accepted so the
+  // decision is visible in the suite.
+  ['iloveyou1iloveyou1', true, 'R14 unlisted iloveyou repeated still accepted (list decision)'],
+  ['princessprincess', true, 'R14 unlisted princess repeated still accepted (list decision)'],
+  ['baseball1baseball1', true, 'R14 unlisted baseball repeated still accepted (list decision)'],
+  ['trustno1trustno1', true, 'R14 unlisted trustno1 repeated still accepted (list decision)'],
+  ['motdepasse1motdepasse1', true, 'R14 unlisted motdepasse repeated still accepted (list decision)'],
+  // R14: more repetition coverage (probe-a hunting cases).
+  ['123456123456', false, 'R14 digit run 123456 repeated rejected'],
+  ['qwertyqwerty', false, 'R14 qwerty doubled rejected'],
+  ['qwerty123qwerty123', false, 'R14 qwerty123 doubled rejected'],
+  ['passvvord1passvvord1', false, 'R14 vv->w fold doubled rejected'],
+  ['qa2wsxqazw2x', false, 'R14 mixed-fold column walk rejected'],
+  ['lq2w3e4riq2w3e4r', false, 'R14 mixed-fold zigzag rejected'],
+  ['qazw2xqa2wsx', false, 'R14 mixed-fold walk rejected'],
   // R10 guards: near-misses that must still pass. 'treehouse99'
   // starts with 'tree', which is neither a row run nor a strict
   // column run; 'freedom12' steps between two columns like the
@@ -298,6 +372,22 @@ async function main(): Promise<void> {
     ['sohailtest1sohailtest1', 'sohailtest@example.com', false, 'R13 email-local with junk digits sohailtest1sohailtest1 rejected'],
     ['sohailtest-sohailtest', 'sohailtest@example.com', false, 'R13 email-local with separator sohailtest-sohailtest rejected'],
     ['sohailtest1sohailtest', 'sohailtest@example.com', false, 'R13 email-local with asymmetric junk rejected'],
+    // R14 (R13-NEW-3): dotted and digit locals. The local's
+    // non-letters are wildcards and its letters-only form is
+    // counted too, so the junk-tolerant rule no longer skips them.
+    ['john.smith1john.smith1', 'john.smith@example.com', false, 'R14 dotted email-local john.smith1john.smith1 rejected'],
+    ['john.smith1john.smith', 'john.smith@example.com', false, 'R14 dotted email-local asymmetric junk rejected'],
+    ['johnsmith1johnsmith1', 'john.smith@example.com', false, 'R14 letters-only local johnsmith repeated rejected'],
+    ['user99!user99!', 'user99@example.com', false, 'R14 digit email-local user99!user99! rejected'],
+    ['user99user99', 'user99@example.com', false, 'R14 digit email-local exact repeat rejected'],
+    // R14 (R13-NEW-10): single-occurrence consistency. A password
+    // that normalizes to the local part is rejected, the same rule
+    // the listed-word path applies; a single local part plus
+    // unrelated junk still passes.
+    ['sohailtest7!', 'sohailtest@example.com', false, 'R14 single local + junk sohailtest7! rejected'],
+    ['sohailtest!', 'sohailtest@example.com', false, 'R14 single local + symbol rejected'],
+    ['1sohailtest', 'sohailtest@example.com', false, 'R14 single local + leading digit rejected'],
+    ['s0hailtest', 'sohailtest@example.com', false, 'R14 single local leet s0hailtest rejected'],
     ['sohailtest99Xy!', 'sohailtest@example.com', true, 'R13 single local part with junk still accepted'],
     ['sohailtest', 'sohailtest@example.com', false, 'R11-F4 single email-local sohailtest still rejected'],
     ['K7$mQ2!vX9pL4#z', 'sohailtest@example.com', true, 'R11-F4 strong password with unrelated email still accepted'],

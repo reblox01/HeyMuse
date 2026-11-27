@@ -538,8 +538,21 @@ export function isValidPassword(v: unknown): v is string {
  * 3->e, $->s, 6->g, 8->b, ...) with leading/trailing digits and
  * symbols stripped, so suffixed, prefixed and leet variants of a
  * listed password ('letmein1', 'P@ssw0rd', 'p@ssw0rd1', 'letmein123',
- * '1letmein', 'password1!') are rejected too. The list itself stays
- * deliberately small and obvious, not a full breach corpus. */
+ * '1letmein', 'password1!') are rejected too.
+ * R14 (R13-NEW-11): the list is the parameter, and that is an
+ * explicit product decision, not an oversight. The repetition,
+ * coverage, and normalization rules close every shape ONLY for
+ * words on this list: 'iloveyou1iloveyou1', 'princessprincess',
+ * 'baseball1baseball1', 'trustno1trustno1' and
+ * 'motdepasse1motdepasse1' all pass, by construction, because
+ * none of those words is listed. The list stays deliberately
+ * small (32 entries) and obvious, not a full breach corpus: the
+ * alternative is vendoring a static top-N breach list with a
+ * pinned hash, which needs a trustworthy offline source this
+ * repo does not have (no breach corpus is bundled or fetched
+ * here). If that source appears, expanding the list is a one-line
+ * change per word and the rules apply to the new words with no
+ * code change; until then the small list is the accepted scope. */
 const COMMON_PASSWORDS = new Set([
   'password',
   'password1',
@@ -645,8 +658,8 @@ function stripSeparators(v: string): string {
   return v.replace(/[-_.]+/g, '');
 }
 
-/** True when v matches a listed password with every digit standing
- * for any single character ('passw8rd' and 'pa22w0rd' both read as
+/** True when `v` matches `word` with every digit standing for any
+ * single character ('passw8rd' and 'pa22w0rd' both read as
  * 'password': the digit is doing the work of a letter, so the exact
  * leet reading does not matter). R12: a separator ('.', '-', '_')
  * stands for a letter the same way ('p.ssword' reads as
@@ -654,22 +667,68 @@ function stripSeparators(v: string): string {
  * between letters, so stripping separators would lose the letter
  * entirely). Same length required, non-digit non-separator
  * characters must match exactly. */
+function wildcardMatchesWord(v: string, word: string): boolean {
+  if (v.length !== word.length) return false;
+  for (let i = 0; i < v.length; i++) {
+    const c = v[i]!;
+    if ((c >= '0' && c <= '9') || c === '.' || c === '-' || c === '_') continue;
+    if (c !== word[i]) return false;
+  }
+  return true;
+}
+
+/** True when v matches a listed password with every digit standing
+ * for any single character, as wildcardMatchesWord above. */
 function wildcardMatchesCommon(v: string): boolean {
   if (!/[\d.\-_]/.test(v)) return false;
   for (const common of COMMON_PASSWORDS) {
-    if (common.length !== v.length) continue;
-    let match = true;
-    for (let i = 0; i < v.length; i++) {
-      const c = v[i]!;
-      if ((c >= '0' && c <= '9') || c === '.' || c === '-' || c === '_') continue;
-      if (c !== common[i]) {
-        match = false;
-        break;
-      }
-    }
-    if (match) return true;
+    if (wildcardMatchesWord(v, common)) return true;
   }
   return false;
+}
+
+/** True when the lowercased password normalizes to `word` exactly:
+ * the password as typed, edge-stripped, separator-stripped, or
+ * edge-then-separator-stripped, each leet-folded ('1' as both 'l'
+ * and 'i', '2' as both 'z' and 's'), plus the digit-wildcard
+ * reading. This is the same normalization isCommonPassword applies
+ * to listed words, reused here for the email local part (R14,
+ * R13-NEW-10): a password that IS the local part, modulo junk and
+ * leet, is rejected the same way a password that IS a listed word
+ * is. So 'sohailtest7!' is rejected with local 'sohailtest' while
+ * 'sohailtest99Xy!' (a single local part plus unrelated junk that
+ * does not normalize away) still passes. */
+function normalizesToWord(lower: string, word: string): boolean {
+  const w = word.toLowerCase();
+  const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
+  for (const base of bases) {
+    if (base === w) return true;
+    for (const one of ['l', 'i'] as const) {
+      for (const two of ['z', 's'] as const) {
+        const folded = leetFold(base, one, two);
+        if (folded === w) return true;
+        if (stripEdges(folded) === w) return true;
+      }
+    }
+    if (wildcardMatchesWord(foldNonDigits(base), w)) return true;
+  }
+  return false;
+}
+
+/** Most times the email local part occurs in the password: the
+ * local pattern itself (its non-letters are wildcards, so dotted
+ * and digit locals count, R13-NEW-3) and, when it differs, its
+ * letters-only form ('user99' -> 'user', 'john.smith' ->
+ * 'johnsmith'), because the local with its separators or digits
+ * deleted is still the local. */
+function repeatedLocalCount(lower: string, local: string): number {
+  let best = repeatedWordCount(lower, local);
+  const lettersOnly = lettersOnlyForm(local);
+  if (lettersOnly !== local && lettersOnly.length >= 4) {
+    const c = repeatedWordCount(lower, lettersOnly);
+    if (c > best) best = c;
+  }
+  return best;
 }
 
 /** Keyboard rows for the keyboard-walk check. A 6+ character run
@@ -1174,23 +1233,30 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
   return true;
 }
 
-/** R13: true when a window of 8+d chars (d = 1..3) is a row-pair
+/** R13: true when a window of 8+d chars (d = 1..4) is a row-pair
  * mash with d junk chars inserted anywhere inside it
- * ('qw12xer34', 'qw12xxer34', 'qw12xxxer34'): removing the d junk
- * chars leaves an 8-char mash. The junk may sit between blocks or
- * inside a block, at any positions; trying every combination of d
- * positions to remove covers all of them. The junk itself is
- * unconstrained (any char, keyboard key or symbol): only removing
- * it yields a mash, so a symbol junk char is caught the same way.
- * This replaces the R12 one-junk-char rule (9-char window, exactly
- * one removal): that rule had a parameter an attacker could step
- * past by inserting a second junk char. The cap is 3, not
- * unbounded: beyond 3 deletions the remaining 8 chars are a
- * small fraction of the window and the shape stops meaning
- * "typed a mash with junk in it". */
+ * ('qw12xer34', 'qw12xxer34', 'qw12xxxer34', 'qw12abcder34'):
+ * removing the d junk chars leaves an 8-char mash. The junk may
+ * sit between blocks or inside a block, at any positions; trying
+ * every combination of d positions to remove covers all of them.
+ * The junk itself is unconstrained (any char, keyboard key or
+ * symbol): only removing it yields a mash, so a symbol junk char
+ * is caught the same way. This replaces the R12 one-junk-char rule
+ * (9-char window, exactly one removal): that rule had a parameter
+ * an attacker could step past by inserting a second junk char.
+ * R14 (R13-NEW-5): the cap is 4, not 3: walk-neutral junk
+ * ('abcd', 'aXbX', 'a1b2') stepped past 3, because unlike 'xxxx'
+ * it forms no 6-window column walk of its own. The cap is 4, not
+ * unbounded: beyond 4 deletions the mash is under 2/3 of the
+ * window and the shape stops meaning "typed a mash with junk in
+ * it". 5+ junk chars inside a mash is accepted residual risk,
+ * documented in the round-14 report: the Monte Carlo below (see
+ * the test file) shows the cap costs little on random passwords,
+ * but each extra deletion also widens the net over ordinary
+ * passwords that happen to contain a mash subsequence. */
 function isRowPairMashWithDeletions(window: string, keyPos: Map<string, [number, number]>): boolean {
   const d = window.length - 8;
-  if (d < 1 || d > 3) return false;
+  if (d < 1 || d > 4) return false;
   const chosen: number[] = [];
   const rec = (start: number): boolean => {
     if (chosen.length === d) {
@@ -1207,25 +1273,36 @@ function isRowPairMashWithDeletions(window: string, keyPos: Map<string, [number,
   return rec(0);
 }
 
-/** R11-A: a two-key alternation with a short digit/symbol affix is
+/** R11-A: a two-key alternation with a digit/symbol affix is
  * still mashing ('1b1b1b9!', '1b1b1b12', '2b2b2b9!'). The whole-form
  * period-2 check misses these: stripEdges() eats the leading digit,
  * so the stripped form collapses to 5 chars ('b1b1b') and is exempt,
  * and the zigzag digitDir === 0 branch is whole-form-gated. Trimming
- * up to 3 digit/symbol chars from each end and testing the >= 6-char
- * core for period 2 closes it. The trim is digits/symbols only, so a
+ * digit/symbol chars from each end and testing the >= 6-char core
+ * for period 2 closes it. The trim is digits/symbols only, so a
  * strong password with an embedded alternation ('K7$1b1b1b9!',
  * 'K7$xyxyxy9!') cannot be trimmed to a period-2 core: the 'K7$'
  * prefix contains a letter and stops the trim, and the core itself
  * is not periodic. Guards fail the core test ('seeded', 'deferred',
- * 'excess', 'murmur', 'deeded' are not period-2). */
+ * 'excess', 'murmur', 'deeded' are not period-2).
+ * R14 (R13-NEW-8): the trim has NO cap. R11 capped it at 3 chars
+ * per end, and a 5-char affix ('1b1b1b9!!!!') stepped past it.
+ * Any cap is steppable the same way, and no cap is needed: the
+ * trim only strips digits/symbols, so the core is exactly the
+ * password's letter content, and a 6+ char core that is a pure
+ * two-key alternation is mashing however much digit/symbol
+ * padding surrounds it. Every (start, end) pair is tried, not
+ * just the maximal trim: a shorter trim can expose a periodic
+ * core the maximal trim hides ('b1b1b11!' needs end 2, not 3). */
 function isPeriodicWithShortAffix(s: string): boolean {
-  const EDGE = /^[0-9!@#$%^&*_\-+=~.]+$/;
-  for (let start = 0; start <= 3; start++) {
-    for (let end = 0; end <= 3; end++) {
+  const isEdgeChar = (c: string): boolean => /[0-9!@#$%^&*_\-+=~.]/.test(c);
+  let maxStart = 0;
+  while (maxStart < s.length && isEdgeChar(s[maxStart]!)) maxStart++;
+  let maxEnd = 0;
+  while (maxEnd < s.length && isEdgeChar(s[s.length - 1 - maxEnd]!)) maxEnd++;
+  for (let start = 0; start <= maxStart; start++) {
+    for (let end = 0; end <= maxEnd; end++) {
       if (start + end === 0) continue;
-      if (start > 0 && !EDGE.test(s.slice(0, start))) continue;
-      if (end > 0 && !EDGE.test(s.slice(s.length - end))) continue;
       const core = s.slice(start, s.length - end);
       if (core.length < 6) continue;
       if (isPeriodicWindow(core, 2)) return true;
@@ -1291,11 +1368,12 @@ function hasKeyboardWalk(v: string): boolean {
         if (isRowPairMash(window8, keyPos)) return true;
       }
     }
-    // R13: row-pair mash with up to 3 junk chars inserted
-    // ('qw12xer34', 'qw12xxer34', 'qw12xxxer34'): a 9/10/11-window
-    // that becomes a mash when up to 3 interior chars are removed.
-    // Replaces the R12 single-junk-char 9-window rule.
-    for (let len = 9; len <= 11; len++) {
+    // R13: row-pair mash with up to 4 junk chars inserted
+    // ('qw12xer34', 'qw12xxer34', 'qw12xxxer34', 'qw12abcder34'):
+    // a 9/10/11/12-window that becomes a mash when up to 4
+    // interior chars are removed. Replaces the R12 single-junk-char
+    // 9-window rule; R14 raises the cap 3 -> 4 (R13-NEW-5).
+    for (let len = 9; len <= 12; len++) {
       for (let i = 0; i + len <= s.length; i++) {
         const window = s.slice(i, i + len);
         for (const keyPos of [KEYBOARD_KEY_POS, AZERTY_KEY_POS]) {
@@ -1312,24 +1390,211 @@ function hasKeyboardWalk(v: string): boolean {
   return false;
 }
 
-/** Count non-overlapping occurrences of `word` (all letters) in
- * `text`, where a '?' in `text` stands for any single letter. Used
- * by the repetition rules below. */
-function countWordOccurrences(text: string, word: string): number {
-  let count = 0;
-  let i = 0;
-  while (i + word.length <= text.length) {
-    let match = true;
-    for (let k = 0; k < word.length; k++) {
-      const tc = text[i + k]!;
-      if (tc !== '?' && tc !== word[k]) {
-        match = false;
+/** R14: per-character compatibility for the repetition matcher.
+ *
+ * A text character matches a word letter when it IS that letter,
+ * when it is a leet character that folds to that letter ('1' ->
+ * 'l'/'i', '2' -> 'z'/'s', '0' -> 'o', '3' -> 'e', '@' -> 'a',
+ * '$' -> 's', '!' -> 'i', '4' -> 'a', '5' -> 's', '7' -> 't',
+ * '8' -> 'b', '6' -> 'g'), or when it is any other non-letter
+ * (separator, symbol, space, unmapped digit): a wildcard standing
+ * for one letter. The word side is the same: each word character
+ * becomes the set of letters it can stand for, or a wildcard when
+ * it is a non-letter with no leet reading ('.' in an email local,
+ * '9' in 'user99').
+ *
+ * This replaces the R13 global per-variant fold: '1' is 'l' or 'i'
+ * PER POSITION, so '1etme1n' reads as 'letmein' ('1' as 'l' at
+ * position 0, as 'i' at position 4) instead of matching neither
+ * variant (R13-NEW-2, a regression against R12, where the exact
+ * unit check folded each copy on its own).
+ *
+ * A match also needs CONSTRAINT: at least half its positions must
+ * be constrained (a specific letter on both sides that agree). A
+ * run of pure junk is not a word: 8 spaces do not count as a
+ * second 'sunshine' (R13-NEW-7), and a single listed word padded
+ * with spaces is still a single occurrence, not a repetition.
+ *
+ * One edit is allowed per occurrence for words of 5+ letters: one
+ * substituted letter, one letter inserted into a copy
+ * ('passxword'), or one letter dropped from a copy ('passwrd').
+ * That closes inside-copy letter junk (R13-NEW-9) without opening
+ * the rule to arbitrary typos: a 1-edit match is still >= 80% of
+ * a 5-letter word. 4-letter words get no edit allowance: at 4
+ * letters a 1-edit neighbourhood already holds common words
+ * ('join' is 1 edit from 'john', 'like' from 'mike'), so the
+ * allowance would reject passwords for resembling a neighbour,
+ * not for repeating the word. */
+
+/** One position of a word pattern: the set of letters it can stand
+ * for, or null for a wildcard (any letter). */
+type WordSlot = Set<string> | null;
+
+/** The letters a text character can stand for, or null for a
+ * wildcard (any non-letter with no leet reading). */
+function textCharLetters(ch: string): Set<string> | null {
+  if (ch >= 'a' && ch <= 'z') return new Set([ch]);
+  if (ch === '1') return new Set(['l', 'i']);
+  if (ch === '2') return new Set(['z', 's']);
+  const folded = LEET_FOLD[ch];
+  if (folded) return new Set([folded]);
+  return null;
+}
+
+/** Fold the 'vv' -> 'w' digraph, leaving every other character
+ * untouched. */
+function foldVv(v: string): string {
+  let out = '';
+  for (let i = 0; i < v.length; i++) {
+    if (v[i] === 'v' && v[i + 1] === 'v') {
+      out += 'w';
+      i++;
+    } else {
+      out += v[i]!;
+    }
+  }
+  return out;
+}
+
+/** Build the match slots for a word (a listed common word or an
+ * email local part). Returns null when the word is shorter than 4
+ * letters or has no letters at all (digit-only words are covered
+ * by hasSequentialRun / exact match instead, and a 1-3 letter word
+ * occurring twice is meaningless noise, not a repeated password). */
+function wordSlots(word: string): WordSlot[] | null {
+  const w = foldVv(word.toLowerCase());
+  if (w.length < 4 || !/[a-z]/.test(w)) return null;
+  const slots: WordSlot[] = [];
+  for (const ch of w) {
+    if (ch >= 'a' && ch <= 'z') slots.push(new Set([ch]));
+    else if (ch === '1') slots.push(new Set(['l', 'i']));
+    else if (ch === '2') slots.push(new Set(['z', 's']));
+    else if (LEET_FOLD[ch]) slots.push(new Set([LEET_FOLD[ch]!]));
+    else slots.push(null);
+  }
+  return slots;
+}
+
+/** One attempted alignment of `slots` against `text` at `start`.
+ * `skipText` is the slot index before which one text character is
+ * skipped (a letter inserted into a copy); `skipSlot` is the slot
+ * index skipped (a letter dropped from a copy). At most one of
+ * them is set: the edit budget is 1. Returns the match (end
+ * position, constrained count, substitutions used) or null when
+ * the alignment needs more than `maxSubs` substitutions. A
+ * substitution is a specific text letter against a specific slot
+ * that does not contain it; wildcards on either side are free. */
+function tryAlign(
+  text: string,
+  start: number,
+  slots: WordSlot[],
+  skipText: number | null,
+  skipSlot: number | null,
+  maxSubs: number,
+): { end: number; constrained: number; subs: number } | null {
+  const consumed = slots.length + (skipText !== null ? 1 : 0) - (skipSlot !== null ? 1 : 0);
+  if (start + consumed > text.length) return null;
+  let constrained = 0;
+  let subs = 0;
+  let ti = start;
+  for (let k = 0; k < slots.length; k++) {
+    if (k === skipSlot) continue;
+    if (k === skipText) ti++;
+    const letters = textCharLetters(text[ti]!);
+    const slot = slots[k]!;
+    if (letters === null || slot === null) {
+      // Wildcard on either side: compatible, constrains nothing.
+    } else {
+      let hit = false;
+      for (const l of letters) {
+        if (slot.has(l)) {
+          hit = true;
+          break;
+        }
+      }
+      if (hit) constrained++;
+      else {
+        subs++;
+        if (subs > maxSubs) return null;
+      }
+    }
+    ti++;
+  }
+  return { end: start + consumed, constrained, subs };
+}
+
+/** Best match of `slots` against `text` at `start`, or null.
+ * Tries 0 edits first, then 1 edit (one substitution, one dropped
+ * slot, one inserted text character), in that order: the cheapest
+ * match is also the shortest, which leaves the most room for a
+ * second occurrence. A match counts only when at least half its
+ * positions are constrained (see the R14 header above); a
+ * mostly-wildcard alignment is not a word. `maxEdits` is 1 for
+ * words of 5+ letters, 0 otherwise. */
+function matchPatternAt(
+  text: string,
+  start: number,
+  slots: WordSlot[],
+  maxEdits: number,
+): { end: number; constrained: number; edits: number } | null {
+  // Cheap gate: the first text character must be compatible with
+  // slot 0 (plain, substitution, or insertion match) or slot 1 (a
+  // match that drops the word's first letter). Anything else cannot
+  // match here, whatever the edit budget, so most positions are
+  // skipped after one set check instead of a full alignment.
+  const first = textCharLetters(text[start]!);
+  if (first !== null && slots[0] !== null && slots[1] !== null) {
+    let ok = false;
+    for (const l of first) {
+      if (slots[0]!.has(l) || slots[1]!.has(l)) {
+        ok = true;
         break;
       }
     }
-    if (match) {
+    if (!ok) return null;
+  }
+  const minConstrained = Math.ceil(slots.length / 2);
+  const accept = (
+    m: { end: number; constrained: number; subs: number } | null,
+    edits: number,
+  ): { end: number; constrained: number; edits: number } | null => {
+    if (!m || m.constrained < minConstrained) return null;
+    return { end: m.end, constrained: m.constrained, edits };
+  };
+  // 0 edits.
+  const exact = accept(tryAlign(text, start, slots, null, null, 0), 0);
+  if (exact) return exact;
+  if (maxEdits < 1) return null;
+  // 1 substitution.
+  const sub = accept(tryAlign(text, start, slots, null, null, 1), 1);
+  if (sub) return sub;
+  // 1 dropped slot (shortest first: leaves the most room).
+  for (let k = 0; k < slots.length; k++) {
+    const del = accept(tryAlign(text, start, slots, null, k, 0), 1);
+    if (del) return del;
+  }
+  // 1 inserted text character (strictly inside the word: an
+  // insertion at an edge is just leading/trailing junk, which the
+  // scan finds on its own one position later).
+  for (let k = 1; k < slots.length; k++) {
+    const ins = accept(tryAlign(text, start, slots, k, null, 0), 1);
+    if (ins) return ins;
+  }
+  return null;
+}
+
+/** Count non-overlapping occurrences of the word pattern in
+ * `text`, allowing up to 1 edit per occurrence for words of 5+
+ * letters (0 for 4-letter words). */
+function countPatternOccurrences(text: string, slots: WordSlot[]): number {
+  const maxEdits = slots.length >= 5 ? 1 : 0;
+  let count = 0;
+  let i = 0;
+  while (i < text.length) {
+    const m = matchPatternAt(text, i, slots, maxEdits);
+    if (m) {
       count++;
-      i += word.length;
+      i = m.end;
     } else {
       i++;
     }
@@ -1337,64 +1602,136 @@ function countWordOccurrences(text: string, word: string): number {
   return count;
 }
 
-/** The four leet-fold variants of a lowercased string, each with
- * every non-letter replaced by '?' (a wildcard standing for one
- * letter). Digits with a leet reading fold to that letter first
- * ('1' -> 'l'/'i', '0' -> 'o', '3' -> 'e'); every other digit,
- * symbol, separator, glue char or space becomes '?', so junk of
- * any kind between or around two copies of a word cannot hide
- * the repetition. */
-function foldedWildcardForms(lower: string): Array<{ one: 'l' | 'i'; two: 'z' | 's'; wild: string }> {
-  const forms: Array<{ one: 'l' | 'i'; two: 'z' | 's'; wild: string }> = [];
-  for (const one of ['l', 'i'] as const) {
-    for (const two of ['z', 's'] as const) {
-      const folded = leetFold(lower, one, two);
-      let wild = '';
-      for (const ch of folded) wild += ch >= 'a' && ch <= 'z' ? ch : '?';
-      forms.push({ one, two, wild });
-    }
-  }
-  return forms;
+/** The three forms over which repetition and coverage are counted
+ * (R14, R13-NEW-1): the password as typed (junk reads as a
+ * wildcard standing for one letter), the separator-stripped form
+ * ('pass-word' -> 'password': a separator INSIDE a copy is
+ * inserted junk, not a letter, so the wildcard form alone shifts
+ * the copy and misses it), and the letters-only form (every
+ * non-letter that is not a leet character deleted, so a space or
+ * symbol inside a copy cannot shift it either). 'vv' folds to 'w'
+ * in all three forms. A word repeated on ANY form is repeated. */
+function repetitionForms(lower: string): string[] {
+  return [foldVv(lower), foldVv(stripSeparators(lower)), lettersOnlyForm(lower)];
 }
 
-/** Most times `word` occurs in the password, over the four
- * leet-fold variants: the word is folded the same way as the
- * password, then counted with '?' wildcards. Returns 0 when the
- * word is shorter than 4 letters or has no letters at all
- * (digit-only words are covered by hasSequentialRun / exact match
- * instead, and a 1-3 letter word occurring twice is meaningless
- * noise, not a repeated password). */
+/** The letters-only form of a lowercased password: every character
+ * that is neither a letter nor a leet character is deleted. Leet
+ * characters are kept as-is so the matcher still reads them
+ * ('p@ssw0rd' keeps '@' and '0', which fold to 'a' and 'o'). */
+function lettersOnlyForm(lower: string): string {
+  const folded = foldVv(lower);
+  let out = '';
+  for (const ch of folded) {
+    if ((ch >= 'a' && ch <= 'z') || ch === '1' || ch === '2' || LEET_FOLD[ch]) out += ch;
+  }
+  return out;
+}
+
+/** Most times `word` occurs in the password, over the three
+ * repetition forms: the word is matched per character (leet
+ * compatible, non-letters wildcarded), with up to 1 edit per
+ * occurrence for words of 5+ letters. Returns 0 when the word is
+ * shorter than 4 letters or has no letters at all (digit-only
+ * words are covered by hasSequentialRun / exact match instead,
+ * and a 1-3 letter word occurring twice is meaningless noise, not
+ * a repeated password). Unlike R13, this does NOT skip words with
+ * non-letters in them: a word character with no leet reading
+ * ('.' in 'john.smith', '9' in 'user99') is a wildcard slot, so
+ * dotted and digit email locals are counted too (R13-NEW-3). */
 function repeatedWordCount(lower: string, word: string): number {
-  const w = word.toLowerCase();
-  if (w.length < 4 || !/[a-z]/.test(w)) return 0;
+  const slots = wordSlots(word);
+  if (!slots) return 0;
   let best = 0;
-  for (const { one, two, wild } of foldedWildcardForms(lower)) {
-    const foldedWord = leetFold(w, one, two);
-    if (!/^[a-z]+$/.test(foldedWord)) continue;
-    const count = countWordOccurrences(wild, foldedWord);
+  for (const form of repetitionForms(lower)) {
+    const count = countPatternOccurrences(form, slots);
     if (count > best) best = count;
   }
   return best;
 }
 
-/** R13: true when a listed common word appears 2+ times in the
- * password, under leet folding with any junk (digits, symbols,
- * separators, glue, spaces, letter junk) between or around the
- * copies. This REPLACES the round-11/12 enumerated repetition
- * rules (repeatedUnits: trim cap 3, exact units): every one of
- * those rules had a parameter an attacker could step past (a
- * 5-char tail, a second junk char, junk between the copies,
- * non-separator glue, a symbol standing for a letter, a letter
- * at an edge), and this one rule holds for any junk, because the
- * junk is folded or wildcarded away before the word is counted.
- * It also replaces stripSymbolEdges (the '?' and every other
- * symbol are wildcards here, so no edge class is needed).
+/** R14 (R13-NEW-1, R13-NEW-2): true when a listed common word
+ * appears 2+ times in the password, under per-character leet
+ * compatibility with any junk (digits, symbols, separators, glue,
+ * spaces, letter junk) between, around, or inside the copies.
+ * This keeps the R13 general rule and closes the two regressions
+ * it introduced against R12: the count now runs over the password
+ * as typed, the separator-stripped form, and the letters-only
+ * form, and '1'/'2' match per position instead of per variant.
  * Single occurrences are still allowed (a strong password that
  * merely contains a common word, 'M0nkeyBusiness!', still
  * passes): only repetition is weak. */
 function hasRepeatedCommonWord(lower: string): boolean {
   for (const word of COMMON_PASSWORDS) {
     if (repeatedWordCount(lower, word) >= 2) return true;
+  }
+  return false;
+}
+
+/** The listed words as match slots, computed once: the coverage
+ * scan below tries every word at every position, so rebuilding
+ * the slots there would dominate its cost. Digit-only words are
+ * excluded (wordSlots returns null for them): they are covered by
+ * hasSequentialRun / exact match instead. */
+const COMMON_WORD_SLOTS: Array<{ word: string; slots: WordSlot[] }> = [...COMMON_PASSWORDS]
+  .map((word) => ({ word, slots: wordSlots(word) }))
+  .filter((e): e is { word: string; slots: WordSlot[] } => e.slots !== null);
+
+/** R14 (R13-NEW-4): true when distinct listed words cover at
+ * least 80% of the password. The R13 brief claimed the repetition
+ * rule rejected a word that "covers most of the string", but the
+ * code only checked one word occurring 2+ times, so two DIFFERENT
+ * listed words glued together passed ('passwordletmein',
+ * 'welcomeadmin1', 'dragonmonkey1', 'sunshinesuperman'). This
+ * clause implements the claim: a greedy match scan over the three
+ * repetition forms, counting the characters covered by distinct
+ * listed words with the same per-character matcher (so leet and
+ * junk inside a word still read). At least 2 distinct words must
+ * match and they must cover >= 80% of the form: a single listed
+ * word with junk around it ('password99Xy!', 'M0nkeyBusiness!',
+ * 'Sunshine!Rain42') is still a password by design, and ordinary
+ * words that merely contain one listed word stay out. The 80%
+ * threshold is the "most of the string" the brief meant:
+ * 'welcomeadmin1' is 12/13 (92%), 'dragonmonkey1' 12/13,
+ * 'passwordletmein' 15/15, 'sunshinesuperman' 16/16. The scan
+ * runs twice, preferring the longest match at each position and
+ * then the shortest: a longest match can swallow the first
+ * letters of the next word ('passxwordletmein': 'password1' eats
+ * the 'l' of 'letmein'), and a shortest match can stop short of
+ * the word that matters ('adminadministrator': 'admin' alone is
+ * not the whole word). Either pass reaching the threshold
+ * rejects. Greedy is a heuristic, not an optimal cover: a form
+ * whose best cover needs a middle-length choice at some position
+ * can still slip through, and a cover just under 80%
+ * ('adminXXXXXadministrator' at 78%) is accepted by design. */
+function hasCommonWordCoverage(lower: string): boolean {
+  for (const form of repetitionForms(lower)) {
+    if (form.length === 0) continue;
+    for (const preferLongest of [true, false]) {
+      const seen = new Set<string>();
+      let covered = 0;
+      let i = 0;
+      while (i < form.length) {
+        let best: { end: number; word: string } | null = null;
+        for (const { word, slots } of COMMON_WORD_SLOTS) {
+          const maxEdits = slots.length >= 5 ? 1 : 0;
+          const m = matchPatternAt(form, i, slots, maxEdits);
+          if (!m) continue;
+          const len = m.end - i;
+          if (!best || (preferLongest ? len > best.end - i : len < best.end - i)) {
+            best = { end: m.end, word };
+          }
+        }
+        if (best) {
+          seen.add(best.word);
+          covered += best.end - i;
+          i = best.end;
+        } else {
+          i++;
+        }
+      }
+      if (seen.size >= 2 && covered / form.length >= 0.8) return true;
+    }
   }
   return false;
 }
@@ -1412,13 +1749,20 @@ function hasRepeatedCommonWord(lower: string): boolean {
  * common word ('M0nkeyBusiness!') still passes; the fold can only
  * reject a password that normalizes to a listed word in full.
  * Repetition is the one exception to exact-match-only: a listed
- * word appearing 2+ times (hasRepeatedCommonWord, R13) is rejected
- * no matter what junk sits between or around the copies. */
+ * word appearing 2+ times (hasRepeatedCommonWord, R13, per-character
+ * in R14) is rejected no matter what junk sits between or around
+ * the copies, and distinct listed words covering >= 80% of the
+ * password are rejected too (hasCommonWordCoverage, R14).
+ * Both exceptions still need the WORDS to be listed: repetition or
+ * coverage of unlisted words ('HorseBattery99HorseBattery') passes. */
 function isCommonPassword(lower: string): boolean {
   const bases = [lower, stripEdges(lower), stripSeparators(lower), stripEdges(stripSeparators(lower))];
   // R13 (replaces the R11-F4/R12 repeatedUnits rule): a listed
   // word repeated 2+ times, with any junk, is still that word.
   if (hasRepeatedCommonWord(lower)) return true;
+  // R14 (R13-NEW-4): distinct listed words covering most of the
+  // password are still those words, glued together.
+  if (hasCommonWordCoverage(lower)) return true;
   const candidates = [...bases];
   for (const base of candidates) {
     if (COMMON_PASSWORDS.has(base)) return true;
@@ -1480,19 +1824,22 @@ export function isStrongPassword(v: unknown, email?: string | null): boolean {
   if (/^(.)\1+$/.test(v)) return false;
   if (email) {
     const local = email.split('@')[0]?.toLowerCase();
-    if (local && lower === local) return false;
-    // R13 (generalizes R12/R11-F4): the email local part repeated
+    // R14 (R13-NEW-3, R13-NEW-10): the email local part repeated
     // with any junk ('sohailtestsohailtest',
     // 'sohailtestsohailtestsohailtest', 'sohailtest1sohailtest1',
-    // 'sohailtest-sohailtest') is still the local part, repeated.
-    // Same rule as the common-word repetition above
-    // (repeatedWordCount): fold leet and wildcard the junk, then
-    // count the local part. The exact whole-form check stays for
-    // short locals (< 4 letters), which the count rule ignores.
-    if (local && lower.length > local.length && lower.length % local.length === 0) {
-      if (lower === local.repeat(lower.length / local.length)) return false;
-    }
-    if (local && repeatedWordCount(lower, local) >= 2) return false;
+    // 'sohailtest-sohailtest', 'john.smith1john.smith1',
+    // 'user99!user99!') is still the local part, repeated: the
+    // local's non-letters are wildcards and its letters-only form
+    // is counted too (repeatedLocalCount). And a single occurrence
+    // is rejected when the password normalizes to the local part
+    // ('sohailtest7!' with local 'sohailtest'), the same rule the
+    // listed-word path applies ('Password1!' normalizes to
+    // 'password1'): the exact whole-form check below is that
+    // normalization, and it stays for short locals (< 4 letters),
+    // which the count rule ignores. A single local part plus
+    // unrelated junk ('sohailtest99Xy!') still passes.
+    if (local && normalizesToWord(lower, local)) return false;
+    if (local && repeatedLocalCount(lower, local) >= 2) return false;
   }
   if (hasSequentialRun(v)) return false;
   return true;
