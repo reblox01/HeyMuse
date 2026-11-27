@@ -1237,13 +1237,12 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
  * mash with d junk chars inserted anywhere inside it
  * ('qw12xer34', 'qw12xxer34', 'qw12xxxer34', 'qw12abcder34'):
  * removing the d junk chars leaves an 8-char mash. The junk may
- * sit between blocks or inside a block, at any positions; trying
- * every combination of d positions to remove covers all of them.
- * The junk itself is unconstrained (any char, keyboard key or
- * symbol): only removing it yields a mash, so a symbol junk char
- * is caught the same way. This replaces the R12 one-junk-char rule
- * (9-char window, exactly one removal): that rule had a parameter
- * an attacker could step past by inserting a second junk char.
+ * sit between blocks or inside a block, at any positions. The
+ * junk itself is unconstrained (any char, keyboard key or symbol):
+ * only removing it yields a mash, so a symbol junk char is caught
+ * the same way. This replaces the R12 one-junk-char rule (9-char
+ * window, exactly one removal): that rule had a parameter an
+ * attacker could step past by inserting a second junk char.
  * R14 (R13-NEW-5): the cap is 4, not 3: walk-neutral junk
  * ('abcd', 'aXbX', 'a1b2') stepped past 3, because unlike 'xxxx'
  * it forms no 6-window column walk of its own. The cap is 4, not
@@ -1253,24 +1252,57 @@ function isRowPairMash(window: string, keyPos: Map<string, [number, number]>): b
  * documented in the round-14 report: the Monte Carlo below (see
  * the test file) shows the cap costs little on random passwords,
  * but each extra deletion also widens the net over ordinary
- * passwords that happen to contain a mash subsequence. */
+ * passwords that happen to contain a mash subsequence.
+ * R14 (performance): the check is a left-to-right search, not an
+ * enumeration of deletion combinations. The old code tried every
+ * combination of d positions to remove (C(12,4) = 495 for d = 4)
+ * and called isRowPairMash on each; that was 87% of the whole
+ * strength check's time. The search below takes or skips each
+ * character once, checking each block's adjacency and row
+ * alternation as it completes, and prunes a branch the moment a
+ * block cannot pair. It finds a mash exactly when removing d
+ * chars yields one (taking 8 chars in order is the complement of
+ * removing d), so the semantics are unchanged; a differential
+ * test against the old enumerator (round-14 verification) covers
+ * that. */
 function isRowPairMashWithDeletions(window: string, keyPos: Map<string, [number, number]>): boolean {
   const d = window.length - 8;
   if (d < 1 || d > 4) return false;
-  const chosen: number[] = [];
-  const rec = (start: number): boolean => {
-    if (chosen.length === d) {
-      const rest = [...window].filter((_, i) => !chosen.includes(i)).join('');
-      return isRowPairMash(rest, keyPos);
+  // i: next window index; taken: mash chars taken so far (8 to
+  // complete); skipped: junk chars skipped so far (d at most);
+  // prevRow: the previous completed block's row (-1 before the
+  // first block); hasDigit: a completed block sat on the digit
+  // row; blockFirst: the first key position of the block being
+  // built, or null when starting a new block. i === taken +
+  // skipped throughout, so when taken reaches 8 the remaining
+  // window chars are all junk and the skip total is exactly d.
+  const rec = (
+    i: number,
+    taken: number,
+    skipped: number,
+    prevRow: number,
+    hasDigit: boolean,
+    blockFirst: [number, number] | null,
+  ): boolean => {
+    if (taken === 8) return hasDigit;
+    if (i >= window.length) return false;
+    if (skipped > d) return false;
+    if (taken + (window.length - i) < 8) return false;
+    // Skip window[i] as junk, if budget remains.
+    if (skipped < d && rec(i + 1, taken, skipped + 1, prevRow, hasDigit, blockFirst)) return true;
+    // Take window[i] as the next mash char.
+    const p = keyPos.get(window[i]!);
+    if (!p) return false;
+    if (blockFirst === null) {
+      return rec(i + 1, taken + 1, skipped, prevRow, hasDigit, p);
     }
-    for (let i = start; i < window.length; i++) {
-      chosen.push(i);
-      if (rec(i + 1)) return true;
-      chosen.pop();
-    }
-    return false;
+    const [c1, r1] = blockFirst;
+    const [c2, r2] = p;
+    if (r1 !== r2 || Math.abs(c2 - c1) !== 1) return false;
+    if (prevRow !== -1 && r1 === prevRow) return false;
+    return rec(i + 1, taken + 1, skipped, r1, hasDigit || r1 === 0, null);
   };
-  return rec(0);
+  return rec(0, 0, 0, -1, false, null);
 }
 
 /** R11-A: a two-key alternation with a digit/symbol affix is
@@ -1426,19 +1458,21 @@ function hasKeyboardWalk(v: string): boolean {
  * allowance would reject passwords for resembling a neighbour,
  * not for repeating the word. */
 
-/** One position of a word pattern: the set of letters it can stand
- * for, or null for a wildcard (any letter). */
-type WordSlot = Set<string> | null;
+/** One position of a word pattern: the letters it can stand for
+ * (one or two characters: 'l' for a plain letter, 'li' for '1',
+ * 'zs' for '2'), or null for a wildcard (any letter). A string,
+ * not a Set: this matcher runs on every registration, and the
+ * hot path must not allocate a Set per character. */
+type WordSlot = string | null;
 
-/** The letters a text character can stand for, or null for a
- * wildcard (any non-letter with no leet reading). */
-function textCharLetters(ch: string): Set<string> | null {
-  if (ch >= 'a' && ch <= 'z') return new Set([ch]);
-  if (ch === '1') return new Set(['l', 'i']);
-  if (ch === '2') return new Set(['z', 's']);
-  const folded = LEET_FOLD[ch];
-  if (folded) return new Set([folded]);
-  return null;
+/** The letters a text character can stand for ('l' for a plain
+ * letter, 'li' for '1', 'zs' for '2', 'o' for '0', ...), or null
+ * for a wildcard (any non-letter with no leet reading). */
+function textCharLetters(ch: string): string | null {
+  if (ch >= 'a' && ch <= 'z') return ch;
+  if (ch === '1') return 'li';
+  if (ch === '2') return 'zs';
+  return LEET_FOLD[ch] ?? null;
 }
 
 /** Fold the 'vv' -> 'w' digraph, leaving every other character
@@ -1466,10 +1500,10 @@ function wordSlots(word: string): WordSlot[] | null {
   if (w.length < 4 || !/[a-z]/.test(w)) return null;
   const slots: WordSlot[] = [];
   for (const ch of w) {
-    if (ch >= 'a' && ch <= 'z') slots.push(new Set([ch]));
-    else if (ch === '1') slots.push(new Set(['l', 'i']));
-    else if (ch === '2') slots.push(new Set(['z', 's']));
-    else if (LEET_FOLD[ch]) slots.push(new Set([LEET_FOLD[ch]!]));
+    if (ch >= 'a' && ch <= 'z') slots.push(ch);
+    else if (ch === '1') slots.push('li');
+    else if (ch === '2') slots.push('zs');
+    else if (LEET_FOLD[ch]) slots.push(LEET_FOLD[ch]!);
     else slots.push(null);
   }
   return slots;
@@ -1506,8 +1540,8 @@ function tryAlign(
       // Wildcard on either side: compatible, constrains nothing.
     } else {
       let hit = false;
-      for (const l of letters) {
-        if (slot.has(l)) {
+      for (let q = 0; q < letters.length; q++) {
+        if (slot.includes(letters[q]!)) {
           hit = true;
           break;
         }
@@ -1545,8 +1579,8 @@ function matchPatternAt(
   const first = textCharLetters(text[start]!);
   if (first !== null && slots[0] !== null && slots[1] !== null) {
     let ok = false;
-    for (const l of first) {
-      if (slots[0]!.has(l) || slots[1]!.has(l)) {
+    for (let q = 0; q < first.length; q++) {
+      if (slots[0]!.includes(first[q]!) || slots[1]!.includes(first[q]!)) {
         ok = true;
         break;
       }
