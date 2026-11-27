@@ -47,8 +47,9 @@ export async function POST(
   // === -1 each does a follow-up read and succeeds only if the
   // read proves the write landed (rotate: stored hash equals the
   // new key's hash; claim: owner_id is this human). R13
-  // (NO_MINUS_ONE, round 12): those branches do not trigger in
-  // practice for DML (see the full surface note in friends accept
+  // (NO_MINUS_ONE, round 12): those branches were not observed to
+  // trigger for DML (R14, R13-NEW-12: "not observed", not "cannot
+  // happen"; see the full surface note in friends accept
   // (R4-04)).
   const { changes } = await dbRun(
     `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,

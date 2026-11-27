@@ -76,8 +76,9 @@ export async function POST(
   // on Neon a successful rotate/claim no longer answers a false
   // 409. R13 (NO_MINUS_ONE conclusion, round 12): a live probe of
   // 11 DML operations on a real Neon database never returned
-  // rowCount -1, so those -1 branches do not trigger in practice
-  // for DML; they stay as safety nets. The -1 value IS reachable
+  // rowCount -1, so those -1 branches were not observed to trigger
+  // for DML (R14, R13-NEW-12: "not observed", not "cannot happen";
+  // see docs/neon-minus-one-probe.md); they stay as safety nets. The -1 value IS reachable
   // via dbRun with DDL (count-less command tag), but no caller
   // branches on `changes` for DDL. Before R11, a successful
   // rotate/claim (changes === -1, rowCount unknown) answered a
