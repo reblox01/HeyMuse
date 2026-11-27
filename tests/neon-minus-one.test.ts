@@ -9,17 +9,28 @@
 // proves THIS request's write landed (rotate: stored hash equals
 // the new key's hash; claim: stored owner_id is this human's id).
 // The -1 branch never triggers on SQLite (changes is always 0 or
-// 1 there) and R13 (NO_MINUS_ONE, round 12) showed it does not
-// trigger in practice for DML on Neon either (live probe of 11
-// DML operations, rowCount always numeric), so it stays as a
-// safety net that no live run exercises. This file exercises it
-// with a mocked driver: the "verify" is a stub standing in for
-// the follow-up read, so the decision and the laziness (verify
+// 1 there) and R13 (NO_MINUS_ONE, round 12) did not observe it
+// for DML on Neon either (live probe of 11 DML operations,
+// rowCount always numeric), so it stays as a safety net that no
+// live run exercises. R14 (R13-NEW-12): "not observed" is the
+// precise claim, not "cannot happen": the probe is recorded in
+// docs/neon-minus-one-probe.md (project since deleted, script
+// never committed), and the mechanism behind it is that Postgres
+// DML command tags always carry a count. This file exercises the
+// branch with a mocked driver: the "verify" is a stub standing in
+// for the follow-up read, so the decision and the laziness (verify
 // runs ONLY on -1) are covered without a Neon database. The
 // actual verify SQL and attribution comparison live in the routes
 // and are verified by the live SQLite smoke run for the 0/1
-// paths; the -1 SQL itself is the same SELECT the 0/1 paths
-// already run elsewhere.
+// paths; the -1 SQL itself (rotate: SELECT api_key_hash FROM
+// muses WHERE id = ?; claim: SELECT owner_id FROM muses WHERE
+// id = ?) is NOT covered by a live run, because those reads only
+// ever run on -1, which never happens on SQLite. A route-level
+// test with dbRun shimmed to return -1 after the real UPDATE
+// would exercise the actual reads. A verify that throws after
+// the write landed propagates (the route answers 500 and the new
+// key is lost to the caller); acceptable given how rarely -1 can
+// occur, but a real consequence, not a silent one.
 //
 // The repo has no test runner, so this file is a self-running
 // harness like tests/n-r4-04.test.ts: it imports the real

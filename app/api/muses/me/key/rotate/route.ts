@@ -35,7 +35,9 @@ import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, new
  * (or a non-negative count other than 1). R13 (NO_MINUS_ONE
  * conclusion, round 12): a live probe of 11 DML operations on a
  * real Neon database never returned rowCount -1, so this -1 branch
- * does not trigger in practice for DML; it stays as a safety net,
+ * was not observed to trigger for DML (R14, R13-NEW-12: "not
+ * observed", not "cannot happen"; see docs/neon-minus-one-probe.md
+ * and the mechanism note in lib/db.ts); it stays as a safety net,
  * and its decision is covered by the mocked-driver test in
  * tests/neon-minus-one.test.ts (resolveLanded with a run returning
  * -1). The SQLite path is verified live (changes is always 0 or 1

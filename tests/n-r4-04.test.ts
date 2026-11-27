@@ -20,9 +20,11 @@
 // tests/neon-minus-one.test.ts (resolveLanded with a run returning
 // -1). R13 (NO_MINUS_ONE, round 12): a live probe of 11 DML
 // operations on a real Neon database never returned rowCount -1,
-// so the -1 branch does not trigger in practice for DML; it stays
-// as a safety net. The -1 value IS reachable via dbRun with DDL,
-// but no caller branches on `changes` for DDL.
+// so the -1 branch was not observed to trigger for DML (R14,
+// R13-NEW-12: "not observed", not "cannot happen"; see
+// docs/neon-minus-one-probe.md and the mechanism note in
+// lib/db.ts); it stays as a safety net. The -1 value IS reachable
+// via dbRun with DDL, but no caller branches on `changes` for DDL.
 //
 // The repo has no test runner, so this file is a self-running harness
 // like tests/to-postgres.test.ts: it imports the real updateLanded

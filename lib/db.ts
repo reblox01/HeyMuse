@@ -135,15 +135,22 @@ export function toPostgres(sqlText: string): string {
     // arithmetic) would now read as the JSONB `?` operator; no
     // app query uses that shape (interval placeholders always
     // carry a unit).
+    // R14 (R13-NEW-6): the interval-literal `?` no longer reaches
+    // the placeholder path above at all: the identifier branch
+    // rewrites `INTERVAL ? UNIT` (and `INTERVAL ?::interval`) to
+    // `$n::interval` before the `?` is ever judged (see
+    // readIntervalPlaceholder). The unit blocklist still serves
+    // the `x ? DAY` shape (a placeholder before a unit with no
+    // INTERVAL keyword), and the scoped-out `INTERVAL ? + 1`
+    // still reads as the JSONB `?` operator.
     'NEXT', 'TO',
   ]);
-  // The next non-space char can start a value (right-hand side of the
-  // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
-  // R5 NEW-01: whitespace is not the only thing that can sit between
-  // the `?` operator and its operand: skip `--` line comments (to end
-  // of line) and `/* ... */` block comments (nested, as Postgres
-  // allows) too, so `data ? /* c */ 'k'` is still the operator.
-  const startsValue = (j: number): boolean => {
+  // Skip whitespace and comments (both styles, block comments
+  // nested, as Postgres allows), returning the position of the
+  // next real token. Shared by startsValue() below and the R14
+  // INTERVAL lookahead: the same skipping, one implementation, so
+  // the two cannot drift apart.
+  const skipWsComments = (j: number): number => {
     while (j < sqlText.length) {
       const c = sqlText[j];
       if (/\s/.test(c)) {
@@ -173,6 +180,59 @@ export function toPostgres(sqlText: string): string {
       }
       break;
     }
+    return j;
+  };
+  // R14 (R13-NEW-6): read an interval placeholder starting at `j`
+  // (just after the INTERVAL keyword): `?` then either a cast
+  // (`::interval`) or a unit (YEAR|MONTH|DAY|HOUR|MINUTE|SECOND),
+  // optionally `TO` + a second unit. Returns the end position and
+  // the placeholder number to emit, or null when the shape does
+  // not match (a column named `interval`, a JSONB `?` on it,
+  // `INTERVAL ? + 1`, a `TO` not followed by a unit, ...).
+  // Whitespace and comments may sit between any two tokens. The
+  // caller emits `$n::interval` and consumes through `end`: the
+  // INTERVAL keyword and the unit(s) are dropped, because
+  // `INTERVAL $n UNIT` is not valid Postgres (42601) while
+  // `$n::interval` is the correct parameterized form (the
+  // placeholder carries the whole interval value: '1 day', '1-2'
+  // for YEAR TO MONTH).
+  const INTERVAL_UNITS = new Set(['YEAR', 'MONTH', 'DAY', 'HOUR', 'MINUTE', 'SECOND']);
+  const readIntervalPlaceholder = (j: number, nextN: number): { end: number; n: number } | null => {
+    let k = skipWsComments(j);
+    if (sqlText[k] !== '?') return null;
+    k = skipWsComments(k + 1);
+    // Cast form: `INTERVAL ?::interval` (whitespace allowed around
+    // the `::`, as Postgres allows).
+    if (sqlText[k] === ':' && sqlText[k + 1] === ':') {
+      const afterCast = skipWsComments(k + 2);
+      const m = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(afterCast));
+      if (m && m[0].toUpperCase() === 'INTERVAL') {
+        return { end: afterCast + m[0].length, n: nextN + 1 };
+      }
+      return null;
+    }
+    // Unit form: `INTERVAL ? UNIT [TO UNIT]`.
+    const m = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(k));
+    if (!m || !INTERVAL_UNITS.has(m[0].toUpperCase())) return null;
+    let end = k + m[0].length;
+    const afterUnit = skipWsComments(end);
+    const to = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(afterUnit));
+    if (to && to[0].toUpperCase() === 'TO') {
+      const afterTo = skipWsComments(afterUnit + to[0].length);
+      const unit2 = /^[\p{L}\p{N}_]+/u.exec(sqlText.slice(afterTo));
+      if (!unit2 || !INTERVAL_UNITS.has(unit2[0].toUpperCase())) return null;
+      end = afterTo + unit2[0].length;
+    }
+    return { end, n: nextN + 1 };
+  };
+  // The next non-space char can start a value (right-hand side of the
+  // JSONB `?` operator): a literal, identifier, placeholder, or bracket.
+  // R5 NEW-01: whitespace is not the only thing that can sit between
+  // the `?` operator and its operand: skip `--` line comments (to end
+  // of line) and `/* ... */` block comments (nested, as Postgres
+  // allows) too, so `data ? /* c */ 'k'` is still the operator.
+  const startsValue = (j: number): boolean => {
+    j = skipWsComments(j);
     if (j >= sqlText.length) return false;
     // R6 NEW-R6-02, extended R7-A, R8-A and R10 NEW-B3: AND, OR, WHERE, FROM,
     // GROUP, ORDER, LIMIT, HAVING, UNION, ON, JOIN, NOT, IS and
@@ -450,8 +510,24 @@ export function toPostgres(sqlText: string): string {
       let j = i;
       while (j < sqlText.length && /[\p{L}\p{N}_$]/u.test(sqlText[j])) j++;
       const word = sqlText.slice(i, j);
-      out += word;
       const upper = word.toUpperCase();
+      // R14 (R13-NEW-6): an interval placeholder renders as
+      // `$n::interval`, not `INTERVAL $n UNIT` (see
+      // readIntervalPlaceholder above). Only the placeholder shape
+      // is rewritten: anything else keeps the old behavior, so a
+      // column named `interval` and `INTERVAL ? + 1` are untouched.
+      if (upper === 'INTERVAL') {
+        const rewritten = readIntervalPlaceholder(j, n);
+        if (rewritten !== null) {
+          out += `$${rewritten.n}::interval`;
+          n = rewritten.n;
+          expectValue = false;
+          prevWord = upper;
+          i = rewritten.end;
+          continue;
+        }
+      }
+      out += word;
       // R11-C5 (FIX, not a documented side effect): FIRST and NEXT
       // only introduce a value when they follow FETCH (`FETCH FIRST
       // ? ROWS ONLY`, `FETCH NEXT ? ROW ONLY`). A column literally
@@ -548,17 +624,31 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
  *
  * R13 (NO_MINUS_ONE conclusion, round 12): a live probe of 11 DML
  * operations on a real Neon database never returned rowCount -1
- * (always numeric 1 or 0), so for DML the -1 branch does not
- * trigger in practice. But -1 IS reachable via dbRun with DDL: a
- * CREATE/ALTER TABLE returns a count-less command tag, rowCount
- * is null, and dbRun maps that to -1. No caller branches on
- * `changes` for DDL (ensureSchema and the migrations ignore the
- * count), so there is no behavioral effect there. The precise
- * statement is therefore NOT "the -1 branch is dead code": only
- * the rotate/claim follow-up-read path is untriggerable live, and
- * it stays as a safety net. Its decision is covered by the
- * mocked-driver test in tests/neon-minus-one.test.ts, which
- * drives resolveLanded() below with a run returning -1.
+ * (always numeric 1 or 0). R14 (R13-NEW-12): that is "not
+ * observed", not "cannot happen". The precise statement is: the
+ * -1 branch was not observed in the R12 probe (11 DML ops, HTTP
+ * driver, 26 Nov 2026; the probe project has since been deleted
+ * and the script was never committed, see
+ * docs/neon-minus-one-probe.md), and the mechanism argues it
+ * cannot trigger for DML: Postgres DML command tags always carry
+ * a count, so the HTTP driver always returns a numeric rowCount
+ * for INSERT/UPDATE/DELETE. The DDL side was never probed (the
+ * 11 ops were all DML): -1 IS reachable via dbRun with DDL in
+ * principle, because a CREATE/ALTER TABLE returns a count-less
+ * command tag and rowCount is null, which dbRun maps to -1, but
+ * no DDL probe ran. No caller branches on `changes` for DDL
+ * (ensureSchema and the migrations ignore the count), so there is
+ * no behavioral effect there. The precise statement is therefore
+ * NOT "the -1 branch is dead code": only the rotate/claim
+ * follow-up-read path was never observed to trigger, and it stays
+ * as a safety net. Its decision is covered by the mocked-driver
+ * test in tests/neon-minus-one.test.ts, which drives
+ * resolveLanded() below with a run returning -1. A verify that
+ * throws after the write landed propagates to the caller (the
+ * route answers 500 and the new key is lost to the caller, though
+ * the write itself landed and the key is in the database); that
+ * is acceptable given how rarely -1 can occur, but it is a real
+ * consequence, not a silent one.
  */
 export function updateLanded(changes: number, verifiedByRead: boolean): boolean {
   if (changes === 1) return true;

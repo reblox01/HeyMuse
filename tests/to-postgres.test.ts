@@ -783,8 +783,13 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   // reads as the JSONB `?` operator and correctly stays
   // untranslated; the R11 "MONTHS are NOT units" note was
   // right. (c) A cast, `INTERVAL ?::interval`, translates: the
-  // `:` is not a value start, so `?` is a placeholder, and the
-  // result `$1::interval` is the correct parameterized form.
+  // `:` is not a value start, so `?` is a placeholder. R13
+  // called the result `$1::interval` "the correct parameterized
+  // form", but the tested output was `INTERVAL $1::interval`,
+  // which keeps the INTERVAL keyword and is the same invalid
+  // shape as (d) (R13-NEW-6). R14 fixes it: the translator now
+  // drops the keyword and emits `$1::interval` for the cast AND
+  // the unit forms (see readIntervalPlaceholder in lib/db.ts).
   // (d) VALIDITY: `INTERVAL $1 DAY` is NOT valid Postgres.
   // Postgres rejects it with 42601 syntax error at or near
   // "$1" (the `INTERVAL something` syntax is only legal when
@@ -792,28 +797,31 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   // 2005-11-07). So the R11-C4 translation above produces SQL
   // the server rejects. No app query uses INTERVAL, so there is
   // no live impact; the correct parameterized form is
-  // `$1::interval`. Whether the translator should emit that
-  // instead of `$1 UNIT` is left for a follow-up round. No Neon
+  // `$1::interval`, which R14 now emits. One shape has no valid
+  // parameterized form and is left as-is: `INTERVAL ? DAY TO ?
+  // SECOND` carries TWO placeholders for one interval, and no
+  // `$n::interval` rendering exists for it, so it still
+  // translates to `INTERVAL $1 DAY TO $2 SECOND`. No Neon
   // database was provisioned to re-prove this: the grammar
   // evidence plus the verbatim 42601 for the exact shape
   // `interval $1 day` settles it.
   [
     'INTERVAL ? SECOND translates',
     'SELECT INTERVAL ? SECOND FROM t',
-    'SELECT INTERVAL $1 SECOND FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
     'INTERVAL ? DAY translates',
     'SELECT INTERVAL ? DAY FROM t',
-    'SELECT INTERVAL $1 DAY FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
     'INTERVAL ? YEAR TO MONTH translates',
     'SELECT INTERVAL ? YEAR TO MONTH FROM t',
-    'SELECT INTERVAL $1 YEAR TO MONTH FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
-    'INTERVAL ? DAY TO ? SECOND translates both',
+    'INTERVAL ? DAY TO ? SECOND translates both (no valid $n::interval form: two placeholders, one interval)',
     'SELECT INTERVAL ? DAY TO ? SECOND FROM t',
     'SELECT INTERVAL $1 DAY TO $2 SECOND FROM t',
   ],
@@ -861,22 +869,23 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   // R13 item 6: the INTERVAL lookahead skips newlines and both
   // comment styles, so the unit still reads as a unit; plural
   // units and WEEK are not Postgres qualifiers, so the `?` stays
-  // the JSONB operator there; a cast after `?` still translates
-  // (and the result is the correct parameterized form).
+  // the JSONB operator there. R14 (R13-NEW-6): the cast and the
+  // unit forms now emit `$1::interval` (keyword dropped), and the
+  // comments between the tokens are consumed with the span.
   [
     'INTERVAL ? newline DAY translates',
     'SELECT INTERVAL ?\nDAY FROM t',
-    'SELECT INTERVAL $1\nDAY FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
     'INTERVAL ? line comment DAY translates',
     'SELECT INTERVAL ? -- unit\nDAY FROM t',
-    'SELECT INTERVAL $1 -- unit\nDAY FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
     'INTERVAL ? block comment DAY translates',
     'SELECT INTERVAL ? /* unit */ DAY FROM t',
-    'SELECT INTERVAL $1 /* unit */ DAY FROM t',
+    'SELECT $1::interval FROM t',
   ],
   [
     'INTERVAL ? DAYS stays the operator (DAYS is not a qualifier)',
@@ -909,9 +918,29 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     "SELECT INTERVAL ? /* c */ 'k' FROM t",
   ],
   [
-    'INTERVAL ? cast translates to $1::interval',
+    'INTERVAL ? cast translates to $1::interval (keyword dropped)',
     'SELECT INTERVAL ?::interval FROM t',
-    'SELECT INTERVAL $1::interval FROM t',
+    'SELECT $1::interval FROM t',
+  ],
+  [
+    'INTERVAL ? cast with spaces translates to $1::interval',
+    'SELECT INTERVAL ? :: interval FROM t',
+    'SELECT $1::interval FROM t',
+  ],
+  [
+    'INTERVAL ? plus 1 is not an interval literal (stays the operator)',
+    'SELECT INTERVAL ? + 1 FROM t',
+    'SELECT INTERVAL ? + 1 FROM t',
+  ],
+  [
+    'column named interval keeps the operator',
+    'SELECT interval ? \'k\' FROM t',
+    'SELECT interval ? \'k\' FROM t',
+  ],
+  [
+    'second placeholder after an interval placeholder keeps numbering',
+    'SELECT INTERVAL ? DAY, ? FROM t',
+    'SELECT $1::interval, $2 FROM t',
   ],
 
   // R11-C5 (FIX, not a documented side effect): FIRST and NEXT only
@@ -982,7 +1011,7 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   [
     'interval literal and interval column in one query',
     "SELECT INTERVAL ? DAY, interval ? 'k' FROM t",
-    "SELECT INTERVAL $1 DAY, interval ? 'k' FROM t",
+    "SELECT $1::interval, interval ? 'k' FROM t",
   ],
 
   // Regression: ordinary placeholders translate in order.
