@@ -4,7 +4,18 @@
 // login flows, and what they leave behind in the DB:
 //   1. deleteSession returns the deleted-row count (1 / 0, no throw)
 //   2. abort BEFORE the INSERT INTO humans (during the first scrypt)
-//   3. abort DURING the INSERT INTO humans (write lock held)
+//   3. abort BEFORE the INSERT, while the first server-side write
+//      is blocked (write lock held). Round 15: the rate-limit upsert
+//      is now the first write, so under a held lock the abort lands
+//      there, not in the INSERT: the scrypt after the lock releases
+//      observes the aborted signal and the flow returns before the
+//      INSERT, so no human row and no session. (The old form of this
+//      case expected the NEW-R11-B9 residual, a committed log-in-able
+//      account with no session; that residual still exists on Neon,
+//      where the INSERT window is a network round-trip, but under
+//      SQLite's database-wide write lock the upsert absorbs the abort
+//      first. The post-INSERT abort guard itself is still covered by
+//      case 4.)
 //   4. abort AFTER the INSERT, during the dummy scrypt (pre-check path)
 //   5. abort AFTER the final abort check / during createSession's
 //      INSERT (write lock held; post-check path)
@@ -243,8 +254,15 @@ async function main(): Promise<void> {
     assert.equal(humanByEmail(email), null, 'no human row may exist');
   });
 
-  // 3. Abort DURING the INSERT INTO humans (write lock held).
-  await check('abort during INSERT: human row exists (item 9 residual), 0 sessions', async () => {
+  // 3. Abort BEFORE the INSERT, while the first server-side write is
+  // blocked (write lock held). Round 15: the rate-limit upsert is the
+  // first write now, so the abort lands while it is blocked, and the
+  // scrypt after the lock releases observes the aborted signal, so
+  // the flow returns before the INSERT: no human row, no session.
+  // This is strictly better than the old residual (a committed,
+  // log-in-able account with no session, NEW-R11-B9), and the
+  // post-INSERT abort guard is still covered by case 4 below.
+  await check('abort before INSERT (blocked in rate-limit upsert): no human row, no session', async () => {
     const email = `abort-insert-${Date.now()}@example.com`;
     const auth = await getCsrf();
     const release = holdWriteLock();
@@ -254,11 +272,10 @@ async function main(): Promise<void> {
     release();
     const res = await p;
     assert.equal(res.status, 'ABORTED', `expected client abort, got ${res.status}`);
-    // Server still runs the dummy scrypt after the INSERT commits.
+    // Server still runs the upsert and the scrypt after the lock
+    // releases, then observes the abort and returns before INSERT.
     await sleep(2500);
-    const human = humanByEmail(email);
-    assert.ok(human, 'human row exists: abort during INSERT leaves a log-in-able account');
-    assert.equal(sessionsFor(human.id), 0, 'no session may be minted');
+    assert.equal(humanByEmail(email), null, 'no human row may exist');
   });
 
   // 4. Abort AFTER the INSERT, during the dummy scrypt.
