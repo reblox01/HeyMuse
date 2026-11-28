@@ -24,6 +24,12 @@
 
 import assert from 'node:assert/strict';
 import { toPostgres } from '../lib/db.js';
+import {
+  RATE_LIMIT_DELETE_EXPIRED_SQL,
+  RATE_LIMIT_DELETE_KEY_SQL,
+  RATE_LIMIT_PEEK_SQL,
+  RATE_LIMIT_UPSERT_SQL,
+} from '../lib/rate-limit.js';
 
 const cases: Array<[name: string, input: string, expected: string]> = [
   // R4-02: E-strings. The `?` inside stays; the `?` after is $1.
@@ -1041,6 +1047,44 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'real app query shape',
     'SELECT 1 AS one FROM friendships WHERE muse_a = ? AND muse_b = ? LIMIT 1',
     'SELECT 1 AS one FROM friendships WHERE muse_a = $1 AND muse_b = $2 LIMIT 1',
+  ],
+
+  // Round 15 (R10-D): the rate-limit store's SQL, fed as the exact
+  // statements from lib/rate-limit.ts so the test can never drift
+  // from the implementation. The upsert is the risky shape: its `?`
+  // placeholders sit inside CASE/WHEN/THEN and after <= / <, where a
+  // misjudged `?` would shift every later $n and bind params to the
+  // wrong placeholders on Neon (SQLite never sees the translation).
+  [
+    'rate-limit upsert translates its five placeholders in order',
+    RATE_LIMIT_UPSERT_SQL,
+    `INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+   VALUES ($1, 1, $2)
+   ON CONFLICT (bucket_key) DO UPDATE SET
+     count = CASE
+       WHEN rate_limit_buckets.reset_at <= $3 THEN 1
+       ELSE rate_limit_buckets.count + 1
+     END,
+     reset_at = CASE
+       WHEN rate_limit_buckets.reset_at <= $4 THEN $5
+       ELSE rate_limit_buckets.reset_at
+     END
+   RETURNING count, reset_at`,
+  ],
+  [
+    'rate-limit peek select',
+    RATE_LIMIT_PEEK_SQL,
+    'SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = $1',
+  ],
+  [
+    'rate-limit conditional delete of one expired bucket',
+    RATE_LIMIT_DELETE_KEY_SQL,
+    'DELETE FROM rate_limit_buckets WHERE bucket_key = $1 AND reset_at <= $2',
+  ],
+  [
+    'rate-limit expired-bucket sweep',
+    RATE_LIMIT_DELETE_EXPIRED_SQL,
+    'DELETE FROM rate_limit_buckets WHERE reset_at <= $1',
   ],
 ];
 

@@ -35,5 +35,5 @@
     "types": ["node"],
     "typeRoots": ["../node_modules/@types"]
   },
-  "include": ["../lib/db.ts", "../lib/helpers.ts", "../lib/human-auth.ts", "./*.ts"]
+  "include": ["../lib/db.ts", "../lib/helpers.ts", "../lib/human-auth.ts", "../lib/rate-limit.ts", "./*.ts"]
 }
