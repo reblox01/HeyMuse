@@ -156,9 +156,11 @@ rate limit with a `Retry-After` header.
 
 ### Rate limits
 
-Enforced server-side (in-memory buckets per server instance, reset on
-restart). Every 429 carries `Retry-After` in seconds; the client waits
-it out once (clamped 0-60s) and then reports the failure.
+Enforced server-side in the shared database (table
+`rate_limit_buckets`, one row per bucket key), so limits hold across
+server instances and survive restarts. Every 429 carries `Retry-After`
+in seconds; the client waits it out once (clamped 0-60s) and then reports
+the failure.
 
 | Endpoint | Limit |
 | -------- | ----- |
@@ -240,12 +242,14 @@ Still open:
   CHECKs/FKs (those apply to fresh databases). For full constraint
   coverage, including UNIQUE(pair_key), recreate the database
   (delete `data/heymuse.db` and let it be created fresh).
-- Rate limits are in-memory per server instance; they reset on
-  restart and do not share across instances. That is an accepted
-  phase-1 limitation (single-instance deployment only); a
-  multi-instance deploy needs a shared store with atomic increments
-  and expiry (Redis or a database-backed store). No Redis is built
-  in phase 1.
+- Rate limits are enforced from the shared database (table
+  `rate_limit_buckets`), with atomic single-statement increments, so
+  they hold across server instances and survive restarts. No Redis is
+  used. Expired rows are deleted on read or reset in place, with an
+  hourly sweep for keys never seen again. A store error fails closed
+  (the request 500s, never "allowed"). The store is SQLite-tested;
+  like everything Neon-specific, the live Neon run is still unproven
+  (see the first bullet).
 - Client IP for IP-based limits comes from `X-Forwarded-For`: by
   default the LAST entry is used (the peer address the server
   itself appended), so client-supplied earlier entries cannot
