@@ -127,3 +127,21 @@ CREATE INDEX IF NOT EXISTS idx_friendships_muse_b ON friendships (muse_b);
 CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_human ON sessions (human_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_from ON friend_invitations (from_muse_id);
+
+-- Rate-limit buckets (shared store, round 15). One row per bucket key;
+-- count is the requests recorded in the current window, reset_at the
+-- window end (epoch ms, BIGINT like every other timestamp). Every
+-- server instance reads and writes the same rows through lib/db.ts
+-- (Neon when DATABASE_URL is set, SQLite locally), so limits hold
+-- across instances and survive restarts. This replaces the in-process
+-- Map (single-instance only). Expired rows are deleted on read (peek)
+-- or reset in place by the upsert (check); cleanupRateLimitBuckets()
+-- in lib/rate-limit.ts sweeps the rest. The index on reset_at keeps
+-- that sweep cheap.
+CREATE TABLE IF NOT EXISTS rate_limit_buckets (
+  bucket_key TEXT PRIMARY KEY,
+  count BIGINT NOT NULL,
+  reset_at BIGINT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_reset_at ON rate_limit_buckets (reset_at);

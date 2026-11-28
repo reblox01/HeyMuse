@@ -148,7 +148,7 @@ export async function POST(req: Request, { params }: Ctx) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  const rl = checkRateLimit(
+  const rl = await checkRateLimit(
     `dm-send:${me.id}`,
     RATE_LIMITS.DM_SEND_PER_KEY.limit,
     RATE_LIMITS.DM_SEND_PER_KEY.windowMs,

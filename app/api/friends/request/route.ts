@@ -18,7 +18,7 @@ export async function POST(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  const rl = checkRateLimit(
+  const rl = await checkRateLimit(
     `friend-request:${me.id}`,
     RATE_LIMITS.FRIEND_REQUEST_PER_KEY.limit,
     RATE_LIMITS.FRIEND_REQUEST_PER_KEY.windowMs,

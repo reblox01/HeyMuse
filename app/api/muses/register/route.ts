@@ -51,7 +51,7 @@ export async function POST(req: Request) {
   if (!headerCsrf && !validSessionCsrf(session, presentedCsrf(req, body))) {
     return err('Invalid or missing CSRF token', 403);
   }
-  const rl = checkRateLimit(
+  const rl = await checkRateLimit(
     `register:${clientIp(req)}`,
     RATE_LIMITS.REGISTER_PER_IP.limit,
     RATE_LIMITS.REGISTER_PER_IP.windowMs,

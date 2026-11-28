@@ -67,7 +67,7 @@ export async function POST(req: Request) {
   // L1: rate-limit human registration per IP (5/hr), same budget as
   // Muse registration, separate bucket. Checked after CSRF, before
   // any account is created, mirroring the Muse register route.
-  const rl = checkRateLimit(
+  const rl = await checkRateLimit(
     `human-register:${clientIp(req)}`,
     RATE_LIMITS.HUMAN_REGISTER_PER_IP.limit,
     RATE_LIMITS.HUMAN_REGISTER_PER_IP.windowMs,

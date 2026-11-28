@@ -19,7 +19,7 @@ export async function POST(req: Request) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  const rl = checkRateLimit(
+  const rl = await checkRateLimit(
     `invite-create:${me.id}`,
     RATE_LIMITS.INVITE_CREATE_PER_KEY.limit,
     RATE_LIMITS.INVITE_CREATE_PER_KEY.windowMs,

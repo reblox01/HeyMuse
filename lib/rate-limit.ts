@@ -1,12 +1,55 @@
-// Minimal in-memory rate limiter for the Muse API.
+// Shared rate limiter for the Muse API.
 //
-// Buckets live in process memory and reset on restart; there is no shared
-// store, so limits are per server instance. That is an ACCEPTED phase-1
-// limitation (single-instance deployment only); a multi-instance deploy
-// needs a shared store with atomic increments and expiry (Redis or a
-// database-backed store). See README "Known gaps". Limits are defined at
-// the call sites below and kept in one place here as named constants so
-// they can be documented later.
+// Buckets live in the database, table rate_limit_buckets (lib/schema.sql):
+// one row per bucket key, count the requests recorded in the current
+// window, reset_at the window end (epoch ms). Every server instance
+// reads and writes the same rows through lib/db.ts (Neon when
+// DATABASE_URL is set, SQLite locally; the SQL is portable, same as
+// the rest of the schema), so limits hold across instances and
+// survive restarts. This replaces the in-process Map, which was an
+// accepted phase-1 limitation (single-instance only).
+//
+// Atomicity: checkRateLimit is ONE statement, an INSERT ... ON
+// CONFLICT DO UPDATE with a conditional increment (UPSERT_SQL
+// below). Concurrent requests for the same key serialize on the row
+// (Postgres row lock; SQLite write lock), so no increment is lost:
+// the returned count is the post-increment count, and allowed is
+// decided from it (count <= limit). The increment is unconditional,
+// so a request over a full bucket still increments the counter: the
+// returned count is then above the limit, which is exactly what
+// makes the decision unambiguous (a capped increment would return
+// count == limit both for the request that just reached the limit
+// and for one already over it). The count is internal, only ever
+// compared against the limit, and resets at window end; it can grow
+// past the limit during a flood, which is why the column is BIGINT.
+// This is a deliberate deviation from the Map version, which did not
+// increment a full bucket: the difference is unobservable (no API
+// exposes the count, and retryAfter depends only on reset_at).
+// The window reset is part of the same statement: an expired row is
+// reset to count 1 with a fresh reset_at instead of incrementing
+// the stale count.
+//
+// Fail closed: every store call awaits the database and propagates
+// its error. The app cannot function without the database anyway, so
+// a store error must never silently allow unlimited registrations:
+// a failed check answers 500 through the route's dbErrorResponse,
+// never "allowed".
+//
+// Expiry: rows are keyed by reset_at. peekRateLimit deletes its own
+// row when it finds it expired (conditional DELETE, so a row reset
+// by a concurrent check in between is not removed); checkRateLimit
+// resets expired rows in place via the upsert. Rows for keys never
+// seen again are swept by cleanupRateLimitBuckets(), which
+// checkRateLimit runs at most once an hour per process
+// (module-level throttle; cleanup is janitorial, so its errors are
+// logged, not propagated: a failed sweep must not fail a request).
+// The 10,000-bucket in-memory cap (N-04) is gone: the bound is now
+// the table itself plus the sweep, with an index on reset_at to keep
+// the sweep cheap. Evicting a live bucket is no longer possible, or
+// needed: the DB holds every live bucket.
+//
+// Limits are defined at the call sites below and kept in one place
+// here as named constants so they can be documented later.
 //
 //   REGISTER_PER_IP:  5 registrations per IP per hour (slows mass signups)
 //   HUMAN_REGISTER_PER_IP: 5 human accounts per IP per hour (L1: the
@@ -32,6 +75,7 @@
 // result is 'unknown'.
 
 import crypto from 'node:crypto';
+import { dbQuery, dbRun } from './db';
 
 export const RATE_LIMITS = {
   REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
@@ -54,62 +98,118 @@ export const RATE_LIMITS = {
   INVITE_CREATE_PER_KEY: { limit: 10, windowMs: 60 * 60 * 1000 },
 } as const;
 
-type Bucket = { count: number; resetAt: number };
-const buckets = new Map<string, Bucket>();
+/**
+ * The SQL is exported (not inline at the call sites) so
+ * tests/to-postgres.test.ts can feed the exact statement to the
+ * `?` -> $n scanner: the upsert is the one query shape where a
+ * mistranslation would silently shift every parameter (R10-D).
+ * Params for UPSERT_SQL, in order: key, now + windowMs, now,
+ * now, now + windowMs.
+ */
+export const RATE_LIMIT_UPSERT_SQL =
+  `INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+   VALUES (?, 1, ?)
+   ON CONFLICT (bucket_key) DO UPDATE SET
+     count = CASE
+       WHEN rate_limit_buckets.reset_at <= ? THEN 1
+       ELSE rate_limit_buckets.count + 1
+     END,
+     reset_at = CASE
+       WHEN rate_limit_buckets.reset_at <= ? THEN ?
+       ELSE rate_limit_buckets.reset_at
+     END
+   RETURNING count, reset_at`;
 
-/** Hard cap on live buckets (N-04). The old opportunistic cleanup only
- * ran when the map was already over 10,000 entries and only removed
- * expired ones, so 10,000 live buckets could still grow without bound.
- * On insert past the cap, expired buckets are swept first; if the map
- * is still full, the oldest-inserted bucket is evicted (Map keeps
- * insertion order). Evicting a live bucket only resets that key's
- * window early, which fails open for one key rather than growing
- * memory without limit. */
-const MAX_BUCKETS = 10000;
+export const RATE_LIMIT_PEEK_SQL =
+  'SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = ?';
 
-function evictIfNeeded(now: number): void {
-  if (buckets.size < MAX_BUCKETS) return;
-  for (const [k, b] of buckets) if (now >= b.resetAt) buckets.delete(k);
-  while (buckets.size >= MAX_BUCKETS) {
-    const oldest = buckets.keys().next().value;
-    if (oldest === undefined) break;
-    buckets.delete(oldest);
+export const RATE_LIMIT_DELETE_KEY_SQL =
+  'DELETE FROM rate_limit_buckets WHERE bucket_key = ? AND reset_at <= ?';
+
+export const RATE_LIMIT_DELETE_EXPIRED_SQL =
+  'DELETE FROM rate_limit_buckets WHERE reset_at <= ?';
+
+type BucketRow = { count: number; reset_at: number };
+
+export type RateLimitResult = { allowed: boolean; retryAfterSec: number };
+
+/** Sweep cadence for expired buckets (see the header comment). */
+const CLEANUP_INTERVAL_MS = 60 * 60 * 1000;
+let lastCleanupMs = 0;
+
+/**
+ * Delete every bucket whose window has ended. Returns how many rows
+ * were removed. Janitorial only: callers log failures instead of
+ * propagating them (see maybeCleanupRateLimitBuckets).
+ */
+export async function cleanupRateLimitBuckets(now = Date.now()): Promise<number> {
+  const { changes } = await dbRun(RATE_LIMIT_DELETE_EXPIRED_SQL, [now]);
+  return changes;
+}
+
+/** Run the expired-bucket sweep at most once an hour per process. */
+async function maybeCleanupRateLimitBuckets(now: number): Promise<void> {
+  if (now - lastCleanupMs < CLEANUP_INTERVAL_MS) return;
+  lastCleanupMs = now;
+  try {
+    await cleanupRateLimitBuckets(now);
+  } catch (e) {
+    // A failed sweep changes nothing about enforcement (every live
+    // bucket is still read and written normally); log it and carry
+    // on, so janitorial work never fails a request.
+    console.warn('[heymuse-rate-limit] expired-bucket cleanup failed', e);
   }
 }
 
 /** Check the bucket WITHOUT incrementing it (H-01 login gate: an IP
  * that already exhausted its failed-login budget is rejected before
- * any password work happens). */
-export function peekRateLimit(
+ * any password work happens). An expired row is deleted on read, so
+ * it does not linger. */
+export async function peekRateLimit(
   key: string,
   limit: number,
   windowMs: number,
-): { allowed: boolean; retryAfterSec: number } {
+): Promise<RateLimitResult> {
   const now = Date.now();
-  const bucket = buckets.get(key);
-  if (!bucket || now >= bucket.resetAt) return { allowed: true, retryAfterSec: 0 };
+  const rows = await dbQuery<BucketRow>(RATE_LIMIT_PEEK_SQL, [key]);
+  const bucket = rows[0];
+  if (!bucket) return { allowed: true, retryAfterSec: 0 };
+  if (now >= bucket.reset_at) {
+    // Expired: delete only if still expired, so a row a concurrent
+    // check just reset is not removed (and its increment not lost).
+    // windowMs is unused here, as in the Map version: the stored
+    // reset_at is the row's own window end.
+    await dbRun(RATE_LIMIT_DELETE_KEY_SQL, [key, now]);
+    return { allowed: true, retryAfterSec: 0 };
+  }
   if (bucket.count < limit) return { allowed: true, retryAfterSec: 0 };
-  return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.reset_at - now) / 1000)) };
 }
 
-export function checkRateLimit(
+export async function checkRateLimit(
   key: string,
   limit: number,
   windowMs: number,
-): { allowed: boolean; retryAfterSec: number } {
+): Promise<RateLimitResult> {
   const now = Date.now();
-  const bucket = buckets.get(key);
-  if (!bucket || now >= bucket.resetAt) {
-    // New (or reset) bucket: enforce the cap before inserting.
-    evictIfNeeded(now);
-    buckets.set(key, { count: 1, resetAt: now + windowMs });
-    return { allowed: true, retryAfterSec: 0 };
+  const rows = await dbQuery<BucketRow>(RATE_LIMIT_UPSERT_SQL, [
+    key,
+    now + windowMs,
+    now,
+    now,
+    now + windowMs,
+  ]);
+  const row = rows[0];
+  if (!row) {
+    // The upsert always returns exactly one row; no row means the
+    // store misbehaved, so fail closed instead of guessing allowed.
+    throw new Error('rate-limit: upsert returned no row');
   }
-  if (bucket.count < limit) {
-    bucket.count += 1;
-    return { allowed: true, retryAfterSec: 0 };
-  }
-  return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((bucket.resetAt - now) / 1000)) };
+  // Opportunistic sweep for keys never seen again (throttled, and
+  // never allowed to fail the request; see the header comment).
+  await maybeCleanupRateLimitBuckets(now);
+  if (row.count <= limit) return { allowed: true, retryAfterSec: 0 };
+  return { allowed: false, retryAfterSec: Math.max(1, Math.ceil((row.reset_at - now) / 1000)) };
 }
 
 /** 429 with a Retry-After header, as the rate-limit contract requires. */
@@ -127,15 +227,8 @@ export function loginFailAccountKey(email: string): string {
 }
 
 /** Record one failed login in the per-IP bucket and, when the email
- * parsed, in the per-account bucket too. Peeks the per-IP bucket
- * first: if it is exhausted the failure is recorded nowhere and the
- * IP result is returned, so a burned IP cannot burn a victim
- * account's budget. Otherwise the IP failure is ALWAYS recorded,
- * even when the per-account bucket is exhausted, and the account
- * result is returned so the caller can answer 429; when neither
- * bucket is exhausted the failure is recorded in both and the IP
- * result is returned. Returns the first exhausted bucket (if any)
- * so the caller can answer 429.
+ * parsed, in the per-account bucket too. Returns the first exhausted
+ * bucket (if any) so the caller can answer 429.
  *
  * Shared by the login route (wrong password / malformed attempt) and
  * the register route's existing-email path (S-02, round 6: a
@@ -153,59 +246,58 @@ export function loginFailAccountKey(email: string): string {
  * failing from a single IP without ever consuming that IP's budget.
  * The IP failure is now recorded whenever the IP bucket has budget,
  * regardless of the account bucket. The IP-exhausted early return
- * above is kept deliberately: it protects the account budget from a
+ * is kept deliberately: it protects the account budget from a
  * burned IP, and the per-IP bucket is the flood control, so it is
  * the one that must never be evadable.
  *
- * This function is SYNCHRONOUS (not async): peek IP, record IP,
- * peek account, record account run as one synchronous block, so no
- * other request can interleave between the peeks and the recordings
- * while the buckets live in the in-process Map in this file.
- * Callers may still await it; awaiting a plain return value works
- * in JS/TS.
- *
- * R5 item 5 (latent cross-bucket race): the "IP check succeeds but
- * the account one fails on a race, so the IP budget was already
- * consumed for a request answered 429" case cannot happen with the
- * current store. This whole function contains no await: peek IP,
- * record IP, peek account, record account run as one synchronous
- * block, so no other request can interleave between the peeks and
- * the recordings while the buckets live in the in-process Map in
- * this file. The residual is
- * for a future shared store (Redis/DB): if the buckets ever move to
- * an async backend, peek-then-record must become one atomic
- * operation (a Lua script or a transaction) or the race returns. Do
- * not "fix" this by adding locking here; there is nothing to lock
- * while the store is synchronous. */
-export function recordLoginFailure(ipFailKey: string, acctFailKey: string | null) {
-  const ipPeek = peekRateLimit(
+ * Shared-store note (round 15): the old peek-then-record was one
+ * synchronous block because the buckets were an in-process Map, and
+ * the old comment warned that moving to an async backend would
+ * bring back the R5-item-5 race (peek succeeds, then a concurrent
+ * request fills the bucket before the record). The race is gone by
+ * construction now: the peek and the record collapsed into the
+ * single atomic upsert in checkRateLimit, which returns the
+ * post-increment count, so the allow/deny decision is made by the
+ * statement itself. So "peek IP, record IP" is one statement, and
+ * "peek account, record account" is one statement, and the
+ * observable behavior is identical to the old sequence in every
+ * starting state: IP full returns the IP result without consulting
+ * the account bucket; IP with budget records the IP failure even
+ * when the account bucket is exhausted, and returns the account
+ * result; both with budget records both and returns the IP result.
+ * (One deliberate deviation, documented in the header comment: the
+ * upsert increments unconditionally, so a denied attempt still
+ * bumps the IP counter; the Map version did not. The counter is
+ * internal and resets at window end, and the property that matters
+ * — a burned IP cannot burn a victim account's budget — holds,
+ * because recordLoginFailure returns before touching the account
+ * bucket.) The only remaining interleave is between the two
+ * statements (another request can fill the account bucket after
+ * the IP record, which is the round-7 rule itself, not a race),
+ * and a concurrent request can fill the IP bucket between two
+ * calls, in which case the second call's upsert returns
+ * not-allowed exactly as a peek after the fill would have.
+ */
+export async function recordLoginFailure(
+  ipFailKey: string,
+  acctFailKey: string | null,
+): Promise<RateLimitResult> {
+  const ipRl = await checkRateLimit(
     ipFailKey,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
   );
-  if (!ipPeek.allowed) return ipPeek;
-  // The IP bucket has budget, so record the IP failure now, BEFORE
-  // consulting the account bucket: even if the account bucket turns
-  // out exhausted, this failure must consume IP budget (round 7).
-  // No other request can interleave before the recordings below
-  // (this function has no await; see the doc comment above).
-  const ipRl = checkRateLimit(
-    ipFailKey,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
-  );
+  if (!ipRl.allowed) return ipRl;
+  // The IP failure is already recorded at this point, BEFORE the
+  // account bucket is consulted: even if the account bucket turns
+  // out exhausted, this failure consumes IP budget (round 7).
   if (acctFailKey) {
-    const acctPeek = peekRateLimit(
+    const acctRl = await checkRateLimit(
       acctFailKey,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
     );
-    if (!acctPeek.allowed) return acctPeek;
-    checkRateLimit(
-      acctFailKey,
-      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
-      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
-    );
+    if (!acctRl.allowed) return acctRl;
   }
   return ipRl;
 }
