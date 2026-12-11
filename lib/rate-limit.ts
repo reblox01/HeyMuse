@@ -316,12 +316,14 @@ export function rateLimited(retryAfterSec: number): Response {
  *
  * reserveLoginAttempt is the same single-statement upsert as
  * checkRateLimit, returning the window's reset_at alongside the
- * decision. The login route reserves BOTH budgets before any
- * password work: at most `limit` attempts per window ever reach
+ * decision. The login route and the register route's
+ * existing-email path reserve BOTH budgets before any password
+ * verification (cycle 4: register used to verify first and record
+ * afterwards, which made it a password oracle past an exhausted
+ * login budget): at most `limit` attempts per window ever reach
  * verification, concurrently or not, across instances (the buckets
  * are shared rows). A failed verification keeps the reservation
- * (it IS the recorded failure; recordLoginFailure is no longer
- * called on the login path). A successful verification refunds
+ * (it IS the recorded failure). A successful verification refunds
  * both reservations (refundLoginAttempt), so successes never count
  * against the failure budgets. An attempt that never verifies
  * (scrypt queue full) refunds too. The account-exhausted case
@@ -389,85 +391,6 @@ export async function refundLoginAttempt(key: string, resetAt: number): Promise<
  * email, so the raw address never appears in a bucket key. */
 export function loginFailAccountKey(email: string): string {
   return `login-fail-acct:${crypto.createHash('sha256').update(email).digest('hex')}`;
-}
-
-/** Record one failed login in the per-IP bucket and, when the email
- * parsed, in the per-account bucket too. Returns the first exhausted
- * bucket (if any) so the caller can answer 429.
- *
- * R15 cycle 2 (Claude N5): the login route no longer calls this. It
- * reserves both budgets atomically before verifying
- * (reserveLoginAttempt) and refunds on success, because recording
- * after the fact let concurrent guesses all verify before any
- * failure landed. The remaining caller is the register route's
- * existing-email path (S-02, round 6: a wrong-password
- * re-registration consumes a scrypt slot, so it must also charge
- * the login failure budget; the register caller ignores the return
- * and still answers its normal 201, so a 429 here never leaks
- * existence). Callers must only call this AFTER a failed
- * verification, never before.
- *
- * Round 7: the old code returned early when the account bucket was
- * exhausted, before recording the IP failure, so per-IP throttling
- * could be bypassed by first exhausting the account bucket (5
- * failures against one account, e.g. from rotating IPs) and then
- * failing from a single IP without ever consuming that IP's budget.
- * The IP failure is now recorded whenever the IP bucket has budget,
- * regardless of the account bucket. The IP-exhausted early return
- * is kept deliberately: it protects the account budget from a
- * burned IP, and the per-IP bucket is the flood control, so it is
- * the one that must never be evadable.
- *
- * Shared-store note (round 15): the old peek-then-record was one
- * synchronous block because the buckets were an in-process Map, and
- * the old comment warned that moving to an async backend would
- * bring back the R5-item-5 race (peek succeeds, then a concurrent
- * request fills the bucket before the record). The race is gone by
- * construction now: the peek and the record collapsed into the
- * single atomic upsert in checkRateLimit, which returns the
- * post-increment count, so the allow/deny decision is made by the
- * statement itself. So "peek IP, record IP" is one statement, and
- * "peek account, record account" is one statement, and the
- * observable behavior is identical to the old sequence in every
- * starting state: IP full returns the IP result without consulting
- * the account bucket; IP with budget records the IP failure even
- * when the account bucket is exhausted, and returns the account
- * result; both with budget records both and returns the IP result.
- * (One deliberate deviation, documented in the header comment: the
- * upsert increments unconditionally, so a denied attempt still
- * bumps the IP counter; the Map version did not. The counter is
- * internal and resets at window end, and the property that matters
- * — a burned IP cannot burn a victim account's budget — holds,
- * because recordLoginFailure returns before touching the account
- * bucket.) The only remaining interleave is between the two
- * statements (another request can fill the account bucket after
- * the IP record, which is the round-7 rule itself, not a race),
- * and a concurrent request can fill the IP bucket between two
- * calls, in which case the second call's upsert returns
- * not-allowed exactly as a peek after the fill would have.
- */
-export async function recordLoginFailure(
-  ipFailKey: string,
-  acctFailKey: string | null,
-): Promise<RateLimitResult> {
-  const ipRl = await checkRateLimit(
-    ipFailKey,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
-    RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
-  );
-  if (!ipRl.allowed) return ipRl;
-  // The IP failure is already recorded at this point, BEFORE the
-  // account bucket is consulted: even if the account bucket turns
-  // out exhausted, this failure consumes IP budget (round 7).
-  if (acctFailKey) {
-    const acctRl = await checkRateLimit(
-      acctFailKey,
-      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
-      RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
-    );
-    if (!acctRl.allowed) return acctRl;
-  }
-  return ipRl;
 }
 
 /** True only when the deployment guarantees the fronting proxy

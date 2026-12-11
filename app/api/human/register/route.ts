@@ -22,7 +22,9 @@ import {
   clientIp,
   loginFailAccountKey,
   rateLimited,
-  recordLoginFailure,
+  refundLoginAttempt,
+  reserveLoginAttempt,
+  type LoginReservation,
 } from '@/lib/rate-limit';
 import {
   createSession,
@@ -331,41 +333,98 @@ async function existingEmailResponseInner(
   ]);
   const existing = rows[0];
   if (existing) {
+    // R15 cycle 4 (Claude cycle-2 finding 1): reserve BOTH login
+    // failure budgets BEFORE verifying the presented password,
+    // exactly as the login route does. This path used to verify
+    // first and record the failure afterwards, ignoring whether
+    // either budget was already exhausted: with the invite code, a
+    // victim email, and rotating IPs, register was an unlimited
+    // password oracle even after /login had started answering 429,
+    // and the correct guess minted a real session. Reservations
+    // make the budgets bound verifications, not just recorded
+    // failures. The IP budget is reserved first, so a burned IP
+    // never touches the account budget; if the account budget is
+    // exhausted, the IP reservation is deliberately kept, matching
+    // login's round-7 property. A wrong password keeps both
+    // reservations (they are the recorded failure); a correct
+    // password refunds both, so successes never count.
+    const ipFailKey = `login-fail:${clientIp(req)}`;
+    const acctFailKey = loginFailAccountKey(email);
+    const ipRes = await reserveLoginAttempt(
+      ipFailKey,
+      RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
+      RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
+    );
+    let acctRes: LoginReservation | null = null;
+    let budgetExhausted = !ipRes.allowed;
+    if (!budgetExhausted) {
+      acctRes = await reserveLoginAttempt(
+        acctFailKey,
+        RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
+        RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
+      );
+      budgetExhausted = !acctRes.allowed;
+    }
+    const refundReservations = async (): Promise<void> => {
+      await refundLoginAttempt(ipFailKey, ipRes.resetAt);
+      if (acctRes) await refundLoginAttempt(acctFailKey, acctRes.resetAt);
+    };
     let ok = false;
-    // Round 7: a ScryptBusyError from the verify is swallowed and the
-    // request falls through to the normal 201 decoy below, exactly
-    // like the fresh path swallows a busy dummy verify and still
-    // returns 201. Returning 429 here instead distinguished a
-    // re-registration from a fresh registration under scrypt
-    // saturation (fresh 201 vs re-register 429 in the window where
-    // the first scrypt succeeded but the second found no slot).
-    // Swallowing reopens no oracle: both paths answer the same 201
-    // decoy, and the failure budget is only charged for a CONFIRMED
-    // wrong password (verifyPassword returned false), never for a
-    // verify that could not run. It weakens throttling only in that
-    // an unconfirmed attempt is not charged; the flood itself is
-    // still bounded by the scrypt semaphore (the first hashPassword
-    // scrypt 429s when saturated), the 5/hr per-IP register limit,
-    // and the failure budgets on every confirmed wrong password.
-    // Round 8 (comment only): interaction with a concurrent fresh
-    // registration for the same email. A second register attempt
-    // racing the first insert (or racing while the first is still
-    // mid-flight) lands here too, and under scrypt saturation its
-    // verify either runs and fails (wrong password) or cannot run at
-    // all (ScryptBusyError, swallowed above); both cases answer the
-    // same 201 decoy with no session minted, so the race reveals
-    // nothing and hands the account to nobody. The swallow never
-    // mints a session for an unverified password: createSession is
-    // reached only after verifyPassword returned true, so a racing
-    // attempt that carries the correct password simply waits for a
-    // free scrypt slot and logs in on a retry once saturation
-    // clears. No oracle, no session, no retry loop is needed here.
-    let busy = false;
-    try {
-      ok = await verifyPassword(password, existing.password_hash, req.signal);
-    } catch (e) {
-      if (e instanceof ScryptBusyError) busy = true;
-      else throw e;
+    if (budgetExhausted) {
+      // Never verify against the victim hash once either budget is
+      // exhausted, and never answer 429: that would distinguish a
+      // re-registration from a fresh registration. Fall through to
+      // the same 201 decoy below. The dummy verify is timing cover:
+      // the fresh path pays hash + dummy verify, and a verified
+      // re-registration pays hash + verify, so an exhausted-budget
+      // decoy must pay the second scrypt too or its faster response
+      // leaks that the email exists. It verifies a random password
+      // against DUMMY_PASSWORD_HASH, never the account hash, so it
+      // cannot become a password oracle. Best-effort like the fresh
+      // path's dummy: a busy/aborted dummy only loses timing cover
+      // for this request, it never mints a session.
+      try {
+        await verifyPassword(crypto.randomBytes(16).toString('hex'), DUMMY_PASSWORD_HASH, req.signal);
+      } catch (e) {
+        console.warn('[heymuse-auth] exhausted-budget register dummy scrypt failed, continuing', e);
+      }
+    } else {
+      // Round 7: a ScryptBusyError from the verify is swallowed and
+      // the request falls through to the normal 201 decoy below,
+      // exactly like the fresh path swallows a busy dummy verify and
+      // still returns 201. Returning 429 here instead distinguished
+      // a re-registration from a fresh registration under scrypt
+      // saturation (fresh 201 vs re-register 429 in the window where
+      // the first scrypt succeeded but the second found no slot).
+      // Swallowing reopens no oracle: both paths answer the same 201
+      // decoy. Cycle 4: the reservations are refunded when the
+      // verify could not run, mirroring login, because no password
+      // was confirmed wrong. The flood itself is still bounded by
+      // the scrypt semaphore (the first hashPassword scrypt 429s
+      // when saturated), the 5/hr per-IP register limit, and the
+      // reservations on every attempt that does verify.
+      // Round 8 (comment only): interaction with a concurrent fresh
+      // registration for the same email. A second register attempt
+      // racing the first insert (or racing while the first is still
+      // mid-flight) lands here too, and under scrypt saturation its
+      // verify either runs and fails (wrong password) or cannot run
+      // at all (ScryptBusyError, swallowed here); both cases answer
+      // the same 201 decoy with no session minted, so the race
+      // reveals nothing and hands the account to nobody. The swallow
+      // never mints a session for an unverified password:
+      // createSession is reached only after verifyPassword returned
+      // true, so a racing attempt that carries the correct password
+      // simply waits for a free scrypt slot and logs in on a retry
+      // once saturation clears. No oracle, no session, no retry loop
+      // is needed here.
+      let busy = false;
+      try {
+        ok = await verifyPassword(password, existing.password_hash, req.signal);
+      } catch (e) {
+        if (e instanceof ScryptBusyError) busy = true;
+        else throw e;
+      }
+      if (busy || ok) await refundReservations();
     }
     if (ok) {
       // NEW-R8-02 (round 8): same disconnect guard as the fresh path.
@@ -421,20 +480,6 @@ async function existingEmailResponseInner(
         201,
         headers,
       );
-    }
-    // S-02 (round 6): a wrong-password re-registration consumed a
-    // scrypt slot, so charge the login failure budget in BOTH the
-    // per-IP and per-account buckets (same budgets as the login
-    // route). This runs only AFTER verifyPassword returned false, so
-    // a correct-password re-registration never touches the buckets
-    // and can never 429 here. The return is deliberately ignored:
-    // answering 429 would distinguish a re-registration from a
-    // fresh registration, so the normal 201 below is returned
-    // regardless of whether either bucket is exhausted. Skipped when
-    // the verify could not run at all (busy, round 7): no confirmed
-    // failure, so nothing to charge.
-    if (!busy) {
-      await recordLoginFailure(`login-fail:${clientIp(req)}`, loginFailAccountKey(email));
     }
   }
   // Wrong password (or, defensively, no row survived the race):

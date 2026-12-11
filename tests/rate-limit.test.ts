@@ -11,9 +11,9 @@
 //      and a peek after the window deletes the expired row
 //   4. concurrent increments are atomic (no lost increments, exactly
 //      `limit` allowed) under await-interleaving in one process
-//   5. recordLoginFailure: IP and account both recorded; the round-7
-//      rule (IP recorded even when the account bucket is exhausted);
-//      the IP-exhausted early return (account untouched)
+//   5. reserveLoginAttempt/refundLoginAttempt: reservations bound
+//      verifications at the limit, a refund frees one slot, and a
+//      refund from another window is a no-op
 //   6. fail closed: a store error propagates instead of allowing
 //   7. cleanupRateLimitBuckets deletes only expired rows
 //
@@ -49,12 +49,11 @@ import {
   ensureSchema,
 } from '../lib/db.js';
 import {
-  RATE_LIMITS,
   checkRateLimit,
   cleanupRateLimitBuckets,
-  loginFailAccountKey,
   peekRateLimit,
-  recordLoginFailure,
+  refundLoginAttempt,
+  reserveLoginAttempt,
 } from '../lib/rate-limit.js';
 
 const RUN = `test-${crypto.randomBytes(6).toString('hex')}`;
@@ -172,63 +171,47 @@ const tests: Array<[string, () => Promise<void>]> = [
     },
   ],
   [
-    'recordLoginFailure records the IP and the account bucket',
+    'reserveLoginAttempt bounds verifications and refund frees one slot',
     async () => {
-      const ip = key('login-ip');
-      // The account bucket key is the sha256 of the email, outside
-      // the run prefix, so it is deleted explicitly below.
-      const acct = loginFailAccountKey('round15-test@example.com');
-      const r = await recordLoginFailure(ip, acct);
-      assert.equal(r.allowed, true);
-      assert.equal(await bucketCount(ip), 1);
-      assert.equal(await bucketCount(acct), 1);
-      await dbRun('DELETE FROM rate_limit_buckets WHERE bucket_key = ?', [acct]);
+      const k = key('reserve-refund');
+      const first = await reserveLoginAttempt(k, 2, 60 * 60 * 1000);
+      const second = await reserveLoginAttempt(k, 2, 60 * 60 * 1000);
+      assert.equal(first.allowed, true);
+      assert.equal(second.allowed, true);
+      assert.equal(first.resetAt, second.resetAt);
+      assert.equal(await bucketCount(k), 2);
+      await refundLoginAttempt(k, second.resetAt);
+      assert.equal(await bucketCount(k), 1);
+      const third = await reserveLoginAttempt(k, 2, 60 * 60 * 1000);
+      assert.equal(third.allowed, true);
+      assert.equal(await bucketCount(k), 2);
+      const denied = await reserveLoginAttempt(k, 2, 60 * 60 * 1000);
+      assert.equal(denied.allowed, false);
+      assert.ok(denied.retryAfterSec >= 1);
     },
   ],
   [
-    'round-7: the IP failure is recorded even when the account bucket is exhausted',
+    'refundLoginAttempt from another window is a no-op',
     async () => {
-      const acct = loginFailAccountKey('round15-round7@example.com');
-      // Exhaust the account bucket from one IP per failure (R15: the
-      // account cap is 10, raised from 5).
-      for (let i = 0; i < RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit; i++) {
-        const r = await recordLoginFailure(key(`r7-ip-${i}`), acct);
-        assert.equal(r.allowed, true);
-      }
-      assert.equal(await bucketCount(acct), RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit);
-      // A sixth failure from a fresh IP: the account result denies,
-      // but the fresh IP's failure is still recorded (round 7).
-      const freshIp = key('r7-fresh-ip');
-      const r = await recordLoginFailure(freshIp, acct);
-      assert.equal(r.allowed, false);
-      assert.equal(await bucketCount(freshIp), 1);
-      // The denied account attempt still increments the account
-      // counter past the limit (unconditional increment).
-      assert.equal(await bucketCount(acct), RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit + 1);
-      await dbRun('DELETE FROM rate_limit_buckets WHERE bucket_key = ?', [acct]);
+      const k = key('refund-guard');
+      const reservation = await reserveLoginAttempt(k, 5, 60 * 60 * 1000);
+      assert.equal(reservation.allowed, true);
+      await refundLoginAttempt(k, reservation.resetAt + 999);
+      assert.equal(await bucketCount(k), 1);
+      await refundLoginAttempt(k, reservation.resetAt);
+      assert.equal(await bucketCount(k), 0);
     },
   ],
   [
-    'IP-exhausted early return records nothing for the account',
+    'concurrent reservations allow exactly the limit',
     async () => {
-      const ip = key('ip-exhausted');
-      // Exhaust the IP bucket with five different accounts.
-      for (let i = 0; i < 5; i++) {
-        const acct = loginFailAccountKey(`round15-ipx-${i}@example.com`);
-        const r = await recordLoginFailure(ip, acct);
-        assert.equal(r.allowed, true);
-        await dbRun('DELETE FROM rate_limit_buckets WHERE bucket_key = ?', [acct]);
-      }
-      assert.equal(await bucketCount(ip), RATE_LIMITS.LOGIN_FAIL_PER_IP.limit);
-      // A sixth failure from the burned IP with a brand-new account:
-      // the IP result denies, and the account bucket is untouched.
-      // (The IP counter itself is bumped by the denied attempt,
-      // unconditional increment; the account row must not exist.)
-      const freshAcct = loginFailAccountKey('round15-ipx-fresh@example.com');
-      const r = await recordLoginFailure(ip, freshAcct);
-      assert.equal(r.allowed, false);
-      assert.equal(await bucketRow(freshAcct), undefined);
-      assert.equal(await bucketCount(ip), RATE_LIMITS.LOGIN_FAIL_PER_IP.limit + 1);
+      const k = key('reserve-concurrent');
+      const results = await Promise.all(
+        Array.from({ length: 10 }, () => reserveLoginAttempt(k, 5, 60 * 60 * 1000)),
+      );
+      assert.equal(results.filter((r) => r.allowed).length, 5);
+      assert.equal(results.filter((r) => !r.allowed).length, 5);
+      assert.equal(await bucketCount(k), 10);
     },
   ],
   [
