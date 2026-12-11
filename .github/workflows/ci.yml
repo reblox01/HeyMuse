@@ -2,7 +2,11 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # R15 cycle 2: fix branches run CI too. Cycle 1 pushed
+    # fix/round-15 and no Actions run ever executed for it (the
+    # trigger covered main pushes and PRs only), so the reported
+    # suite numbers were never a CI result.
+    branches: [main, "fix/**"]
     paths-ignore:
       - "assets/**"
   pull_request:

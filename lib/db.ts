@@ -1090,10 +1090,13 @@ async function migrateExistingDb(): Promise<void> {
  * calls it directly for its own DB.
  *
  * R15: production refuses to start on SQLite. A production server
- * without DATABASE_URL fails fast here with a clear error instead of
- * silently running on a local file. HEYMUSE_ALLOW_SQLITE=1 is the
- * explicit override for local verification (the CI abort harness and
- * live probes set it); it is not a deployment setting. */
+ * without DATABASE_URL must not silently run on a local file.
+ * instrumentation.ts exits the process on this condition (R15
+ * cycle 2: throwing here alone left the port listening with 500s);
+ * this throw is the backstop for any other caller.
+ * HEYMUSE_ALLOW_SQLITE=1 is the explicit override for local
+ * verification (the CI abort harness and live probes set it); it
+ * is not a deployment setting. */
 export function ensureSchema(): Promise<void> {
   if (
     process.env.NODE_ENV === 'production' &&
