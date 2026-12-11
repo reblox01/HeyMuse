@@ -201,15 +201,17 @@ async function main(): Promise<void> {
   let backupVerified = false;
   let restored = false;
   // Restore the original database byte-exact from the verified
-  // backup. Idempotent; used by the finally block and by the
-  // signal handler, so an interrupt cannot leave the fixture in
-  // place with the backup as the only original copy (re-audit
-  // R15-C5-03). A restore problem is reported, never thrown over
-  // the original error, and the backup is kept if the restore
-  // does not verify.
+  // backup. Idempotent once it has succeeded; used by the
+  // finally block and by the signal handler, so an interrupt
+  // cannot leave the fixture in place with the backup as the
+  // only original copy (re-audit R15-C5-03). A restore problem
+  // is reported, never thrown over the original error, the
+  // backup is kept if the restore does not verify, and
+  // `restored` is only set after a verified restore, so a
+  // failed attempt can be retried by the other path instead of
+  // being marked complete (GPT R15-C6-04).
   const restoreOriginal = (): void => {
     if (restored) return;
-    restored = true;
     try {
       if (hadOriginal && backupVerified) {
         for (const suffix of ['', '-wal', '-shm']) {
@@ -224,6 +226,7 @@ async function main(): Promise<void> {
           );
           failed++;
         } else {
+          restored = true;
           for (const suffix of ['', '-wal', '-shm']) {
             fs.rmSync(BACKUP_DB + suffix, { force: true });
           }
@@ -236,26 +239,62 @@ async function main(): Promise<void> {
         for (const suffix of ['', '-wal', '-shm']) {
           fs.rmSync(DATA_DB + suffix, { force: true });
         }
+        restored = true;
       }
     } catch (e) {
       console.error(`WARNING: restore failed: ${(e as Error).message}; backup kept at ${BACKUP_DB}`);
       failed++;
     }
   };
+  // Emergency cleanup on SIGINT/SIGTERM. Sending SIGKILL does
+  // not synchronously terminate the server's process group, so
+  // restoring immediately could put the original database back
+  // under a still-dying server that then writes into it (GPT
+  // R15-C6-04). Kill the group, wait (bounded) until it has
+  // actually disappeared, and only then restore. If the group
+  // cannot be confirmed dead, do not restore under a possible
+  // live writer: keep the verified backup, say so plainly, and
+  // exit 1 instead of the signal code. Further signals during
+  // the bounded wait are ignored so a second Ctrl-C cannot cut
+  // the cleanup short.
+  let cleaningUp = false;
   const onSignal = (signal: NodeJS.Signals): void => {
-    console.error(`\n${signal} received; restoring the original database before exit`);
-    if (server && server.pid && server.exitCode === null) {
-      try {
-        process.kill(-server.pid, 'SIGKILL');
-      } catch {
-        server.kill('SIGKILL');
+    if (cleaningUp) return;
+    cleaningUp = true;
+    void (async (): Promise<void> => {
+      console.error(`\n${signal} received; stopping the fixture server, then restoring the original database`);
+      let groupDead = true;
+      if (server && server.pid && server.exitCode === null) {
+        try {
+          process.kill(-server.pid, 'SIGKILL');
+        } catch {
+          server.kill('SIGKILL');
+        }
+        groupDead = false;
+        for (let waited = 0; waited < 5000; waited += 50) {
+          try {
+            process.kill(-server.pid, 0);
+          } catch {
+            groupDead = true;
+            break;
+          }
+          await sleep(50);
+        }
       }
-    }
-    restoreOriginal();
-    process.exit(signal === 'SIGINT' ? 130 : 143);
+      if (!groupDead) {
+        console.error(
+          `WARNING: fixture server process group ${server?.pid} still alive 5s after SIGKILL; ` +
+            `original database NOT restored under a possible live writer. ` +
+            `Verified backup kept at ${BACKUP_DB}; restore it manually once the server is dead.`,
+        );
+        process.exit(1);
+      }
+      restoreOriginal();
+      process.exit(signal === 'SIGINT' ? 130 : 143);
+    })();
   };
-  process.once('SIGINT', onSignal);
-  process.once('SIGTERM', onSignal);
+  process.on('SIGINT', onSignal);
+  process.on('SIGTERM', onSignal);
   try {
     fs.mkdirSync(path.dirname(DATA_DB), { recursive: true });
     if (hadOriginal) {
