@@ -25,6 +25,8 @@
 import assert from 'node:assert/strict';
 import { toPostgres } from '../lib/db.js';
 import {
+  DM_SEND_BATCH_IDEMPOTENT_SQL,
+  DM_SEND_BATCH_SQL,
   RATE_LIMIT_DELETE_EXPIRED_SQL,
   RATE_LIMIT_DELETE_KEY_SQL,
   RATE_LIMIT_PEEK_SQL,
@@ -1075,6 +1077,58 @@ const cases: Array<[name: string, input: string, expected: string]> = [
     'rate-limit peek select',
     RATE_LIMIT_PEEK_SQL,
     'SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = $1',
+  ],
+  // R15: the DM-send CTEs. The risky shapes: placeholders inside a
+  // SELECT list (after SELECT, after commas), after <= in the WHERE,
+  // and the upsert embedded as a data-modifying CTE. A misjudged `?`
+  // anywhere would shift every later $n and bind params to the wrong
+  // placeholders on Neon.
+  [
+    'dm-send batch CTE translates its eleven placeholders in order',
+    DM_SEND_BATCH_SQL,
+    `WITH rl AS (
+  INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+   VALUES ($1, 1, $2)
+   ON CONFLICT (bucket_key) DO UPDATE SET
+     count = CASE
+       WHEN rate_limit_buckets.reset_at <= $3 THEN 1
+       ELSE rate_limit_buckets.count + 1
+     END,
+     reset_at = CASE
+       WHEN rate_limit_buckets.reset_at <= $4 THEN $5
+       ELSE rate_limit_buckets.reset_at
+     END
+   RETURNING count, reset_at
+)
+INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+SELECT $6, $7, $8, 0, NULL, $9, $10 FROM rl WHERE rl.count <= $11
+RETURNING id`,
+  ],
+  [
+    'dm-send batch idempotent CTE translates its eighteen placeholders in order',
+    DM_SEND_BATCH_IDEMPOTENT_SQL,
+    `WITH rl AS (
+  INSERT INTO rate_limit_buckets (bucket_key, count, reset_at)
+   VALUES ($1, 1, $2)
+   ON CONFLICT (bucket_key) DO UPDATE SET
+     count = CASE
+       WHEN rate_limit_buckets.reset_at <= $3 THEN 1
+       ELSE rate_limit_buckets.count + 1
+     END,
+     reset_at = CASE
+       WHEN rate_limit_buckets.reset_at <= $4 THEN $5
+       ELSE rate_limit_buckets.reset_at
+     END
+   RETURNING count, reset_at
+),
+k AS (
+  INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at)
+  SELECT $6, $7, $8, $9, $10, $11 FROM rl WHERE rl.count <= $12
+  RETURNING key
+)
+INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+SELECT $13, $14, $15, 0, NULL, $16, $17 FROM rl, k WHERE rl.count <= $18
+RETURNING id`,
   ],
   [
     'rate-limit conditional delete of one expired bucket',

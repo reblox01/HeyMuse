@@ -142,9 +142,51 @@ export const RATE_LIMIT_UPSERT_SQL =
      END
    RETURNING count, reset_at`;
 
+/**
+ * R15: the DM-send statements. One statement for the whole send:
+ * the rate-limit upsert (RATE_LIMIT_UPSERT_SQL, embedded as a
+ * data-modifying CTE; both Postgres and SQLite support INSERT inside
+ * WITH), then the message insert, and the idempotency-key insert
+ * when a key is given. The old flow ran the upsert in one
+ * transaction and the message insert in a second (two COMMITs per
+ * send, ~74ms on local SQLite: one fsync per COMMIT). The CTE
+ * inserts the message (and the key) only when the bucket count is
+ * within the limit; the count increments on every attempt either
+ * way (same as checkRateLimit: denied attempts still increment),
+ * except when the statement itself fails: a lost idempotency race
+ * rolls the whole statement back, so the budget is not consumed for
+ * a message that was never sent. The statement returns the message
+ * id when the insert landed, and no row when the budget was
+ * exhausted; the caller then peeks the bucket for Retry-After.
+ *
+ * Params, in order. Plain send (11): the upsert's 5 (key, reset_at,
+ * now, now, reset_at), then the message's 5 (id, conversation_key,
+ * from_muse_id, body, created_at), then the limit. Idempotent send
+ * (18): the upsert's 5, then the key's 6 (key, muse_id, message_id,
+ * conversation_key, body_hash, created_at) + the limit, then the
+ * message's 5 + the limit.
+ */
+export const DM_SEND_BATCH_SQL = `WITH rl AS (
+  ${RATE_LIMIT_UPSERT_SQL}
+)
+INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+SELECT ?, ?, ?, 0, NULL, ?, ? FROM rl WHERE rl.count <= ?
+RETURNING id`;
+
+export const DM_SEND_BATCH_IDEMPOTENT_SQL = `WITH rl AS (
+  ${RATE_LIMIT_UPSERT_SQL}
+),
+k AS (
+  INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at)
+  SELECT ?, ?, ?, ?, ?, ? FROM rl WHERE rl.count <= ?
+  RETURNING key
+)
+INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+SELECT ?, ?, ?, 0, NULL, ?, ? FROM rl, k WHERE rl.count <= ?
+RETURNING id`;
+
 export const RATE_LIMIT_PEEK_SQL =
   'SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = ?';
-
 export const RATE_LIMIT_DELETE_KEY_SQL =
   'DELETE FROM rate_limit_buckets WHERE bucket_key = ? AND reset_at <= ?';
 

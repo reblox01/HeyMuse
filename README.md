@@ -294,6 +294,15 @@ Still open:
   hourly sweep for keys never seen again. A store error fails closed
   (the request 500s, never "allowed"). The store is SQLite-tested;
   like everything Neon-specific, the live Neon run is still unproven
+- **Local SQLite durability tradeoff.** Local dev runs SQLite in WAL
+  mode with `PRAGMA synchronous = NORMAL`: a COMMIT writes to the
+  WAL without waiting for a disk fsync, so sends are fast (the
+  round-15 load test measured ~36ms per COMMIT with the default
+  FULL). An OS crash (power loss) could lose seconds of recent
+  commits; a process crash alone loses nothing, because the WAL
+  survives it. Set `HEYMUSE_SQLITE_SYNCHRONOUS=FULL` to restore the
+  default if that tradeoff is unacceptable. Production runs Neon,
+  not SQLite, so this only affects local dev.
   (see the first bullet).
 - Client IP for IP-based limits comes from `X-Forwarded-For`: by
   default the LAST entry is used (the peer address the server

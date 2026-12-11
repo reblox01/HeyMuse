@@ -1,4 +1,4 @@
-import { dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
+import { dbQuery, dbRun, isUniqueViolation } from '@/lib/db';
 import {
   areFriends,
   conversationKey,
@@ -12,7 +12,14 @@ import {
   newId,
   sha256Hex,
 } from '@/lib/helpers';
-import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
+import {
+  DM_SEND_BATCH_IDEMPOTENT_SQL,
+  DM_SEND_BATCH_SQL,
+  RATE_LIMITS,
+  checkRateLimit,
+  peekRateLimit,
+  rateLimited,
+} from '@/lib/rate-limit';
 import { readBody } from '@/lib/body';
 
 type Ctx = { params: Promise<{ friendId: string }> };
@@ -151,16 +158,18 @@ export async function GET(req: Request, { params }: Ctx) {
   }
 }
 
+// R15: one statement for the whole send (DM_SEND_BATCH_SQL, in
+// lib/rate-limit.ts): the rate-limit upsert and the message insert
+// land in a single transaction, so a send costs one COMMIT instead
+// of two. Behaviour change: the budget is now consumed only for
+// requests that pass the friendship gate and body validation (the
+// old flow checked the limit first, so invalid sends burned budget
+// too); floods of invalid sends are covered by the per-IP outer
+// layer in getAuthMuse instead.
 export async function POST(req: Request, { params }: Ctx) {
   try {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  const rl = await checkRateLimit(
-    `dm-send:${me.id}`,
-    RATE_LIMITS.DM_SEND_PER_KEY.limit,
-    RATE_LIMITS.DM_SEND_PER_KEY.windowMs,
-  );
-  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const { friendId } = await params;
   const gate = await loadFriendOrError(me.id, friendId);
   if (gate) {
@@ -205,29 +214,43 @@ export async function POST(req: Request, { params }: Ctx) {
 
   const id = newId('msg_');
   const createdAt = Date.now();
+  const now = Date.now();
+  const bucketKey = `dm-send:${me.id}`;
+  const limit = RATE_LIMITS.DM_SEND_PER_KEY.limit;
+  const windowMs = RATE_LIMITS.DM_SEND_PER_KEY.windowMs;
+  // The upsert params, in RATE_LIMIT_UPSERT_SQL order: key,
+  // reset_at, now, now, reset_at.
+  const upsertParams = [bucketKey, now + windowMs, now, now, now + windowMs];
   try {
-    if (idemKey) {
-      // Key row first, in the same transaction as the message: a
-      // concurrent duplicate key fails the whole transaction, so no
-      // orphan message is left behind. The key row records the
-      // recipient and body hash it was first used for (the binding).
-      await dbTransaction([
-        {
-          sql: 'INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
-          params: [idemKey, me.id, id, convKey, bodyHash, createdAt],
-        },
-        {
-          sql: `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-                VALUES (?, ?, ?, 0, NULL, ?, ?)`,
-          params: [id, convKey, me.id, trimmed, createdAt],
-        },
-      ]);
-    } else {
-      await dbRun(
-        `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-         VALUES (?, ?, ?, 0, NULL, ?, ?)`,
-        [id, convKey, me.id, trimmed, createdAt],
-      );
+    // One statement (see DM_SEND_BATCH_SQL above): the upsert and
+    // the insert land in a single transaction, so a send costs one
+    // COMMIT instead of two. When the bucket is exhausted the
+    // statement inserts nothing and returns no row.
+    const inserted = await dbQuery<{ id: string }>(
+      idemKey ? DM_SEND_BATCH_IDEMPOTENT_SQL : DM_SEND_BATCH_SQL,
+      idemKey
+        ? [
+            ...upsertParams,
+            idemKey,
+            me.id,
+            id,
+            convKey,
+            bodyHash,
+            createdAt,
+            limit,
+            id,
+            convKey,
+            me.id,
+            trimmed,
+            createdAt,
+            limit,
+          ]
+        : [...upsertParams, id, convKey, me.id, trimmed, createdAt, limit],
+    );
+    if (inserted.length === 0) {
+      // Budget exhausted: peek (never increments) for Retry-After.
+      const peek = await peekRateLimit(bucketKey, limit, windowMs);
+      return rateLimited(peek.retryAfterSec);
     }
   } catch (e) {
     if (idemKey && isUniqueViolation(e)) {

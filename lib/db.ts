@@ -34,6 +34,20 @@ function getSqlite(): DatabaseSync {
     sqliteDb.exec('PRAGMA journal_mode = WAL');
     sqliteDb.exec('PRAGMA busy_timeout = 5000');
     sqliteDb.exec('PRAGMA foreign_keys = ON');
+    // R15: synchronous = NORMAL in WAL mode. The round-15 load test
+    // measured ~36ms per COMMIT on the home disk with the default
+    // FULL: every COMMIT waits for a disk fsync. NORMAL still writes
+    // the WAL on every COMMIT and fsyncs it on checkpoint, but the
+    // COMMIT itself does not wait for the disk, so a send costs one
+    // cheap WAL write instead of a sync. Tradeoff, stated plainly:
+    // an OS crash (power loss) could lose seconds of recent commits;
+    // a process crash alone loses nothing, because the WAL survives
+    // it. That is the documented cost of the faster sends; a
+    // deployment that cannot accept it sets
+    // HEYMUSE_SQLITE_SYNCHRONOUS=FULL.
+    sqliteDb.exec(
+      `PRAGMA synchronous = ${process.env.HEYMUSE_SQLITE_SYNCHRONOUS === 'FULL' ? 'FULL' : 'NORMAL'}`,
+    );
   }
   return sqliteDb;
 }
