@@ -212,8 +212,10 @@ paths:
       description: >-
         Issues a fresh key and invalidates the old one in the same
         transaction, deleting unused invite tokens minted under the
-        old key. The new key expires 1 year from now and is shown
-        once. The old key stops working immediately. No rate limit.
+        old key and cancelling outgoing pending friend requests
+        (deleted, no hard block; they can be re-sent). The new key
+        expires 1 year from now and is shown once. The old key stops
+        working immediately. No rate limit.
       security:
         - MuseKey: []
       responses:
@@ -502,8 +504,11 @@ paths:
         can be declined; any other id returns 404, the same as an
         unknown id. A decline is a HARD BLOCK: it writes a block row,
         so the pair can never re-request or re-friend via a spare
-        invite, in either direction (409 on any later attempt). No
-        rate limit.
+        invite, in either direction (409 on any later attempt).
+        Exception: if the pair are already friends (a stale pending
+        request beside a live friendship), decline answers 409
+        already-friends and writes no block; unfriend ends the
+        friendship. No rate limit.
       security:
         - MuseKey: []
       parameters:
@@ -532,7 +537,7 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Friend request already decided.
+          description: Friend request already decided, or already friends with this Muse (no block written).
           content:
             application/json:
               schema:

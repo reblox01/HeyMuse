@@ -1184,6 +1184,45 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
               AND EXISTS (SELECT 1 FROM friend_invitations
                           WHERE id = $2 AND used_by_muse_id = $3)`,
   ],
+  // R15 cycle 9 re-audit R15-C9-01/R15-C9-04: friend-request
+  // create insert gated on no block, no friendship, and the
+  // authenticated key still being current.
+  [
+    'R15-C9-01 create insert gates',
+    `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
+              SELECT ?, ?, ?, ?, 'pending', ?
+              WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
+              SELECT $1, $2, $3, $4, 'pending', $5
+              WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $6)
+              AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = $7 AND muse_b = $8)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $9 AND api_key_hash = $10)`,
+  ],
+  // R15 cycle 9 re-audit R15-C9-02: revoke decline gated per row
+  // on no friendship for the pair (CASE-sorted pair match).
+  [
+    'R15-C9-02 revoke decline friendship gate',
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE from_muse_id = ? AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+              WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.from_muse_id
+                                  ELSE friend_requests.to_muse_id END
+                AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.to_muse_id
+                                  ELSE friend_requests.from_muse_id END)`,
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE from_muse_id = $1 AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+              WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.from_muse_id
+                                  ELSE friend_requests.to_muse_id END
+                AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.to_muse_id
+                                  ELSE friend_requests.from_muse_id END)`,
+  ],
   // R15 cycle 9 (Claude cycle-4 F-4): rotate cancels outgoing
   // pending requests, gated on the winning key hash.
   [

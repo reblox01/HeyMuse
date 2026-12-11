@@ -454,8 +454,25 @@ export function revokeOps(museId: string): TxOp[] {
       params: [museId],
     },
     {
+      // R15 cycle 9 re-audit (R15-C9-02, Low): gated per row on
+      // no friendship existing for that pair. A stale pending
+      // row beside a live friendship (legacy data, or a
+      // create-vs-redeem race) must not become a declined row
+      // beside the friendship: the startup legacy-decline
+      // backfill would write a block for the pair and the block
+      // cleanup would silently delete the friendship at the
+      // next cold start, the F-1 harm reached through revoke.
+      // Such a row is left pending; the recipient's decline
+      // 409s already-friends and their accept resolves it.
       sql: `UPDATE friend_requests SET status = 'declined'
-            WHERE from_muse_id = ? AND status = 'pending'`,
+            WHERE from_muse_id = ? AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+              WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.from_muse_id
+                                  ELSE friend_requests.to_muse_id END
+                AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                                  THEN friend_requests.to_muse_id
+                                  ELSE friend_requests.from_muse_id END)`,
       params: [museId],
     },
   ];

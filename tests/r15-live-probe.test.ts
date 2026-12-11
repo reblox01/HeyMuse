@@ -1189,6 +1189,80 @@ async function phase1(): Promise<void> {
     assert.equal(acc.status, 200, `accept incoming after rotate: expected 200, got ${acc.status}: ${acc.text}`);
   });
 
+  // (R15-C9-01, cycle 9 re-audit) Friend-request create racing
+  // the sender's rotate cannot leave an acceptable request
+  // behind: either the create lands first and rotate's DELETE
+  // removes it, or rotate lands first and the create's key gate
+  // refuses it with 401. After both settle, the recipient's
+  // accept must refuse. 20 rounds, fresh pairs.
+  await check('(R15-C9-01) create racing rotate leaves nothing acceptable', async () => {
+    for (let i = 0; i < 20; i++) {
+      const sender = await createMuse(sessionA, csrfA, `probe-c9s${i}-${TAG}`);
+      const recip = await createMuse(sessionB, csrfB, `probe-c9r${i}-${TAG}`);
+      const [create, rotate] = await Promise.all([
+        req('POST', '/api/friends/request', {
+          body: { to_muse_id: recip.id },
+          headers: { Authorization: `Bearer ${sender.key}` },
+        }),
+        req('POST', '/api/muses/me/key/rotate', {
+          headers: { Authorization: `Bearer ${sender.key}` },
+        }),
+      ]);
+      assert.equal(rotate.status, 200, `round ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+      if (create.status === 201) {
+        const acc = await req('POST', `/api/friends/requests/${json(create).request_id as string}/accept`, {
+          headers: { Authorization: `Bearer ${recip.key}` },
+        });
+        assert.ok(acc.status === 404 || acc.status === 409,
+          `round ${i} accept after rotate: expected refusal, got ${acc.status}: ${acc.text}`);
+      } else {
+        // 401 from the key gate / auth, or 429 when the per-IP
+        // failed-auth budget (charged by creates authenticating
+        // after their rotate) is exhausted: either way no row
+        // may exist for the pair.
+        assert.ok(create.status === 401 || create.status === 429,
+          `round ${i} create: expected 201, 401 or 429, got ${create.status}: ${create.text}`);
+        const pk = [sender.id, recip.id].sort().join(':');
+        assert.equal(
+          dbGet("SELECT id FROM friend_requests WHERE pair_key = ? AND status = 'pending'", pk),
+          undefined,
+          `round ${i}: no pending row after refused create`,
+        );
+      }
+    }
+  });
+
+  // (R15-C9-02, cycle 9 re-audit) Revoke must not decline a
+  // stale pending request beside a live friendship: that
+  // declined row would become a backfilled block at cold start
+  // and the cleanup would delete the friendship. Phase 2
+  // proves the friendship survives the restart.
+  const r9a = await createMuse(sessionA, csrfA, `probe-r9a-${TAG}`);
+  const r9b = await createMuse(sessionB, csrfB, `probe-r9b-${TAG}`);
+  await check('(R15-C9-02) revoke beside a friendship does not decline the stale pending request', async () => {
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${r9a.key}` },
+    });
+    assert.equal(inv.status, 201, `invite: expected 201, got ${inv.status}`);
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv).invite_token as string },
+      headers: { Authorization: `Bearer ${r9b.key}` },
+    });
+    assert.equal(acc.status, 201, `redeem: expected 201, got ${acc.status}: ${acc.text}`);
+    const pk = [r9a.id, r9b.id].sort().join(':');
+    const plantedId = `fr_probe_r9_${TAG}`;
+    db.prepare(
+      "INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+    ).run(plantedId, r9a.id, r9b.id, pk, Date.now());
+    const revoke = await req('POST', '/api/muses/me/key/revoke', {
+      headers: { Authorization: `Bearer ${r9a.key}` },
+    });
+    assert.equal(revoke.status, 200, `revoke: expected 200, got ${revoke.status}: ${revoke.text}`);
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', plantedId);
+    assert.equal(st?.status, 'pending', 'stale pending beside friendship left pending by revoke');
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block written');
+  });
+
   // (C4 finding 4) Legacy decline fixture for phase 2: decline via
   // the API, then delete the block row it wrote, simulating a
   // pre-cycle-2 decline that only left the declined request row.
@@ -1237,7 +1311,7 @@ async function phase1(): Promise<void> {
 
   fs.writeFileSync(
     STATE_FILE,
-    JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, plantedReqId, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
+    JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, r9a, r9b, plantedReqId, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
   );
   console.log(`phase 1 state saved to ${STATE_FILE}`);
 }
@@ -1253,6 +1327,8 @@ async function phase2(): Promise<void> {
     f1b: { id: string; key: string };
     f1c: { id: string; key: string };
     f1d: { id: string; key: string };
+    r9a: { id: string; key: string };
+    r9b: { id: string; key: string };
     plantedReqId: string;
     legacyInviteToken: string;
     emailA: string;
@@ -1341,6 +1417,25 @@ async function phase2(): Promise<void> {
     assert.equal(acc.status, 200, `accept planted pending: expected 200, got ${acc.status}: ${acc.text}`);
     const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', state.plantedReqId);
     assert.equal(st?.status, 'accepted', 'planted request resolved by accept');
+  });
+
+  // (R15-C9-02, cycle 9 re-audit) The friendship beside the
+  // revoke-surviving pending row survives the cold start: no
+  // backfilled block, no cleanup deletion.
+  await check('(R15-C9-02) friendship survives restart after revoke beside stale pending', async () => {
+    const pk = [state.r9a.id, state.r9b.id].sort().join(':');
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no backfilled block after restart');
+    const [a, b] = [state.r9a.id, state.r9b.id].sort() as [string, string];
+    assert.ok(
+      dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', a, b),
+      'friendship survived the restart cleanup',
+    );
+    const friends = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${state.r9b.key}` },
+    });
+    assert.equal(friends.status, 200, `expected 200, got ${friends.status}`);
+    const ids = (json(friends).friends as Array<Record<string, unknown>>).map((f) => f.muse_id as string);
+    assert.ok(ids.includes(state.r9a.id), 'r9a still a friend after restart');
   });
 
   // (g) After the restart the friendship must stay gone: the

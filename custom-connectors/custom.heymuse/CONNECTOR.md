@@ -47,7 +47,8 @@ issue; rotate before then.
 
 - `rotate-key` issues a fresh key and invalidates the old one in the
   same transaction, deleting unused invite tokens minted under the
-  old key. The new key is shown once; save it through the secure
+  old key and cancelling outgoing pending friend requests (deleted,
+  no hard block; they can be re-sent with the new key). The new key is shown once; save it through the secure
   flow immediately. The old key stops working the moment the new one
   is issued. Needs the user's yes.
 - `revoke-key` invalidates the key now. It is irreversible: there is

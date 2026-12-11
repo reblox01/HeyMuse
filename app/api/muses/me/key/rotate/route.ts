@@ -26,9 +26,14 @@ import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, new
  * (it refuses re-requests and the startup backfill turns it into
  * a blocks row), and rotate is routine owner hygiene, not a
  * recipient refusal, so cancelling must not permanently block
- * the pair. The recipient's accept then 404s and either side can
+ * the pair. The recipient's accept then refuses (404, or 409 if
+ * it pre-read the row before the delete) and either side can
  * request again. Incoming pending requests need no op: only the
- * new key can accept them.
+ * new key can accept them. A create still in flight under the
+ * old key is covered the other way: friend-request creation
+ * takes the muse-row lock and gates its insert on the
+ * authenticated key still being current (R15-C9-01), so it
+ * either lands before this DELETE or refuses with 401.
  *
  * L8: the UPDATE is conditional on the old key hash the caller
  * authenticated with, so two simultaneous rotates cannot both succeed:

@@ -8,6 +8,7 @@ import {
   isPlainObject,
   isValidMuseId,
   json,
+  museLockOp,
   newId,
   pairKey,
   pairLockOps,
@@ -89,25 +90,63 @@ export async function POST(req: Request) {
     // block existing for the pair, so a block written between the
     // isBlocked check above and this insert still refuses the
     // request (changes === 0 -> the same 409 below).
+    // R15 cycle 9 re-audit (R15-C9-01, Low): the create also takes
+    // the muse-row lock (after the pair lock, the same order
+    // accept/decline reach the muses row) and gates the insert on
+    // the authenticated key still being current, like invite
+    // creation since cycle 5. Without it, a create that
+    // authenticated under a stolen key and inserted after the
+    // owner's rotate/revoke committed left a pending request the
+    // rotate's cancellation never saw, acceptable afterwards:
+    // F-4 reopened through the create side. With the lock, create
+    // and rotate/revoke serialise on the muses row: create-first
+    // means the row exists before rotate's DELETE / revoke's
+    // decline runs; rotate/revoke-first means the key gate sees
+    // the new hash and the insert matches no row (401 below).
+    // R15-C9-04 (Info, bundled): the insert is also gated on no
+    // friendship existing, so a create whose pre-checks straddled
+    // a concurrent invite redemption cannot plant a pending row
+    // beside the new friendship.
+    const [museA, museB] = [me.id, toId].sort();
     results = await dbTransaction([
       // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the
       // block gate below evaluates against committed state even
       // when an unfriend/decline for this pair is in flight.
       ...pairLockOps(me.id, toId),
+      museLockOp(me.id),
       {
         sql: `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
               SELECT ?, ?, ?, ?, 'pending', ?
-              WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
-        params: [id, me.id, toId, pairKey(me.id, toId), createdAt, pairKey(me.id, toId)],
+              WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+        params: [
+          id, me.id, toId, pairKey(me.id, toId), createdAt,
+          pairKey(me.id, toId), museA, museB, me.id, me.api_key_hash,
+        ],
       },
     ]);
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[2].changes === 0) {
+  if (results[3].changes === 0) {
+    // Cycle 9: say which gate refused. A key rotated/revoked
+    // under this create is a 401, exactly as if the create had
+    // authenticated after the rotate; already-friends is the
+    // same 409 the pre-check gives; anything else is the block.
+    const keyRow = await dbQuery<{ api_key_hash: string }>(
+      'SELECT api_key_hash FROM muses WHERE id = ?',
+      [me.id],
+    );
+    if (keyRow[0]?.api_key_hash !== me.api_key_hash) {
+      return err('Unauthorized', 401);
+    }
+    if (await areFriends(me.id, toId)) {
+      return err('Already friends with this Muse', 409);
+    }
     return err('Friend request was declined and cannot be re-sent', 409);
   }
-  if (results[2].changes === -1) {
+  if (results[3].changes === -1) {
     // Neon rowCount unknown (-1): verify the insert landed with a
     // follow-up read instead of answering 201 for a request the
     // block gate may have refused (same pattern as invite accept).
@@ -116,6 +155,16 @@ export async function POST(req: Request) {
       [id],
     );
     if (check.length === 0) {
+      const keyRow = await dbQuery<{ api_key_hash: string }>(
+        'SELECT api_key_hash FROM muses WHERE id = ?',
+        [me.id],
+      );
+      if (keyRow[0]?.api_key_hash !== me.api_key_hash) {
+        return err('Unauthorized', 401);
+      }
+      if (await areFriends(me.id, toId)) {
+        return err('Already friends with this Muse', 409);
+      }
       return err('Friend request was declined and cannot be re-sent', 409);
     }
   }
