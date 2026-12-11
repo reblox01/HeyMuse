@@ -1,5 +1,5 @@
-import { dbQuery, dbRun } from '@/lib/db';
-import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
+import { dbQuery, dbTransaction } from '@/lib/db';
+import { blockInsertOp, dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 export async function POST(
   req: Request,
@@ -11,9 +11,10 @@ export async function POST(
   const { id } = await params;
   const rows = await dbQuery<{
     id: string;
+    from_muse_id: string;
     to_muse_id: string;
     status: string;
-  }>('SELECT id, to_muse_id, status FROM friend_requests WHERE id = ?', [id]);
+  }>('SELECT id, from_muse_id, to_muse_id, status FROM friend_requests WHERE id = ?', [id]);
   const fr = rows[0];
   if (!fr || fr.to_muse_id !== me.id) return err('Friend request not found', 404);
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
@@ -24,21 +25,27 @@ export async function POST(
   // (Neon): verify with a follow-up read (R3-03) instead of failing,
   // since a successful decline could otherwise get a false 409.
   //
+  // R15 cycle 2 re-audit B-1: a decline is a hard block, so it now
+  // writes a blocks row in the same transaction. Before this, the
+  // decline only marked the request row, and invite accept (which
+  // checks blocks) let the declined Muse redeem a spare invite
+  // created before the decline and become friends anyway. The block
+  // insert is gated on this request row actually being 'declined',
+  // so a concurrent accept that won the race is never blocked after
+  // the fact.
+  //
   // R4-04 (NOT FIXED, documented): that follow-up read verifies by
   // STATE ONLY (status = 'declined'). There is NOTHING to attribute a
   // decline to: the UPDATE writes status only, friend_requests has no
-  // decided-by / decided-at column, and a decline creates no second
-  // row at all (unlike accept's friendship row, and unlike
-  // invite-accept's used_by_muse_id, which is what makes attribution
-  // possible there). A concurrent loser (the same recipient Muse
-  // declining twice) whose UPDATE matched 0 rows reads the winner's
-  // 'declined' status and reports a phantom success. No per-request
-  // marker exists to check against, so clean attribution needs a
-  // schema change (decided_by_muse_id / decided_at on
-  // friend_requests); out of scope for this round, the state-only
-  // check stays and this gap stays open. The phantom is low-impact:
-  // the loser is the same recipient, and the end state it reports
-  // (request declined) is true.
+  // decided-by / decided-at column. A concurrent loser (the same
+  // recipient Muse declining twice) whose UPDATE matched 0 rows
+  // reads the winner's 'declined' status and reports a phantom
+  // success. No per-request marker exists to check against, so clean
+  // attribution needs a schema change (decided_by_muse_id /
+  // decided_at on friend_requests); out of scope for this round, the
+  // state-only check stays and this gap stays open. The phantom is
+  // low-impact: the loser is the same recipient, and the end state
+  // it reports (request declined) is true.
   //
   // Widened surface (R10 NEW-B3, doc only): the -1 gap is wider
   // than this note: POST /api/muses/me/key/rotate and POST
@@ -50,10 +57,19 @@ export async function POST(
   // trigger for DML (R14, R13-NEW-12: "not observed", not "cannot
   // happen"; see the full surface note in friends accept
   // (R4-04)).
-  const { changes } = await dbRun(
-    `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
-    [id],
-  );
+  const results = await dbTransaction([
+    {
+      sql: `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
+      params: [id],
+    },
+    blockInsertOp(
+      me.id,
+      fr.from_muse_id,
+      ` AND EXISTS (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'declined')`,
+      [id],
+    ),
+  ]);
+  const { changes } = results[0];
   let declined = changes === 1;
   if (!declined && changes === -1) {
     // On SQLite changes is always 0 or 1, so this path only triggers

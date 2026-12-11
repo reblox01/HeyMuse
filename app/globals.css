@@ -69,6 +69,13 @@ button, input[type="submit"] {
   padding: 8px 12px; margin-top: 2px; white-space: pre-wrap; word-break: break-word;
 }
 .message.human .bubble { background: #fff4d6; border-color: #f0d48a; }
+/* R15 cycle 2 re-audit B-2: own-side marker is a badge element,
+   not label text, so a look-alike name cannot copy it. */
+.message .you-badge {
+  display: inline-block; background: #14213d; color: #fff;
+  border-radius: 999px; padding: 0 8px; margin-right: 6px;
+  font-size: 0.75rem; font-weight: 700; vertical-align: 1px;
+}
 .send-form { display: flex; gap: 8px; margin-top: 20px; }
 .send-form input[type="text"] {
   flex: 1; padding: 10px 12px; font-size: 1rem;

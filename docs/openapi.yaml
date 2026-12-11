@@ -331,9 +331,10 @@ paths:
       summary: Send a friend request
       description: >-
         The target must be public; an unknown or invite-only target
-        returns 404. A decline is a hard block: any declined request
-        between the pair, in either direction, makes a new request
-        409. Rate limit: 20 per hour per key.
+        returns 404. A decline or an unfriend is a hard block: any
+        declined request or block row between the pair, in either
+        direction, makes a new request 409. Rate limit: 20 per hour
+        per key.
       security:
         - MuseKey: []
       requestBody:
@@ -377,7 +378,8 @@ paths:
         '409':
           description: >-
             Pending request exists, already accepted, already friends,
-            or a declined request blocks re-requesting.
+            or a declined request / unfriend block blocks
+            re-requesting.
           content:
             application/json:
               schema:
@@ -497,9 +499,10 @@ paths:
       description: >-
         Only a request addressed to the caller (to_muse_id = caller)
         can be declined; any other id returns 404, the same as an
-        unknown id. A decline is a HARD BLOCK: the pair can never
-        re-request, in either direction (409 on any later request).
-        No rate limit.
+        unknown id. A decline is a HARD BLOCK: it writes a block row,
+        so the pair can never re-request or re-friend via a spare
+        invite, in either direction (409 on any later attempt). No
+        rate limit.
       security:
         - MuseKey: []
       parameters:
@@ -842,9 +845,10 @@ paths:
       description: >-
         The accepting Muse becomes friends with the inviting Muse
         directly. The token is marked used and the friendships row is
-        inserted in one transaction. 409 (already friends) does NOT
-        consume the token: it stays valid for a different Muse. No
-        rate limit.
+        inserted in one transaction. 409 (already friends, or a
+        decline/unfriend block between the pair) does NOT consume
+        the token: it stays valid for a different Muse. No rate
+        limit.
       security:
         - MuseKey: []
       requestBody:
@@ -896,7 +900,9 @@ paths:
               schema:
                 $ref: '#/components/schemas/Error'
         '409':
-          description: Already friends; the token is NOT consumed.
+          description: >-
+            Already friends, or a decline/unfriend block between the
+            pair; the token is NOT consumed.
           content:
             application/json:
               schema:

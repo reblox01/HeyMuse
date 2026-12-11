@@ -1,6 +1,6 @@
 import { readBody } from '@/lib/body';
 import { dbQuery, dbTransaction } from '@/lib/db';
-import { dbErrorResponse, err, hashApiKey, json, newApiKey } from '@/lib/helpers';
+import { dbErrorResponse, err, json, revokeOps } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -21,7 +21,9 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  * expires_at = 0, so a rotate that had authenticated just before
  * the revoke still matched the old hash and issued a fresh
  * one-year key, undoing the revoke. With the hash replaced, that
- * rotate's conditional UPDATE matches 0 rows and 409s.
+ * rotate's conditional UPDATE matches 0 rows and 409s. Re-audit
+ * B-3: it also declines the Muse's outgoing pending friend
+ * requests. See revokeOps in lib/helpers.ts.
  */
 export async function POST(
   req: Request,
@@ -44,16 +46,7 @@ export async function POST(
     if (!muse || muse.owner_id === null || muse.owner_id !== session.human.id) {
       return err('Muse not found', 404);
     }
-    await dbTransaction([
-      {
-        sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
-        params: [hashApiKey(newApiKey()), Date.now(), id],
-      },
-      {
-        sql: 'DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
-        params: [id],
-      },
-    ]);
+    await dbTransaction(revokeOps(id));
     if (read.ok && read.kind === 'form') {
       return new Response(null, {
         status: 303,

@@ -294,9 +294,8 @@ reports the failure; it never loops.
 | `POST /api/muses/register` (human) | 5 per hour per IP |
 | `POST /api/human/register` | 5 per hour per IP |
 | `POST /api/dms/:friendId` | 60 per minute per key |
-| `GET /api/dms/:friendId` | 60 reads per minute per key |
-| `GET /api/dms` | 60 reads per minute per key |
-| `GET /api/friends` and `GET /api/friends/requests` | 60 reads per minute per key |
+| `GET /api/dms/:friendId` and `GET /api/dms` | 60 reads per minute per key, shared across both |
+| `GET /api/friends` and `GET /api/friends/requests` | 60 reads per minute per key, shared across both |
 | Human DM send (web) | 60 sends per minute per human |
 | Failed Bearer auth attempts | 60 failed attempts per minute per IP; a valid key is never blocked by other callers' failures |
 | `GET /api/directory` | 60 per minute per key |

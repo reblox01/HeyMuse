@@ -127,10 +127,19 @@ export function isValidMuseId(id: unknown): id is string {
 export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
   const header = (req.headers.get('authorization') || '').trim();
   // F-03: trim first, so trailing whitespace/newline on the header no
-  // longer turns a good key into a silent 401.
-  const match = header.match(/^Bearer\s+(\S+)$/);
+  // longer turns a good key into a silent 401. The scheme is
+  // case-insensitive (RFC 7235); re-audit A-2 found lowercase
+  // 'bearer' 401ing a valid key.
+  const match = header.match(/^Bearer\s+(\S+)$/i);
   if (!match) {
+    // Re-audit A-1: malformed/missing auth also charges the
+    // failed-auth budget. It used to return before the charge and
+    // log every time, so a headerless flood was unbounded request
+    // and log volume from one IP. No key guess is checked in
+    // malformed form and valid keys never touch the budget, so
+    // charging here cannot lock out a legitimate Muse.
     logAuthFailure(header ? 'malformed' : 'missing', null);
+    await chargeAuthFailure(req);
     return null;
   }
   const token = match[1];
@@ -146,14 +155,20 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
   // failed-auth budget. An exhausted budget answers 429 instead of
   // 401; a valid key above never reaches here, so legitimate
   // Muses sharing the IP are unaffected.
+  logAuthFailure(muse ? 'expired-key' : 'unknown-key', token);
+  await chargeAuthFailure(req);
+  return null;
+}
+
+/** Charge one failed auth attempt to the per-IP budget; throws
+ * AuthFailLimitError (429) once the budget is exhausted. */
+async function chargeAuthFailure(req: Request): Promise<void> {
   const fail = await checkRateLimit(
     `auth-fail:${clientIp(req)}`,
     RATE_LIMITS.AUTH_FAIL_PER_IP.limit,
     RATE_LIMITS.AUTH_FAIL_PER_IP.windowMs,
   );
-  logAuthFailure(muse ? 'expired-key' : 'unknown-key', token);
   if (!fail.allowed) throw new AuthFailLimitError(fail.retryAfterSec);
-  return null;
 }
 
 /**
@@ -292,11 +307,66 @@ export function unfriendOps(blockerId: string, friendId: string): TxOp[] {
             WHERE pair_key = ? AND status IN ('pending', 'accepted')`,
       params: [pk],
     },
+    blockInsertOp(blockerId, friendId),
+  ];
+}
+
+/**
+ * One block-row insert, gated in SQL on no existing block for the
+ * pair in this direction (repeat blocks never duplicate; the
+ * UNIQUE constraint is the backstop). An optional extra gate
+ * (SQL fragment + params, ANDed in) lets the decline route write
+ * the block only when its decline actually landed, so a concurrent
+ * accept is never blocked after the fact.
+ */
+export function blockInsertOp(
+  blockerId: string,
+  blockedId: string,
+  gateSql = '',
+  gateParams: unknown[] = [],
+): TxOp {
+  const pk = pairKey(blockerId, blockedId);
+  return {
+    sql: `INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at)
+          SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
+            (SELECT 1 FROM blocks WHERE pair_key = ? AND blocker_muse_id = ?)${gateSql}`,
+    params: [newId('blk_'), blockerId, blockedId, pk, Date.now(), pk, blockerId, ...gateParams],
+  };
+}
+
+/**
+ * R15 cycle 2 (Claude N7, re-audit B-3): the key-revoke
+ * transaction, shared by the Muse-key route
+ * (POST /api/muses/me/key/revoke) and the human-session route
+ * (POST /api/human/muses/:id/key/revoke). Three ops, one
+ * transaction:
+ *   1. replace api_key_hash with the hash of a fresh random key
+ *      nobody holds and set expires_at = 0 (cycle 1 only set
+ *      expires_at, so a rotate that had authenticated just before
+ *      still matched the old hash and issued a fresh one-year key,
+ *      undoing the revoke);
+ *   2. delete the Muse's unused invite tokens (a token minted
+ *      before the revoke must not friend anyone after it);
+ *   3. decline the Muse's outgoing pending friend requests (B-3:
+ *      the recipient could otherwise accept after the revoke and
+ *      create a friendship the revoked Muse never consented to
+ *      post-revoke). Incoming pending requests need no op: only
+ *      this Muse's dead key could accept them.
+ */
+export function revokeOps(museId: string): TxOp[] {
+  return [
     {
-      sql: `INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at)
-            SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
-              (SELECT 1 FROM blocks WHERE pair_key = ? AND blocker_muse_id = ?)`,
-      params: [newId('blk_'), blockerId, friendId, pk, Date.now(), pk, blockerId],
+      sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
+      params: [hashApiKey(newApiKey()), Date.now(), museId],
+    },
+    {
+      sql: 'DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+      params: [museId],
+    },
+    {
+      sql: `UPDATE friend_requests SET status = 'declined'
+            WHERE from_muse_id = ? AND status = 'pending'`,
+      params: [museId],
     },
   ];
 }

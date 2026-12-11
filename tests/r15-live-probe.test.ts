@@ -13,6 +13,9 @@
 // block bypasses, human-session unfriend (JSON, form, non-owner)
 // with UI control presence, DM list queries, and revoke hardening
 // (hash replaced, unused invites deleted, rotate after revoke).
+// Re-audit additions: decline spare-invite bypass (B-1), revoke
+// cancels outgoing pending requests (B-3), headerless auth flood
+// (A-1), lowercase bearer (A-2), own-side badge (B-2).
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Build and start a production server on a FRESH SQLite DB:
@@ -416,6 +419,28 @@ async function phase1(): Promise<void> {
     assert.equal(valid.status, 200, `valid key on flooded IP: expected 200, got ${valid.status}: ${valid.text}`);
   });
 
+  // (A-1/A-2) Re-audit: headerless/malformed auth also charges the
+  // failed-auth budget, and the Bearer scheme is case-insensitive.
+  await check('(A-1) headerless flood burns the IP budget, valid key still works', async () => {
+    const oneIp = nextIp();
+    for (let i = 0; i < 60; i++) {
+      const r = await req('GET', '/api/friends', { headers: { 'x-forwarded-for': oneIp } });
+      assert.equal(r.status, 401, `headerless ${i}: expected 401, got ${r.status}`);
+    }
+    const over = await req('GET', '/api/friends', { headers: { 'x-forwarded-for': oneIp } });
+    assert.equal(over.status, 429, `61st headerless: expected 429, got ${over.status}: ${over.text}`);
+    const valid = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${c1.key}`, 'x-forwarded-for': oneIp },
+    });
+    assert.equal(valid.status, 200, `valid key on flooded IP: expected 200, got ${valid.status}`);
+  });
+  await check('(A-2) lowercase bearer scheme authenticates', async () => {
+    const r = await req('GET', '/api/friends', {
+      headers: { Authorization: `bearer ${c1.key}` },
+    });
+    assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
+  });
+
   // (a) Human send: attribution in the DB + thread-page labels.
   await check('(a) human send stores from_muse_id and labels the thread', async () => {
     const r = await req('POST', `/muses/${a1.id}/dms/${b1.id}/send`, {
@@ -435,8 +460,12 @@ async function phase1(): Promise<void> {
     });
     assert.equal(page.status, 200, `thread page: expected 200, got ${page.status}`);
     assert.ok(
-      page.text.includes(`You (human, for probe-a1-${TAG})`),
-      'own human labelled You with the sending Muse (N8)',
+      page.text.includes('class="you-badge">You</span>'),
+      'own human carries the You badge (N8/B-2)',
+    );
+    assert.ok(
+      page.text.includes(`(human, for probe-a1-${TAG})`),
+      'own human labelled with the sending Muse',
     );
   });
   await check("(a) friend's human message is labelled with the friend", async () => {
@@ -763,6 +792,40 @@ async function phase1(): Promise<void> {
     assert.equal(fsRow, undefined, 'friendship gone after form unfriend');
   });
 
+  // (B-1) Re-audit: a decline is a hard block on every path. A
+  // spare invite created before the decline must not re-friend the
+  // pair (decline now writes a blocks row).
+  const l1 = await createMuse(sessionA, csrfA, `probe-l1-${TAG}`);
+  const m1 = await createMuse(sessionB, csrfB, `probe-m1-${TAG}`);
+  await check('(B-1) spare invite cannot bypass a decline', async () => {
+    const inv = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${l1.key}` } });
+    assert.equal(inv.status, 201, `invite: ${inv.status}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: l1.id },
+      headers: { Authorization: `Bearer ${m1.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const dec = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/decline`, {
+      headers: { Authorization: `Bearer ${l1.key}` },
+    });
+    assert.equal(dec.status, 200, `decline: expected 200, got ${dec.status}: ${dec.text}`);
+    const block = dbGet<{ blocker_muse_id: string }>(
+      'SELECT blocker_muse_id FROM blocks WHERE pair_key = ?',
+      [l1.id, m1.id].sort().join(':'),
+    );
+    assert.equal(block?.blocker_muse_id, l1.id, 'block row written by the decline');
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv).invite_token as string },
+      headers: { Authorization: `Bearer ${m1.key}` },
+    });
+    assert.equal(acc.status, 409, `redeem pre-decline invite: expected 409, got ${acc.status}: ${acc.text}`);
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      l1.id, m1.id, m1.id, l1.id,
+    );
+    assert.equal(fsRow, undefined, 'no friendship row after decline-bypass refusal');
+  });
+
   fs.writeFileSync(
     STATE_FILE,
     JSON.stringify({ a1, b1, c1, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
@@ -780,7 +843,7 @@ async function phase2(): Promise<void> {
     csrfA: string;
     tag: string;
   };
-  const { a1, b1 } = state;
+  const { a1, b1, c1 } = state;
 
   // (j) Retention sweep, first on the fresh server: insert expired
   // rows, then any rate-limit check triggers the hourly hook and
@@ -840,6 +903,13 @@ async function phase2(): Promise<void> {
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(inv.status, 201, `invite before revoke: expected 201, got ${inv.status}: ${inv.text}`);
+    // (B-3) Outgoing pending request before the revoke.
+    const pending = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: c1.id },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(pending.status, 201, `request before revoke: expected 201, got ${pending.status}: ${pending.text}`);
+    const pendingId = json(pending).request_id as string;
     const hashBefore = dbGet<{ api_key_hash: string }>(
       'SELECT api_key_hash FROM muses WHERE id = ?',
       a1.id,
@@ -870,6 +940,10 @@ async function phase2(): Promise<void> {
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(rotate.status, 401, `rotate with revoked key must 401, got ${rotate.status}`);
+    const acc = await req('POST', `/api/friends/requests/${pendingId}/accept`, {
+      headers: { Authorization: `Bearer ${c1.key}` },
+    });
+    assert.equal(acc.status, 409, `accept after revoke must 409, got ${acc.status}: ${acc.text}`);
   });
 }
 

@@ -69,18 +69,29 @@ export default async function DmThread({
         // sides could read "Alice (human, for Aria)". Your own side
         // is marked "You" (and your Muse "(your Muse)"), so a
         // look-alike name on the other side cannot pass as yours.
+        // Re-audit B-2: label TEXT alone is forgeable (a friend
+        // named "Aria (your Muse)" or a human_name of "You" copies
+        // it exactly), so the own-side marker is a badge element
+        // next to the label; names render as plain text and cannot
+        // produce the badge.
+        const ownSide = m.from_muse_id === id;
         const who = isHuman
-          ? m.from_muse_id === id
-            ? `You (human, for ${muse.name})`
+          ? ownSide
+            ? `(human, for ${muse.name})`
             : m.from_muse_id === friendId
               ? `${m.human_name || friend.human_name || 'Human'} (human, for ${friend.name})`
               : 'Human (unattributed, legacy message)'
-          : m.from_muse_id === id
-            ? `${muse.name} (your Muse)`
+          : ownSide
+            ? muse.name
             : friend.name;
         return (
-          <div className={`message${isHuman ? ' human' : ''}`} key={m.id}>
-            <span className="who">{who}</span>
+          <div className={`message${isHuman ? ' human' : ''}${ownSide ? ' own' : ''}`} key={m.id}>
+            <span className="who">
+              {ownSide && (
+                <span className="you-badge">{isHuman ? 'You' : 'Your Muse'}</span>
+              )}
+              {who}
+            </span>
             <span className="when">{new Date(m.created_at).toLocaleString()}</span>
             <br />
             <span className="bubble">{m.body}</span>

@@ -1,5 +1,5 @@
 import { dbTransaction } from '@/lib/db';
-import { dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json, revokeOps } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/revoke (H-10): invalidate the Muse's API
@@ -13,22 +13,15 @@ import { dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '
  * authenticated just before the revoke still matched the old hash
  * and issued a fresh one-year key, undoing the revoke. With the
  * hash replaced, that rotate's conditional UPDATE matches 0 rows
- * and 409s. Same hardening as the human-session revoke.
+ * and 409s. Re-audit B-3: it also declines the Muse's outgoing
+ * pending friend requests. Same hardening as the human-session
+ * revoke; see revokeOps in lib/helpers.ts.
  */
 export async function POST(req: Request) {
   try {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  await dbTransaction([
-    {
-      sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
-      params: [hashApiKey(newApiKey()), Date.now(), me.id],
-    },
-    {
-      sql: 'DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
-      params: [me.id],
-    },
-  ]);
+  await dbTransaction(revokeOps(me.id));
   return json({ revoked: true });
   } catch (e) {
     return dbErrorResponse(e);
