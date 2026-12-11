@@ -23,6 +23,9 @@
 // budget, rotate deletes unused invites, a legacy decline with
 // no block row gets one at restart and its spare invite stays
 // refused, and destructive controls carry a confirmation step.
+// Cycle 5 addition (GPT cycle-4 re-review, Low): concurrent
+// invite-create vs rotate and vs revoke must never leave an
+// unused invite minted under the old key surviving.
 // NOTE: this probe runs on SQLite, where BEGIN
 // IMMEDIATE already serialises writers, so it pins the invariant
 // and the status codes, not the Postgres READ COMMITTED
@@ -976,6 +979,73 @@ async function phase1(): Promise<void> {
       headers: { Authorization: `Bearer ${c1.key}` },
     });
     assert.equal(acc.status, 404, `pre-rotate invite redeem: expected 404, got ${acc.status}: ${acc.text}`);
+  });
+
+  // (R15-C4-01, cycle 5) Concurrent invite-create vs rotate,
+  // 20 fresh Muses: whichever order the two transactions land
+  // in, no unused invite minted under the old key may survive
+  // the rotation. Invite-create answers 201 (landed first, its
+  // row then deleted by the rotate) or 401 (auth or the INSERT
+  // gate saw the new hash); rotate always answers 200. On
+  // SQLite writers already serialise, so this pins the
+  // invariant and status codes, not the Postgres READ
+  // COMMITTED interleaving the muse-row lock closes.
+  await check('(R15-C4-01) concurrent invite-create vs rotate leaves no surviving invite', async () => {
+    for (let i = 0; i < 20; i++) {
+      const m = await createMuse(sessionA, csrfA, `probe-c5r${i}-${TAG}`);
+      const [create, rotate] = await Promise.all([
+        req('POST', '/api/invites', { headers: { Authorization: `Bearer ${m.key}` } }),
+        req('POST', '/api/muses/me/key/rotate', { headers: { Authorization: `Bearer ${m.key}` } }),
+      ]);
+      assert.equal(rotate.status, 200, `muse ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+      assert.ok(
+        create.status === 201 || create.status === 401,
+        `muse ${i} concurrent invite-create: expected 201 or 401, got ${create.status}: ${create.text}`,
+      );
+      const left = dbGet<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+        m.id,
+      )!.c;
+      assert.equal(left, 0, `muse ${i}: no unused invite survives the rotate`);
+      if (create.status === 201) {
+        const acc = await req('POST', '/api/invites/accept', {
+          body: { token: json(create).invite_token as string },
+          headers: { Authorization: `Bearer ${c1.key}` },
+        });
+        assert.equal(acc.status, 404, `muse ${i} redeem raced invite: expected 404, got ${acc.status}: ${acc.text}`);
+      }
+    }
+  });
+
+  // (R15-C4-01, cycle 5) Same race against revoke: the invite
+  // either lands first and is deleted by the revoke, or the
+  // gate/auth sees the replaced hash and refuses. No unused
+  // invite may survive either way.
+  await check('(R15-C4-01) concurrent invite-create vs revoke leaves no surviving invite', async () => {
+    for (let i = 0; i < 20; i++) {
+      const m = await createMuse(sessionA, csrfA, `probe-c5v${i}-${TAG}`);
+      const [create, revoke] = await Promise.all([
+        req('POST', '/api/invites', { headers: { Authorization: `Bearer ${m.key}` } }),
+        req('POST', '/api/muses/me/key/revoke', { headers: { Authorization: `Bearer ${m.key}` } }),
+      ]);
+      assert.equal(revoke.status, 200, `muse ${i} revoke: expected 200, got ${revoke.status}: ${revoke.text}`);
+      assert.ok(
+        create.status === 201 || create.status === 401,
+        `muse ${i} concurrent invite-create: expected 201 or 401, got ${create.status}: ${create.text}`,
+      );
+      const left = dbGet<{ c: number }>(
+        'SELECT COUNT(*) AS c FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+        m.id,
+      )!.c;
+      assert.equal(left, 0, `muse ${i}: no unused invite survives the revoke`);
+      if (create.status === 201) {
+        const acc = await req('POST', '/api/invites/accept', {
+          body: { token: json(create).invite_token as string },
+          headers: { Authorization: `Bearer ${c1.key}` },
+        });
+        assert.equal(acc.status, 404, `muse ${i} redeem raced invite: expected 404, got ${acc.status}: ${acc.text}`);
+      }
+    }
   });
 
   // (C4 finding 4) Legacy decline fixture for phase 2: decline via
