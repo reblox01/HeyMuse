@@ -199,14 +199,17 @@ async function main(): Promise<void> {
   // finally block restores from the verified backup and never
   // deletes the original without one.
   let backupVerified = false;
-  // Checksums of the verified backup files, recorded at backup
-  // time (null = the file was absent). Restore verifies every
-  // restored file against these, not just the main database:
+  // Checksums of the original files, recorded before the
+  // backup copy is made (null = the file was absent). The
+  // backup is verified against these, and restore verifies
+  // both the backup (before copying it into place) and every
+  // restored file against them, not just the main database:
   // a torn or tampered WAL/SHM copy must not pass as a
   // successful restore and get the verified backup deleted
-  // (GPT cycle-7 Low). Recording them at backup time, rather
-  // than re-reading the backup at restore time, also catches
-  // the backup itself being modified mid-run.
+  // (GPT cycle-7 Low). Recording from the originals before
+  // copying, rather than re-reading the backup afterwards,
+  // leaves no window where a modified backup sidecar is
+  // recorded as the expected value (re-audit R15-C8-01).
   let backupChecksums: Record<string, string | null> | null = null;
   let restored = false;
   // Restore the original database byte-exact from the verified
@@ -232,6 +235,36 @@ async function main(): Promise<void> {
     if (restored) return true;
     try {
       if (hadOriginal && backupVerified) {
+        // Verify the backup itself against the recorded
+        // checksums before copying it into place, so a
+        // tampered or partial backup is not propagated into
+        // data/ on a failed restore (re-audit R15-C8-02).
+        const backupMismatches: string[] = [];
+        if (!backupChecksums) {
+          backupMismatches.push('no backup checksums were recorded');
+        } else {
+          for (const suffix of ['', '-wal', '-shm']) {
+            const expected = backupChecksums[suffix];
+            const backupFile = BACKUP_DB + suffix;
+            if (expected === null) {
+              if (fs.existsSync(backupFile)) {
+                backupMismatches.push(`backup heymuse.db${suffix} exists but was absent originally`);
+              }
+            } else if (!fs.existsSync(backupFile)) {
+              backupMismatches.push(`backup heymuse.db${suffix} missing`);
+            } else if (md5(backupFile) !== expected) {
+              backupMismatches.push(`backup heymuse.db${suffix} md5 ${md5(backupFile)} != recorded ${expected}`);
+            }
+          }
+        }
+        if (backupMismatches.length > 0) {
+          console.error(
+            `WARNING: backup of data/heymuse.db does not match the checksums recorded before backup: ` +
+              `${backupMismatches.join('; ')}; original NOT restored from it, backup kept at ${BACKUP_DB}`,
+          );
+          failed++;
+          return false;
+        }
         for (const suffix of ['', '-wal', '-shm']) {
           fs.rmSync(DATA_DB + suffix, { force: true });
           if (fs.existsSync(BACKUP_DB + suffix)) fs.copyFileSync(BACKUP_DB + suffix, DATA_DB + suffix);
@@ -368,24 +401,29 @@ async function main(): Promise<void> {
   try {
     fs.mkdirSync(path.dirname(DATA_DB), { recursive: true });
     if (hadOriginal) {
+      // Record the expected checksums from the originals
+      // before copying, so the backup is verified against
+      // them and no later modification of the backup can be
+      // recorded as the expected value (re-audit R15-C8-01).
+      backupChecksums = {};
+      for (const suffix of ['', '-wal', '-shm']) {
+        backupChecksums[suffix] = fs.existsSync(DATA_DB + suffix) ? md5(DATA_DB + suffix) : null;
+      }
       for (const suffix of ['', '-wal', '-shm']) {
         fs.rmSync(BACKUP_DB + suffix, { force: true });
         if (fs.existsSync(DATA_DB + suffix)) fs.copyFileSync(DATA_DB + suffix, BACKUP_DB + suffix);
       }
-      // Verify every backed-up file, not just the main database:
-      // a torn WAL copy would restore a corrupt pair.
+      // Verify every backed-up file against the recorded
+      // checksums, not just the main database: a torn WAL
+      // copy would restore a corrupt pair.
       const backupOk = ['', '-wal', '-shm'].every((suffix) => {
-        const orig = DATA_DB + suffix;
+        const expected = backupChecksums![suffix];
         const copy = BACKUP_DB + suffix;
-        if (!fs.existsSync(orig)) return !fs.existsSync(copy);
-        return fs.existsSync(copy) && md5(copy) === md5(orig);
+        if (expected === null) return !fs.existsSync(copy);
+        return fs.existsSync(copy) && md5(copy) === expected;
       });
       if (!backupOk || md5(BACKUP_DB) !== originalMd5) {
         throw new Error('backup of data/heymuse.db failed md5 verification; original left untouched');
-      }
-      backupChecksums = {};
-      for (const suffix of ['', '-wal', '-shm']) {
-        backupChecksums[suffix] = fs.existsSync(BACKUP_DB + suffix) ? md5(BACKUP_DB + suffix) : null;
       }
       backupVerified = true;
     }
