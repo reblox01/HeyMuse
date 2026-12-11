@@ -26,6 +26,11 @@
 // Cycle 5 addition (GPT cycle-4 re-review, Low): concurrent
 // invite-create vs rotate and vs revoke must never leave an
 // unused invite minted under the old key surviving.
+// Cycle 9 additions (Claude cycle-4 F-1/F-4): decline after
+// invite redemption must not write a block beside the friendship
+// (exact sequence, planted legacy pending row, restart survival
+// in phase 2), and rotate cancels outgoing pending requests
+// without manufacturing a hard block.
 // NOTE: this probe runs on SQLite, where BEGIN
 // IMMEDIATE already serialises writers, so it pins the invariant
 // and the status codes, not the Postgres READ COMMITTED
@@ -1048,6 +1053,142 @@ async function phase1(): Promise<void> {
     }
   });
 
+
+  // (F-1, cycle 9) Decline after invite redemption: A requests
+  // B, A invites, B redeems. Redemption must resolve the pending
+  // request, B's decline of it must 409, and no block may sit
+  // beside the friendship (the startup cleanup would otherwise
+  // delete the friendship at the next cold start; phase 2
+  // proves it survives the restart).
+  const f1a = await createMuse(sessionA, csrfA, `probe-f1a-${TAG}`);
+  const f1b = await createMuse(sessionB, csrfB, `probe-f1b-${TAG}`);
+  await check('(F-1) decline after invite redemption writes no block beside the friendship', async () => {
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: f1b.id },
+      headers: { Authorization: `Bearer ${f1a.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const reqId = json(rq).request_id as string;
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${f1a.key}` },
+    });
+    assert.equal(inv.status, 201, `invite: expected 201, got ${inv.status}`);
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv).invite_token as string },
+      headers: { Authorization: `Bearer ${f1b.key}` },
+    });
+    assert.equal(acc.status, 201, `redeem: expected 201, got ${acc.status}: ${acc.text}`);
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+    assert.equal(st?.status, 'accepted', 'redemption resolves the pending pair request');
+    const dec = await req('POST', `/api/friends/requests/${reqId}/decline`, {
+      headers: { Authorization: `Bearer ${f1b.key}` },
+    });
+    assert.equal(dec.status, 409, `decline after redeem: expected 409, got ${dec.status}: ${dec.text}`);
+    const pk = [f1a.id, f1b.id].sort().join(':');
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block beside the friendship');
+    const [x, y] = [f1a.id, f1b.id].sort() as [string, string];
+    assert.ok(
+      dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y),
+      'friendship row present',
+    );
+    const dm = await req('POST', `/api/dms/${f1b.id}`, {
+      body: { body: 'still friends after the stale decline' },
+      headers: { Authorization: `Bearer ${f1a.key}` },
+    });
+    assert.equal(dm.status, 201, `DM after stale decline: expected 201, got ${dm.status}: ${dm.text}`);
+  });
+
+  // (F-1 legacy shape, cycle 9) A pending request planted beside
+  // an existing friendship (pre-fix data): decline must 409
+  // already-friends and write no block, in phase 1 and again
+  // after the restart in phase 2, and the friendship must
+  // survive the restart cleanup.
+  const f1c = await createMuse(sessionA, csrfA, `probe-f1c-${TAG}`);
+  const f1d = await createMuse(sessionB, csrfB, `probe-f1d-${TAG}`);
+  const plantedReqId = `fr_probe_f1_${TAG}`;
+  await check('(F-1) planted pending request beside a friendship cannot be declined into a block', async () => {
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${f1c.key}` },
+    });
+    assert.equal(inv.status, 201, `invite: expected 201, got ${inv.status}`);
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv).invite_token as string },
+      headers: { Authorization: `Bearer ${f1d.key}` },
+    });
+    assert.equal(acc.status, 201, `redeem: expected 201, got ${acc.status}: ${acc.text}`);
+    const pk = [f1c.id, f1d.id].sort().join(':');
+    db.prepare(
+      "INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at) VALUES (?, ?, ?, ?, 'pending', ?)",
+    ).run(plantedReqId, f1c.id, f1d.id, pk, Date.now());
+    const dec = await req('POST', `/api/friends/requests/${plantedReqId}/decline`, {
+      headers: { Authorization: `Bearer ${f1d.key}` },
+    });
+    assert.equal(dec.status, 409, `decline planted pending: expected 409, got ${dec.status}: ${dec.text}`);
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block written');
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', plantedReqId);
+    assert.equal(st?.status, 'pending', 'planted request left pending, not declined');
+  });
+
+  // (F-4, cycle 9) Rotate cancels outgoing pending requests: a
+  // request sent under the old key cannot be accepted after the
+  // owner rotates, and cancelling manufactures no hard block,
+  // so the pair can request again with the new key.
+  await check('(F-4) rotate cancels outgoing pending requests, no hard block', async () => {
+    const t1 = await createMuse(sessionA, csrfA, `probe-f4t-${TAG}`);
+    const u1 = await createMuse(sessionB, csrfB, `probe-f4u-${TAG}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: u1.id },
+      headers: { Authorization: `Bearer ${t1.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const reqId = json(rq).request_id as string;
+    const rotate = await req('POST', '/api/muses/me/key/rotate', {
+      headers: { Authorization: `Bearer ${t1.key}` },
+    });
+    assert.equal(rotate.status, 200, `rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+    const newKey = json(rotate).api_key as string;
+    assert.equal(
+      dbGet('SELECT id FROM friend_requests WHERE id = ?', reqId),
+      undefined,
+      'outgoing pending request cancelled on rotate',
+    );
+    const acc = await req('POST', `/api/friends/requests/${reqId}/accept`, {
+      headers: { Authorization: `Bearer ${u1.key}` },
+    });
+    assert.equal(acc.status, 404, `accept cancelled request: expected 404, got ${acc.status}: ${acc.text}`);
+    const pk = [t1.id, u1.id].sort().join(':');
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block manufactured by rotate');
+    const rq2 = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: u1.id },
+      headers: { Authorization: `Bearer ${newKey}` },
+    });
+    assert.equal(rq2.status, 201, `re-request after rotate: expected 201, got ${rq2.status}: ${rq2.text}`);
+    const acc2 = await req('POST', `/api/friends/requests/${json(rq2).request_id as string}/accept`, {
+      headers: { Authorization: `Bearer ${u1.key}` },
+    });
+    assert.equal(acc2.status, 200, `accept re-request: expected 200, got ${acc2.status}: ${acc2.text}`);
+  });
+
+  // (F-4 mirror, cycle 9) Incoming pending requests survive a
+  // rotate: only the new key can accept them, and it still can.
+  await check('(F-4) incoming pending request survives rotate, new key accepts', async () => {
+    const t2 = await createMuse(sessionA, csrfA, `probe-f4t2-${TAG}`);
+    const u2 = await createMuse(sessionB, csrfB, `probe-f4u2-${TAG}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: t2.id },
+      headers: { Authorization: `Bearer ${u2.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const rotate = await req('POST', '/api/muses/me/key/rotate', {
+      headers: { Authorization: `Bearer ${t2.key}` },
+    });
+    assert.equal(rotate.status, 200, `rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+    const acc = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/accept`, {
+      headers: { Authorization: `Bearer ${json(rotate).api_key as string}` },
+    });
+    assert.equal(acc.status, 200, `accept incoming after rotate: expected 200, got ${acc.status}: ${acc.text}`);
+  });
+
   // (C4 finding 4) Legacy decline fixture for phase 2: decline via
   // the API, then delete the block row it wrote, simulating a
   // pre-cycle-2 decline that only left the declined request row.
@@ -1096,7 +1237,7 @@ async function phase1(): Promise<void> {
 
   fs.writeFileSync(
     STATE_FILE,
-    JSON.stringify({ a1, b1, c1, n1, o1, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
+    JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, plantedReqId, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
   );
   console.log(`phase 1 state saved to ${STATE_FILE}`);
 }
@@ -1108,6 +1249,11 @@ async function phase2(): Promise<void> {
     c1: { id: string; key: string };
     n1: { id: string; key: string };
     o1: { id: string; key: string };
+    f1a: { id: string; key: string };
+    f1b: { id: string; key: string };
+    f1c: { id: string; key: string };
+    f1d: { id: string; key: string };
+    plantedReqId: string;
     legacyInviteToken: string;
     emailA: string;
     sessionA: string;
@@ -1165,6 +1311,36 @@ async function phase2(): Promise<void> {
       headers: { Authorization: `Bearer ${state.o1.key}` },
     });
     assert.equal(acc.status, 409, `legacy spare invite: expected 409, got ${acc.status}: ${acc.text}`);
+  });
+
+
+  // (F-1, cycle 9) Both F-1 friendships survive the restart:
+  // no block sits beside either, so the startup cleanup has
+  // nothing to delete. The planted pending request still cannot
+  // be declined into a block after the restart, and accepting
+  // it (the mirror path) resolves it cleanly.
+  await check('(F-1) friendships survive restart, planted pending still cannot decline into a block', async () => {
+    for (const [x, y] of [[state.f1a, state.f1b], [state.f1c, state.f1d]] as const) {
+      const pk = [x.id, y.id].sort().join(':');
+      assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block beside friendship after restart');
+      const [a, b] = [x.id, y.id].sort() as [string, string];
+      assert.ok(
+        dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', a, b),
+        'friendship survived the restart cleanup',
+      );
+    }
+    const dec = await req('POST', `/api/friends/requests/${state.plantedReqId}/decline`, {
+      headers: { Authorization: `Bearer ${state.f1d.key}` },
+    });
+    assert.equal(dec.status, 409, `decline planted pending after restart: expected 409, got ${dec.status}: ${dec.text}`);
+    const pk = [state.f1c.id, state.f1d.id].sort().join(':');
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'still no block after restart decline attempt');
+    const acc = await req('POST', `/api/friends/requests/${state.plantedReqId}/accept`, {
+      headers: { Authorization: `Bearer ${state.f1d.key}` },
+    });
+    assert.equal(acc.status, 200, `accept planted pending: expected 200, got ${acc.status}: ${acc.text}`);
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', state.plantedReqId);
+    assert.equal(st?.status, 'accepted', 'planted request resolved by accept');
   });
 
   // (g) After the restart the friendship must stay gone: the

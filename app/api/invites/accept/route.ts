@@ -139,6 +139,24 @@ export async function POST(req: Request) {
                 (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ?)`,
         params: [friendshipId, museA, museB, now, invite.id, me.id],
       },
+      {
+        // R15 cycle 9 (Claude cycle-4 F-1, Medium): resolve any
+        // pending friend request for the pair in the same
+        // transaction. Before this, A could request B, B could
+        // redeem A's invite (friends, request still pending), and
+        // B could then decline the stale request: the decline
+        // wrote a block beside the live friendship, DMs kept
+        // working, and the startup block cleanup silently deleted
+        // the friendship at the next cold start. Gated on THIS
+        // transaction claiming the token, same as the friendship
+        // INSERT, so a losing or block-refused claim resolves
+        // nothing. Either direction: pair_key covers both.
+        sql: `UPDATE friend_requests SET status = 'accepted'
+              WHERE pair_key = ? AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM friend_invitations
+                          WHERE id = ? AND used_by_muse_id = ?)`,
+        params: [pairKey(me.id, invite.from_muse_id), invite.id, me.id],
+      },
     ]);
   } catch (e) {
     return dbErrorResponse(e);

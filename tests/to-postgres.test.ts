@@ -1157,6 +1157,44 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     OWNER_INDEX_SQL,
     OWNER_INDEX_SQL,
   ],
+  // R15 cycle 9 (Claude cycle-4 F-1): decline gated on no
+  // friendship for the pair; placeholders in the NOT EXISTS
+  // subquery must continue the count.
+  [
+    'decline friendship-gated update translates in order',
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE id = ? AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+                            WHERE muse_a = ? AND muse_b = ?)`,
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE id = $1 AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+                            WHERE muse_a = $2 AND muse_b = $3)`,
+  ],
+  // R15 cycle 9 (Claude cycle-4 F-1): invite redemption resolves
+  // the pair's pending request, gated on this claim.
+  [
+    'invite-accept pending-request resolve translates in order',
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE pair_key = ? AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM friend_invitations
+                          WHERE id = ? AND used_by_muse_id = ?)`,
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE pair_key = $1 AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM friend_invitations
+                          WHERE id = $2 AND used_by_muse_id = $3)`,
+  ],
+  // R15 cycle 9 (Claude cycle-4 F-4): rotate cancels outgoing
+  // pending requests, gated on the winning key hash.
+  [
+    'rotate outgoing-request cancel translates in order',
+    `DELETE FROM friend_requests
+              WHERE from_muse_id = ? AND status = 'pending'
+                AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    `DELETE FROM friend_requests
+              WHERE from_muse_id = $1 AND status = 'pending'
+                AND EXISTS (SELECT 1 FROM muses WHERE id = $2 AND api_key_hash = $3)`,
+  ],
   [
     'rate-limit expired-bucket sweep',
     RATE_LIMIT_DELETE_EXPIRED_SQL,

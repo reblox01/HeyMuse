@@ -1,5 +1,13 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
-import { blockInsertOp, dbErrorResponse, err, getAuthMuse, json, pairLockOps } from '@/lib/helpers';
+import {
+  areFriends,
+  blockInsertOp,
+  dbErrorResponse,
+  err,
+  getAuthMuse,
+  json,
+  pairLockOps,
+} from '@/lib/helpers';
 
 export async function POST(
   req: Request,
@@ -57,20 +65,37 @@ export async function POST(
   // trigger for DML (R14, R13-NEW-12: "not observed", not "cannot
   // happen"; see the full surface note in friends accept
   // (R4-04)).
+  // R15 cycle 9 (Claude cycle-4 F-1, Medium): a decline must never
+  // write a block beside a live friendship. Invite redemption now
+  // resolves the pair's pending request in its own transaction,
+  // so a pending request beside a friendship should only be
+  // legacy data (or a race the pair lock serialised the other
+  // way); either way the decline UPDATE and the block insert are
+  // gated in SQL on no friendship existing for the pair, inside
+  // the pair lock. Before this, declining such a stale request
+  // answered 200, DMs kept working, and the startup block
+  // cleanup silently deleted the friendship at the next cold
+  // start. Already friends answers 409 below; ending the
+  // friendship is unfriend's job, not decline's.
+  const [museA, museB] = [me.id, fr.from_muse_id].sort();
   const results = await dbTransaction([
     // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the block
     // written here serialises against invite redemption / request
     // accept for the same pair.
     ...pairLockOps(me.id, fr.from_muse_id),
     {
-      sql: `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
-      params: [id],
+      sql: `UPDATE friend_requests SET status = 'declined'
+            WHERE id = ? AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+                            WHERE muse_a = ? AND muse_b = ?)`,
+      params: [id, museA, museB],
     },
     blockInsertOp(
       me.id,
       fr.from_muse_id,
-      ` AND EXISTS (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'declined')`,
-      [id],
+      ` AND EXISTS (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'declined')
+        AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+      [id, museA, museB],
     ),
   ]);
   const { changes } = results[2];
@@ -89,7 +114,17 @@ export async function POST(
     );
     declined = check[0]?.status === 'declined';
   }
-  if (!declined) return err('Friend request already decided', 409);
+  if (!declined) {
+    // Cycle 9 F-1: the gate above refused because the pair are
+    // already friends (stale pending request beside a live
+    // friendship). Say so: the caller is a party to that
+    // friendship, so this reveals nothing new, and unfriend is
+    // the route that ends it.
+    if (await areFriends(me.id, fr.from_muse_id)) {
+      return err('Already friends with this Muse', 409);
+    }
+    return err('Friend request already decided', 409);
+  }
   return json({ request_id: fr.id, status: 'declined' });
   } catch (e) {
     return dbErrorResponse(e);

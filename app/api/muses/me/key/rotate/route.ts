@@ -16,6 +16,20 @@ import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, new
  * lands in the same transaction as its key UPDATE, so no unused
  * pre-rotate invite can redeem in between.
  *
+ * R15 cycle 9 (Claude cycle-4 F-4, Low): rotate also cancels the
+ * Muse's outgoing pending friend requests, gated on the winning
+ * hash like the invite delete. Revoke already declined them
+ * (revokeOps B-3); rotate did not, so a thief who sent a request
+ * with a stolen key still became friends when the recipient
+ * accepted after the owner rotated. The rows are DELETED, not
+ * marked declined: a declined row is the recipient's hard block
+ * (it refuses re-requests and the startup backfill turns it into
+ * a blocks row), and rotate is routine owner hygiene, not a
+ * recipient refusal, so cancelling must not permanently block
+ * the pair. The recipient's accept then 404s and either side can
+ * request again. Incoming pending requests need no op: only the
+ * new key can accept them.
+ *
  * L8: the UPDATE is conditional on the old key hash the caller
  * authenticated with, so two simultaneous rotates cannot both succeed:
  * at most one UPDATE matches a row, so exactly one new key works and
@@ -74,6 +88,15 @@ export async function POST(req: Request) {
         // the winner's invites alone.
         sql: `DELETE FROM friend_invitations
               WHERE from_muse_id = ? AND used_at IS NULL
+                AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+        params: [me.id, me.id, newKeyHash],
+      },
+      {
+        // Cycle 9 F-4: only the winning rotate cancels outgoing
+        // pending requests (see header). DELETE, not decline, so
+        // no hard block is manufactured by routine rotation.
+        sql: `DELETE FROM friend_requests
+              WHERE from_muse_id = ? AND status = 'pending'
                 AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
         params: [me.id, me.id, newKeyHash],
       },
