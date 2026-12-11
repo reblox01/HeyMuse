@@ -1005,6 +1005,12 @@ async function addColumnIfMissing(
  * For full constraint coverage, recreate the database (delete
  * data/heymuse.db); see README "Known gaps".
  */
+export const BACKFILL_BLOCK_CLEANUP_SQL = `DELETE FROM friendships
+     WHERE EXISTS (SELECT 1 FROM blocks b
+                   WHERE b.pair_key = CASE WHEN friendships.muse_a < friendships.muse_b
+                                           THEN friendships.muse_a || ':' || friendships.muse_b
+                                           ELSE friendships.muse_b || ':' || friendships.muse_a END)`;
+
 async function migrateExistingDb(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
@@ -1061,6 +1067,18 @@ async function migrateExistingDb(): Promise<void> {
        AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)
      ON CONFLICT DO NOTHING`,
   );
+  // R15 cycle 3 re-audit C3-01: the backfill above takes no pair
+  // locks (it spans every pair), so on a multi-instance cold start
+  // its statement snapshot can predate a concurrent unfriend on
+  // another instance: the INSERT waits on the unfriend's DELETE
+  // via ON CONFLICT, then lands beside the committed block. This
+  // cleanup runs as the next statement with a fresh snapshot and
+  // deletes any friendship that sits beside a block (a block
+  // means not friends by design, so the row is never legitimate).
+  // An unfriend starting after the cleanup deletes the friendship
+  // itself; one in flight during it serialises on the friendship
+  // row lock. Single-instance restart was already safe.
+  await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
   // R15: the message index needs the id tie-breaker
   // (conversation_key, created_at DESC, id DESC) so newest-first
   // reads are deterministic when two messages share a created_at

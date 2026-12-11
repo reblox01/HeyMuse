@@ -23,7 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
-import { toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1133,6 +1133,11 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'pair-lock take translates in order',
     PAIR_LOCK_TAKE_SQL,
     'UPDATE pair_locks SET created_at = created_at WHERE pair_key = $1',
+  ],
+  [
+    'backfill block cleanup has no placeholders to translate',
+    BACKFILL_BLOCK_CLEANUP_SQL,
+    BACKFILL_BLOCK_CLEANUP_SQL,
   ],
   [
     'rate-limit expired-bucket sweep',

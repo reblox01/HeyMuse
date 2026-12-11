@@ -875,6 +875,15 @@ async function phase1(): Promise<void> {
     }
   });
 
+  // (C3-01) Plant a friendship beside the a1/b1 block (the state
+  // a racing startup backfill could land); the restart cleanup
+  // must delete it before phase 2 checks run.
+  db.prepare('INSERT INTO friendships (id, muse_a, muse_b, created_at) VALUES (?, ?, ?, ?)').run(
+    `fs_probe_cleanup_${TAG}`,
+    ...([a1.id, b1.id].sort() as [string, string]),
+    Date.now(),
+  );
+
   fs.writeFileSync(
     STATE_FILE,
     JSON.stringify({ a1, b1, c1, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
@@ -916,6 +925,14 @@ async function phase2(): Promise<void> {
     assert.equal(dbGet('SELECT id FROM sessions WHERE id = ?', `sess_expired${state.tag}`), undefined, 'expired session swept');
     assert.equal(dbGet('SELECT id FROM friend_invitations WHERE id = ?', `inv_expired${state.tag}`), undefined, 'expired invitation swept');
     assert.equal(dbGet('SELECT key FROM idempotency_keys WHERE key = ?', `key_old${state.tag}`), undefined, 'stale idempotency key swept');
+  });
+
+  await check('(C3-01) startup cleanup deletes friendship beside a block', async () => {
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      a1.id, b1.id, b1.id, a1.id,
+    );
+    assert.equal(fsRow, undefined, 'planted friendship beside block cleaned at startup');
   });
 
   // (g) After the restart the friendship must stay gone: the

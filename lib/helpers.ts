@@ -211,6 +211,17 @@ export function err(message: string, status: number): Response {
  */
 export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
+  // R15 cycle 3 re-audit C3-02: a Postgres deadlock (40P01) or
+  // serialisation failure (40001) is retryable, not a 500. The
+  // known cycle is revoke vs a pair transaction (revoke holds the
+  // muses row, the pair transaction holds the request row and
+  // waits on the friendship FK); Postgres aborts one side, and
+  // the retry succeeds. Mapping it here covers every route that
+  // funnels through dbErrorResponse.
+  const pgCode = (e as { code?: unknown } | null)?.code;
+  if (pgCode === '40P01' || pgCode === '40001') {
+    return err('Database is busy, retry shortly', 503);
+  }
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
   if (e instanceof AuthFailLimitError) {
     // Re-audit L3: the same JSON 429 shape as every other rate
@@ -284,10 +295,13 @@ export const PAIR_LOCK_TAKE_SQL =
 
 /**
  * R15 cycle 3 (GPT R15-C2-01): take the pair's lock row as the
- * first ops of a transaction. Every transaction that creates a
- * friendship or a block for a pair (friend request, request
- * accept, decline, invite accept, unfriend) starts with these, so
- * pair transactions serialise against each other.
+ * first ops of a transaction. Every route transaction that
+ * creates a friendship or a block for a pair (friend request,
+ * request accept, decline, invite accept, unfriend) starts with
+ * these, so pair transactions serialise against each other. The
+ * startup friendships backfill spans every pair and takes no
+ * pair locks; its block cleanup statement (lib/db.ts, re-audit
+ * C3-01) covers that path instead.
  *
  * Why: on Postgres READ COMMITTED each statement sees a fresh
  * snapshot, so the SQL gates alone do not serialise. Invite
