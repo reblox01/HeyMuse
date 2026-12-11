@@ -1990,13 +1990,32 @@ export function ensureAnonCsrf(req: Request): { token: string; setCookie: string
   return { token, setCookie: anonCsrfCookieHeader(token) };
 }
 
-/** A `next` redirect target is safe only if it is a same-site relative
- * path (starts with one '/' and not '//'). Anything else falls back
- * to '/'. */
+/** A `next` redirect target is safe only if it is a same-origin
+ * relative path. Anything else falls back to '/'.
+ *
+ * R15: the old check (starts with '/' and not '//') accepted
+ * '/\evil.example': browsers normalize the backslash to a slash
+ * when following a redirect, turning it into the protocol-relative
+ * URL //evil.example (Claude and GPT round-15, live-confirmed).
+ * The new check rejects backslashes and control characters
+ * outright, requires a single leading slash, and verifies the
+ * result by parsing it against a fixed same-origin base: anything
+ * that does not resolve to a path on this origin is rejected. The
+ * returned value is the parsed pathname + search + hash, so
+ * '/a/./b' and '/a/../b' come back normalized to their same-origin
+ * form. */
 export function safeNext(raw: unknown): string {
-  if (typeof raw !== 'string') return '/';
-  if (raw.startsWith('/') && !raw.startsWith('//')) return raw;
-  return '/';
+  if (typeof raw !== 'string' || raw.length === 0) return '/';
+  if (/[\\\x00-\x1f\x7f]/.test(raw)) return '/';
+  if (!/^\/(?![/\\])/.test(raw)) return '/';
+  let url: URL;
+  try {
+    url = new URL(raw, 'https://heymuse.local');
+  } catch {
+    return '/';
+  }
+  if (url.origin !== 'https://heymuse.local') return '/';
+  return url.pathname + url.search + url.hash;
 }
 
 /** For browser form posts, a failure redirects back to /login with an

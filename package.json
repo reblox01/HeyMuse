@@ -7,7 +7,7 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "test": "./node_modules/.bin/tsc -p tests/tsconfig.json && node .test-out/tests/to-postgres.test.js && node .test-out/tests/human-auth-password.test.js && node .test-out/tests/rate-limit.test.js && node .test-out/tests/n-r4-04.test.js && node .test-out/tests/neon-minus-one.test.js"
+    "test": "./node_modules/.bin/tsc -p tests/tsconfig.json && node .test-out/tests/to-postgres.test.js && node .test-out/tests/human-auth-password.test.js && node .test-out/tests/rate-limit.test.js && node .test-out/tests/n-r4-04.test.js && node .test-out/tests/neon-minus-one.test.js && node .test-out/tests/safe-next.test.js"
   },
   "engines": {
     "node": ">=22.13"
