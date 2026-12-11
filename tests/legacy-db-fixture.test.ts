@@ -209,9 +209,14 @@ async function main(): Promise<void> {
   // backup is kept if the restore does not verify, and
   // `restored` is only set after a verified restore, so a
   // failed attempt can be retried by the other path instead of
-  // being marked complete (GPT R15-C6-04).
-  const restoreOriginal = (): void => {
-    if (restored) return;
+  // being marked complete (GPT R15-C6-04). Returns whether the
+  // database is back in place, so the signal path can exit 1
+  // instead of masking a failed restore behind the signal
+  // code (re-audit R15-C7-03). The no-verified-backup warning
+  // fires once even if both paths call in.
+  let noBackupWarned = false;
+  const restoreOriginal = (): boolean => {
+    if (restored) return true;
     try {
       if (hadOriginal && backupVerified) {
         for (const suffix of ['', '-wal', '-shm']) {
@@ -225,38 +230,70 @@ async function main(): Promise<void> {
               `verified backup kept at ${BACKUP_DB}`,
           );
           failed++;
-        } else {
-          restored = true;
-          for (const suffix of ['', '-wal', '-shm']) {
-            fs.rmSync(BACKUP_DB + suffix, { force: true });
-          }
-          console.log(`original data/heymuse.db restored byte-exact (md5 ${restoredMd5})`);
-        }
-      } else if (hadOriginal) {
-        console.error('WARNING: no verified backup was made; data/heymuse.db left as-is');
-        failed++;
-      } else {
-        for (const suffix of ['', '-wal', '-shm']) {
-          fs.rmSync(DATA_DB + suffix, { force: true });
+          return false;
         }
         restored = true;
+        for (const suffix of ['', '-wal', '-shm']) {
+          fs.rmSync(BACKUP_DB + suffix, { force: true });
+        }
+        console.log(`original data/heymuse.db restored byte-exact (md5 ${restoredMd5})`);
+        return true;
       }
+      if (hadOriginal) {
+        if (!noBackupWarned) {
+          noBackupWarned = true;
+          console.error('WARNING: no verified backup was made; data/heymuse.db left as-is');
+          failed++;
+        }
+        return false;
+      }
+      for (const suffix of ['', '-wal', '-shm']) {
+        fs.rmSync(DATA_DB + suffix, { force: true });
+      }
+      restored = true;
+      return true;
     } catch (e) {
       console.error(`WARNING: restore failed: ${(e as Error).message}; backup kept at ${BACKUP_DB}`);
       failed++;
+      return false;
     }
   };
-  // Emergency cleanup on SIGINT/SIGTERM. Sending SIGKILL does
-  // not synchronously terminate the server's process group, so
-  // restoring immediately could put the original database back
-  // under a still-dying server that then writes into it (GPT
-  // R15-C6-04). Kill the group, wait (bounded) until it has
-  // actually disappeared, and only then restore. If the group
-  // cannot be confirmed dead, do not restore under a possible
-  // live writer: keep the verified backup, say so plainly, and
-  // exit 1 instead of the signal code. Further signals during
-  // the bounded wait are ignored so a second Ctrl-C cannot cut
-  // the cleanup short.
+  // Wait (bounded) until a process group has actually
+  // disappeared. Only ESRCH counts as dead: any other error
+  // (EPERM) means something is still there, and treating it
+  // as dead would restore under a possible live writer
+  // (re-audit R15-C7-04). Zombie children under a non-reaping
+  // init read as alive and fail safe: no restore, backup kept.
+  const waitGroupDead = async (pid: number, timeoutMs: number): Promise<boolean> => {
+    for (let waited = 0; waited < timeoutMs; waited += 50) {
+      try {
+        process.kill(-pid, 0);
+      } catch (e) {
+        if ((e as NodeJS.ErrnoException).code === 'ESRCH') return true;
+      }
+      await sleep(50);
+    }
+    try {
+      process.kill(-pid, 0);
+      return false;
+    } catch (e) {
+      return (e as NodeJS.ErrnoException).code === 'ESRCH';
+    }
+  };
+  // Emergency cleanup on SIGINT/SIGTERM/SIGHUP. Sending
+  // SIGKILL does not synchronously terminate the server's
+  // process group, so restoring immediately could put the
+  // original database back under a still-dying server that
+  // then writes into it (GPT R15-C6-04). Kill the group, wait
+  // (bounded) until it has actually disappeared, and only
+  // then restore. If the group cannot be confirmed dead, do
+  // not restore under a possible live writer: keep the
+  // verified backup, say so plainly, and exit 1 instead of
+  // the signal code. Further signals during the bounded wait
+  // are ignored so a second Ctrl-C cannot cut the cleanup
+  // short, and the finally block defers to this cleanup while
+  // it runs, so the two paths cannot race to restore first
+  // (re-audit R15-C7-01).
   let cleaningUp = false;
   const onSignal = (signal: NodeJS.Signals): void => {
     if (cleaningUp) return;
@@ -264,22 +301,15 @@ async function main(): Promise<void> {
     void (async (): Promise<void> => {
       console.error(`\n${signal} received; stopping the fixture server, then restoring the original database`);
       let groupDead = true;
-      if (server && server.pid && server.exitCode === null) {
-        try {
-          process.kill(-server.pid, 'SIGKILL');
-        } catch {
-          server.kill('SIGKILL');
-        }
-        groupDead = false;
-        for (let waited = 0; waited < 5000; waited += 50) {
+      if (server && server.pid) {
+        if (server.exitCode === null) {
           try {
-            process.kill(-server.pid, 0);
+            process.kill(-server.pid, 'SIGKILL');
           } catch {
-            groupDead = true;
-            break;
+            server.kill('SIGKILL');
           }
-          await sleep(50);
         }
+        groupDead = await waitGroupDead(server.pid, 5000);
       }
       if (!groupDead) {
         console.error(
@@ -289,12 +319,13 @@ async function main(): Promise<void> {
         );
         process.exit(1);
       }
-      restoreOriginal();
-      process.exit(signal === 'SIGINT' ? 130 : 143);
+      const ok = restoreOriginal();
+      process.exit(ok ? (signal === 'SIGINT' ? 130 : signal === 'SIGTERM' ? 143 : 129) : 1);
     })();
   };
   process.on('SIGINT', onSignal);
   process.on('SIGTERM', onSignal);
+  process.on('SIGHUP', onSignal);
   try {
     fs.mkdirSync(path.dirname(DATA_DB), { recursive: true });
     if (hadOriginal) {
@@ -430,31 +461,51 @@ async function main(): Promise<void> {
 
     db.close();
   } finally {
-    if (server && server.pid && server.exitCode === null) {
-      try {
-        process.kill(-server.pid, 'SIGTERM');
-      } catch {
-        server.kill('SIGTERM');
+    // Single-owner cleanup: if a signal cleanup is already
+    // running, it owns the kill/wait/restore and exits the
+    // process; defer to it instead of racing it to restore
+    // first (re-audit R15-C7-01). The bound only matters if
+    // the handler somehow never exits.
+    for (let waited = 0; cleaningUp && waited < 15000; waited += 50) {
+      await sleep(50);
+    }
+    let groupDead = true;
+    if (server && server.pid) {
+      if (server.exitCode === null) {
+        try {
+          process.kill(-server.pid, 'SIGTERM');
+        } catch {
+          server.kill('SIGTERM');
+        }
+        await Promise.race([
+          new Promise((resolve) => server!.once('exit', resolve)),
+          sleep(10000),
+        ]);
       }
-      await Promise.race([
-        new Promise((resolve) => server!.once('exit', resolve)),
-        sleep(10000),
-      ]);
-      if (server.exitCode === null && server.pid) {
+      // Leader exit is not group death: confirm the whole
+      // group is gone before restoring, escalating to SIGKILL,
+      // the same guarantee the signal path makes (re-audit
+      // R15-C7-02).
+      groupDead = await waitGroupDead(server.pid, 5000);
+      if (!groupDead) {
         try {
           process.kill(-server.pid, 'SIGKILL');
         } catch {
           server.kill('SIGKILL');
         }
-        // Wait for the kill to land before restoring, so the
-        // dying server cannot write into the restored database.
-        await Promise.race([
-          new Promise((resolve) => server!.once('exit', resolve)),
-          sleep(5000),
-        ]);
+        groupDead = await waitGroupDead(server.pid, 5000);
       }
     }
-    restoreOriginal();
+    if (groupDead) {
+      restoreOriginal();
+    } else {
+      console.error(
+        `WARNING: fixture server process group ${server?.pid} still alive after SIGKILL; ` +
+          `original database NOT restored under a possible live writer. ` +
+          `Verified backup kept at ${BACKUP_DB}; restore it manually once the server is dead.`,
+      );
+      failed++;
+    }
   }
 
   console.log(`\nlegacy fixture: ${passed} passed, ${failed} failed`);
