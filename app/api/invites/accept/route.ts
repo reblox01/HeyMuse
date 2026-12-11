@@ -29,6 +29,10 @@
 //   409 — the two Muses are already friends. The token is NOT consumed
 //         in this case: it stays valid for a different Muse to redeem,
 //         since an invite names no specific recipient.
+//   409 — a block exists between the pair (R15 cycle 2, Claude N1 /
+//         GPT R15-02): one side unfriended the other, so a spare
+//         invite token must not re-friend them. The token is NOT
+//         consumed, same as the already-friends case.
 //   201 — friendship created.
 
 import { dbQuery, dbTransaction } from '@/lib/db';
@@ -38,9 +42,11 @@ import {
   err,
   getAuthMuse,
   hashApiKey,
+  isBlocked,
   isPlainObject,
   json,
   newId,
+  pairKey,
 } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 
@@ -79,17 +85,31 @@ export async function POST(req: Request) {
   if (await areFriends(me.id, invite.from_muse_id)) {
     return err('Already friends with this Muse', 409);
   }
+  // R15 cycle 2 (Claude N1, GPT R15-02): a block between the pair
+  // refuses the redemption. Cycle 1 never checked here, so a spare
+  // invite token re-friended an unfriended pair. The token is not
+  // consumed (same as already-friends): it stays valid for a
+  // different Muse. The claim UPDATE below is gated on the block
+  // too, so a block written after this check still stops the claim
+  // without consuming the token.
+  if (await isBlocked(me.id, invite.from_muse_id)) {
+    return err('Cannot become friends with this Muse', 409);
+  }
 
   // Claim the token and insert the friendship in one transaction.
   // The UPDATE only matches a still-unused row that has not expired
   // yet (GPT N-04: expiry is part of the claim, not just the
-  // pre-check above, so expiry cannot race the redemption). The
-  // INSERT only fires when THIS transaction claimed the token: the
-  // EXISTS predicate checks used_by_muse_id = caller, so a concurrent
-  // loser whose UPDATE matched 0 rows inserts nothing. changes === 0
-  // means the claim lost, so 410. changes === -1 means the rowCount
-  // is unknown (Neon): verify the claim with a follow-up read
-  // (R3-03) instead of failing, since a successful claim could
+  // pre-check above, so expiry cannot race the redemption) and,
+  // R15 cycle 2, only when no block exists for the pair, so a block
+  // written after the isBlocked pre-check stops the claim without
+  // consuming the token. The INSERT only fires when THIS
+  // transaction claimed the token: the EXISTS predicate checks
+  // used_by_muse_id = caller, so a concurrent loser whose UPDATE
+  // matched 0 rows inserts nothing. changes === 0 means the claim
+  // lost (or the block gate refused it), so 410, or 409 when the
+  // block re-check below finds the block. changes === -1 means the
+  // rowCount is unknown (Neon): verify the claim with a follow-up
+  // read (R3-03) instead of failing, since a successful claim could
   // otherwise get a false 410.
   const [museA, museB] = [me.id, invite.from_muse_id].sort();
   const friendshipId = newId('fs_');
@@ -98,8 +118,10 @@ export async function POST(req: Request) {
   try {
     results = await dbTransaction([
       {
-        sql: 'UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ? WHERE id = ? AND used_at IS NULL AND expires_at > ?',
-        params: [now, me.id, invite.id, now],
+        sql: `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
+              WHERE id = ? AND used_at IS NULL AND expires_at > ?
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
+        params: [now, me.id, invite.id, now, pairKey(me.id, invite.from_muse_id)],
       },
       {
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
@@ -130,7 +152,15 @@ export async function POST(req: Request) {
       claimed = fs.length > 0;
     }
   }
-  if (!claimed) return err('Invitation already used or expired', 410);
+  if (!claimed) {
+    // R15 cycle 2: a claim refused by the block gate (block written
+    // after the pre-check) answers the same 409 as the pre-check,
+    // not 410: the token is still valid, just not for this pair.
+    if (await isBlocked(me.id, invite.from_muse_id)) {
+      return err('Cannot become friends with this Muse', 409);
+    }
+    return err('Invitation already used or expired', 410);
+  }
   return json(
     {
       friendship_id: friendshipId,

@@ -4,6 +4,7 @@ import {
   dbErrorResponse,
   err,
   getAuthMuse,
+  isBlocked,
   isPlainObject,
   isValidMuseId,
   json,
@@ -57,6 +58,12 @@ export async function POST(req: Request) {
   // The old code updated a declined row back to pending, so an adversarial
   // Muse could re-request forever. Any declined row between the pair, in
   // either direction, refuses a new request with 409.
+  // R15 cycle 2 (Claude N1): an unfriend block refuses the same way,
+  // with the same message, so the answer never reveals who blocked
+  // whom (or whether it was a decline or an unfriend).
+  if (await isBlocked(me.id, toId)) {
+    return err('Friend request was declined and cannot be re-sent', 409);
+  }
   const existing = await dbQuery<{ status: string }>(
     'SELECT status FROM friend_requests WHERE pair_key = ?',
     [pairKey(me.id, toId)],
@@ -72,19 +79,40 @@ export async function POST(req: Request) {
 
   const id = newId('fr_');
   const createdAt = Date.now();
+  let results;
   try {
     // H-04/F-13: the insert runs in a transaction, and the UNIQUE(pair_key)
     // constraint closes the check-then-insert race: a concurrent duplicate
     // fails here and maps to 409 instead of an unhandled 500.
-    await dbTransaction([
+    // R15 cycle 2 (Claude N1): the insert is also gated in SQL on no
+    // block existing for the pair, so a block written between the
+    // isBlocked check above and this insert still refuses the
+    // request (changes === 0 -> the same 409 below).
+    results = await dbTransaction([
       {
         sql: `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
-              VALUES (?, ?, ?, ?, 'pending', ?)`,
-        params: [id, me.id, toId, pairKey(me.id, toId), createdAt],
+              SELECT ?, ?, ?, ?, 'pending', ?
+              WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
+        params: [id, me.id, toId, pairKey(me.id, toId), createdAt, pairKey(me.id, toId)],
       },
     ]);
   } catch (e) {
     return dbErrorResponse(e);
+  }
+  if (results[0].changes === 0) {
+    return err('Friend request was declined and cannot be re-sent', 409);
+  }
+  if (results[0].changes === -1) {
+    // Neon rowCount unknown (-1): verify the insert landed with a
+    // follow-up read instead of answering 201 for a request the
+    // block gate may have refused (same pattern as invite accept).
+    const check = await dbQuery<{ id: string }>(
+      'SELECT id FROM friend_requests WHERE id = ?',
+      [id],
+    );
+    if (check.length === 0) {
+      return err('Friend request was declined and cannot be re-sent', 409);
+    }
   }
   return json(
     {

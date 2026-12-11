@@ -4,8 +4,10 @@ import {
   dbErrorResponse,
   err,
   getAuthMuse,
+  isBlocked,
   json,
   newId,
+  pairKey,
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
@@ -27,6 +29,17 @@ export async function POST(
   const fr = rows[0];
   if (!fr || fr.to_muse_id !== me.id) return err('Friend request not found', 404);
   if (fr.status !== 'pending') return err('Friend request already decided', 409);
+  // R15 cycle 2 (Claude N1): a block between the pair refuses the
+  // accept, even for a request that is still pending. Unfriend
+  // declines pending rows in the same transaction that writes the
+  // block, so this is defence in depth (legacy data, or a request
+  // created in a race the SQL gate in the request route did not
+  // see); the friendship INSERT below is gated on the block too.
+  // Same 409 as an already-decided request: no new signal about
+  // who blocked whom.
+  if (await isBlocked(fr.from_muse_id, fr.to_muse_id)) {
+    return err('Friend request already decided', 409);
+  }
 
   // H-14: the accept and the friendships-row insert land in one
   // transaction. The UPDATE only matches a still-pending row, and the
@@ -106,11 +119,24 @@ export async function POST(
         params: [id],
       },
       {
+        // R15 cycle 2 (Claude N1): also gated on no block existing
+        // for the pair, as defence in depth behind the isBlocked
+        // pre-check. The unfriend transaction declines pending
+        // rows in the same transaction that writes the block, so a
+        // block beside a still-pending request should not occur;
+        // if it ever does (legacy data, manual edit), the gate
+        // stops the friendship row even when the UPDATE above
+        // flipped the request to 'accepted'.
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
               SELECT ?, ?, ?, ? FROM friend_requests WHERE id = ? AND status = 'accepted'
               AND NOT EXISTS
-                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
-        params: [friendshipId, museA, museB, createdAt, id, museA, museB],
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = ?)`,
+        params: [
+          friendshipId, museA, museB, createdAt, id, museA, museB,
+          pairKey(fr.from_muse_id, fr.to_muse_id),
+        ],
       },
     ]);
   } catch (e) {

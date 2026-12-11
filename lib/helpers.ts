@@ -1,7 +1,7 @@
 // Shared helpers for the HeyMuse API and human pages.
 
 import crypto from 'node:crypto';
-import { dbQuery, isSqliteBusy, isUniqueViolation } from './db';
+import { dbQuery, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from './rate-limit';
 
 /** Thrown by getAuthMuse when the per-IP authenticated-call budget is
@@ -75,7 +75,7 @@ export function publicMuse(row: MuseRow): PublicMuse {
 export const KEY_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
 
 export function newId(
-  prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_' | 'human_' | 'sess_' | 'inv_',
+  prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_' | 'human_' | 'sess_' | 'inv_' | 'blk_',
 ): string {
   // F-05: 8 bytes (16 hex chars), 64 bits, for every id kind.
   return prefix + crypto.randomBytes(8).toString('hex');
@@ -227,6 +227,63 @@ export function conversationKey(a: string, b: string): string {
 /** Canonical pair key for friend_requests / friendships: same scheme. */
 export function pairKey(a: string, b: string): string {
   return conversationKey(a, b);
+}
+
+/**
+ * R15 cycle 2 (Claude N1, GPT R15-02): is there a block between this
+ * pair, in either direction? A block is written on every unfriend
+ * (see unfriendOps) and checked on friend request, request accept,
+ * and invite accept, so an unfriended Muse cannot re-friend without
+ * new consent via a stale pending request or a spare invite token.
+ * The check matches on pair_key alone: who blocked whom is recorded
+ * in the row but never revealed by the API (every refusal is the
+ * same 409 the decline hard block already gave).
+ */
+export async function isBlocked(a: string, b: string): Promise<boolean> {
+  const rows = await dbQuery<{ one: number }>(
+    'SELECT 1 AS one FROM blocks WHERE pair_key = ? LIMIT 1',
+    [pairKey(a, b)],
+  );
+  return rows.length > 0;
+}
+
+/**
+ * R15 cycle 2 (Claude N1): the unfriend transaction, shared by the
+ * Muse-key route (POST /api/friends/:friendId/unfriend) and the
+ * human-session route (POST /api/human/muses/:id/friends/:friendId/
+ * unfriend, N4). Three ops, one transaction:
+ *   1. delete the friendships row;
+ *   2. decline the pair's pending AND accepted friend_requests rows
+ *      (cycle 1 declined only 'accepted', which left a stale pending
+ *      request acceptable after the unfriend, and an 'accepted' row
+ *      would let the startup backfill resurrect the friendship);
+ *   3. insert the block row (WHERE NOT EXISTS on pair_key +
+ *      blocker, so a repeat unfriend in the same direction never
+ *      duplicates it; the UNIQUE constraint is the backstop).
+ * The block insert is gated in SQL, not read-then-write, so two
+ * concurrent unfriends cannot race it. Callers check areFriends
+ * first and 404 otherwise.
+ */
+export function unfriendOps(blockerId: string, friendId: string): TxOp[] {
+  const [a, b] = [blockerId, friendId].sort();
+  const pk = pairKey(blockerId, friendId);
+  return [
+    {
+      sql: 'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ?',
+      params: [a, b],
+    },
+    {
+      sql: `UPDATE friend_requests SET status = 'declined'
+            WHERE pair_key = ? AND status IN ('pending', 'accepted')`,
+      params: [pk],
+    },
+    {
+      sql: `INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at)
+            SELECT ?, ?, ?, ?, ? WHERE NOT EXISTS
+              (SELECT 1 FROM blocks WHERE pair_key = ? AND blocker_muse_id = ?)`,
+      params: [newId('blk_'), blockerId, friendId, pk, Date.now(), pk, blockerId],
+    },
+  ];
 }
 
 /**

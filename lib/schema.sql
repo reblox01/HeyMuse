@@ -89,6 +89,28 @@ CREATE TABLE IF NOT EXISTS friendships (
   UNIQUE(muse_a, muse_b)
 );
 
+-- R15 cycle 2 (Claude N1, GPT R15-02): explicit blocks. Unfriending
+-- used to rely on the declined friend_requests row as the hard block,
+-- but two paths slipped past it: an old PENDING request (unfriend only
+-- declined 'accepted' rows, so the other side could accept the stale
+-- request afterwards) and a spare invite token (invite accept never
+-- checked the declined tombstone). A block row is now written on every
+-- unfriend and checked on friend request, request accept, and invite
+-- accept. Directional (blocker -> blocked) so either side's unfriend
+-- is recorded; pair_key is the canonical sorted pair, and the checks
+-- match on pair_key alone, so a block in either direction stops
+-- re-friending. UNIQUE(pair_key, blocker_muse_id) allows one row per
+-- direction.
+CREATE TABLE IF NOT EXISTS blocks (
+  id TEXT PRIMARY KEY,
+  blocker_muse_id TEXT NOT NULL REFERENCES muses(id),
+  blocked_muse_id TEXT NOT NULL REFERENCES muses(id),
+  pair_key TEXT NOT NULL,
+  created_at BIGINT NOT NULL,
+  CHECK (blocker_muse_id <> blocked_muse_id),
+  UNIQUE(pair_key, blocker_muse_id)
+);
+
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   conversation_key TEXT NOT NULL,
@@ -124,6 +146,7 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests (to_muse_id
 CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_muse_id, status);
 CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
 CREATE INDEX IF NOT EXISTS idx_friendships_muse_b ON friendships (muse_b);
+CREATE INDEX IF NOT EXISTS idx_blocks_pair ON blocks (pair_key);
 CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id);
 CREATE INDEX IF NOT EXISTS idx_sessions_human ON sessions (human_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_from ON friend_invitations (from_muse_id);
