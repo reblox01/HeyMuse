@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbTransaction } from '@/lib/db';
+import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   dbErrorResponse,
@@ -15,7 +15,6 @@ export async function POST(
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const { id } = await params;

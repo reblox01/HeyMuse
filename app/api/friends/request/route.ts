@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbTransaction } from '@/lib/db';
+import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   areFriends,
   dbErrorResponse,
@@ -15,7 +15,6 @@ import { readBody } from '@/lib/body';
 
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const rl = await checkRateLimit(

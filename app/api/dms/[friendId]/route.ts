@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
+import { dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
 import {
   areFriends,
   conversationKey,
@@ -95,7 +95,6 @@ async function loadFriendOrError(meId: string, friendId: string): Promise<Respon
 
 export async function GET(req: Request, { params }: Ctx) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // R15: DM reads were unthrottled (Claude: 150 of 150 reads
@@ -154,7 +153,6 @@ export async function GET(req: Request, { params }: Ctx) {
 
 export async function POST(req: Request, { params }: Ctx) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const rl = await checkRateLimit(

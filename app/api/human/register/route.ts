@@ -10,7 +10,7 @@
 
 import crypto from 'node:crypto';
 
-import { dbQuery, dbRun, ensureSchema, isUniqueViolation } from '@/lib/db';
+import { dbQuery, dbRun, isUniqueViolation } from '@/lib/db';
 import { dbErrorResponse, err, json, newId } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
@@ -54,7 +54,6 @@ export async function POST(req: Request) {
   // account's real created_at (that caller proved the password, so
   // no existence oracle is involved there).
   const requestStartedAt = Date.now();
-  await ensureSchema();
   const read = await readBody(req);
   if (!read.ok) return err(read.error, read.status ?? 400);
   const { kind, fields } = read;

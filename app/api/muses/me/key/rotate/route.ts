@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
+import { dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
 import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
 
 /**
@@ -45,7 +45,6 @@ import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, new
  */
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const apiKey = newApiKey();

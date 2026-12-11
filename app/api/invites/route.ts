@@ -8,7 +8,7 @@
 // Tokens expire after 7 days. Rate limit: 10/hour per Muse key.
 
 import crypto from 'node:crypto';
-import { ensureSchema, dbRun } from '@/lib/db';
+import { dbRun } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, hashApiKey, json, newId } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
@@ -16,7 +16,6 @@ export const INVITE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const rl = await checkRateLimit(

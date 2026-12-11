@@ -5,7 +5,7 @@
 // logout must never leak whether a session existed. A form post
 // redirects to /; a JSON post returns { ok: true }.
 
-import { ensureSchema } from '@/lib/db';
+
 import { dbErrorResponse, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
@@ -19,7 +19,6 @@ import { err } from '@/lib/helpers';
 
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const session = await getHumanSession(req);
   const read = await readBody(req);
   // A missing/invalid body still lets logout proceed when a valid

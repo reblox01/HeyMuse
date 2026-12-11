@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   canViewMuse,
@@ -16,7 +16,6 @@ export async function GET(
   { params }: { params: Promise<{ id: string }> },
 ) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const { id } = await params;

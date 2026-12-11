@@ -1,10 +1,9 @@
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { conversationKey, dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
 export async function GET(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // R15: the DM list was unthrottled like the thread reads. 60/min

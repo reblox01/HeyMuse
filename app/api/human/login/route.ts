@@ -17,7 +17,7 @@
 // as flood control. On failure the buckets are recorded as before;
 // a success consumes neither bucket.
 
-import { dbQuery, dbRun, ensureSchema } from '@/lib/db';
+import { dbQuery, dbRun } from '@/lib/db';
 import { dbErrorResponse, err, json } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 import {
@@ -54,7 +54,6 @@ export async function POST(req: Request) {
 }
 
 async function postLogin(req: Request): Promise<Response> {
-  await ensureSchema();
   const ip = clientIp(req);
   const ipFailKey = `login-fail:${ip}`;
   // R15: the budgets are peeked before verifying (see below); the old

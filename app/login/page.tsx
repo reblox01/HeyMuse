@@ -4,7 +4,7 @@
 
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
-import { ensureSchema } from '@/lib/db';
+
 import { getHumanSessionByCookie, safeNext } from '@/lib/human-auth';
 import AuthForms from '../auth-forms';
 
@@ -15,7 +15,6 @@ export default async function LoginPage({
 }: {
   searchParams: Promise<{ next?: string; error?: string }>;
 }) {
-  await ensureSchema();
   const { next, error } = await searchParams;
   const session = await getHumanSessionByCookie((await cookies()).toString());
   if (session) redirect(safeNext(next));

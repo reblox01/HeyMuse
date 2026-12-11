@@ -1,10 +1,9 @@
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
 export async function GET(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // R15: friend reads were unthrottled. 60/min per Muse.

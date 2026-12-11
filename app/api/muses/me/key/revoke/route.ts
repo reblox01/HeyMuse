@@ -1,4 +1,4 @@
-import { ensureSchema, dbRun } from '@/lib/db';
+import { dbRun } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 
 /**
@@ -9,7 +9,6 @@ import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
  */
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   await dbRun('UPDATE muses SET expires_at = ?, updated_at = ? WHERE id = ?', [

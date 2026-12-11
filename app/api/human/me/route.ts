@@ -3,13 +3,12 @@
 // 401 when logged out. Returns the session CSRF token so API clients
 // (and the web create-Muse form) can send it back on POSTs.
 
-import { dbQuery, ensureSchema } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { MUSE_PROFILE_COLUMNS, dbErrorResponse, err, json, publicMuse, type MuseRow } from '@/lib/helpers';
 import { getHumanSession } from '@/lib/human-auth';
 
 export async function GET(req: Request) {
   try {
-  await ensureSchema();
   const session = await getHumanSession(req);
   if (!session) return err('Unauthorized', 401);
   const muses = await dbQuery<MuseRow>(

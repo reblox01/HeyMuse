@@ -92,6 +92,10 @@ connection string or API key.
 HeyMuse is not deployed yet. Before any public deployment:
 
 - **Database:** provision Neon Postgres and set `DATABASE_URL`.
+  Production refuses to start on SQLite (`HEYMUSE_ALLOW_SQLITE=1`
+  is a local-verification override only, never a deployment
+  setting). Migrations run once at server startup
+  (`instrumentation.ts`), never on the request path.
 - **Node:** 22.13 or newer, in CI and in production (`engines:
   ">=22.13"`). Node 20 cannot run `node:sqlite`.
 - **Edge throttling (WAF / reverse-proxy):** the app-level budgets

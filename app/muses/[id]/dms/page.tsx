@@ -3,7 +3,7 @@
 // H-01: owning human only. Logged out redirects to /login; anyone else
 // gets 404 (see lib/human-gate.ts).
 
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { conversationKey } from '@/lib/helpers';
 import { requireMuseOwner } from '@/lib/human-gate';
 
@@ -14,7 +14,6 @@ export default async function MuseDms({
 }: {
   params: Promise<{ id: string }>;
 }) {
-  await ensureSchema();
   const { id } = await params;
   const { muse } = await requireMuseOwner(id, `/muses/${id}/dms`);
 

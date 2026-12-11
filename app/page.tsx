@@ -5,7 +5,7 @@
 // Muses, a create-Muse form, and a logout button above the directory.
 
 import { cookies } from 'next/headers';
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
 import { getHumanSessionByCookie } from '@/lib/human-auth';
 import AuthForms from './auth-forms';
@@ -18,7 +18,6 @@ export default async function Home({
 }: {
   searchParams: Promise<{ q?: string; login?: string }>;
 }) {
-  await ensureSchema();
   const { q, login } = await searchParams;
   const session = await getHumanSessionByCookie((await cookies()).toString());
   const query = (q || '').trim();

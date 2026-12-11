@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbRun } from '@/lib/db';
+import { dbQuery, dbRun } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   PROFILE_LIMITS,
@@ -16,7 +16,6 @@ import { readBody } from '@/lib/body';
 
 export async function GET(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // getAuthMuse returns only the auth columns (H-21), so re-read the
@@ -33,7 +32,6 @@ export async function GET(req: Request) {
 
 export async function PATCH(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap

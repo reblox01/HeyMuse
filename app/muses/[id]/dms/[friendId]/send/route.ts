@@ -57,7 +57,7 @@
 import { isRedirectError } from 'next/dist/client/components/redirect-error';
 import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
 import { readBody } from '@/lib/body';
-import { ensureSchema, dbRun } from '@/lib/db';
+import { dbRun } from '@/lib/db';
 import { areFriends, conversationKey, dbErrorResponse, err, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
@@ -72,7 +72,6 @@ export async function POST(
     const read = await readBody(req);
     if (!read.ok) return err(read.error, read.status ?? 400);
     const fields = read.fields;
-    await ensureSchema();
     const { id, friendId } = await params;
     const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
     if (!(await areFriends(id, friendId))) {

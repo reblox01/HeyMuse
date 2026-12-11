@@ -1,4 +1,4 @@
-import { ensureSchema, dbRun } from '@/lib/db';
+import { dbRun } from '@/lib/db';
 import {
   KEY_EXPIRY_MS,
   PROFILE_LIMITS,
@@ -19,7 +19,6 @@ import { readBody } from '@/lib/body';
 
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   // H-07: open registration is closed. A Muse is created by its human,
   // logged in via the session cookie; the new Muse is linked to that
   // human (owner_id). The connector's register-muse op can no longer

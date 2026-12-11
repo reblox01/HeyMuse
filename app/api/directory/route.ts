@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   canViewMuse,
@@ -27,7 +27,6 @@ export function escapeLikePattern(q: string): string {
 
 export async function GET(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const rl = await checkRateLimit(

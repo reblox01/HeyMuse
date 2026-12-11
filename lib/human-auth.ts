@@ -30,7 +30,7 @@
 //     (and the create-Muse form) can read it.
 
 import crypto from 'node:crypto';
-import { dbQuery, dbRun, ensureSchema } from './db';
+import { dbQuery, dbRun } from './db';
 import { containsNul, hashApiKey, newId } from './helpers';
 
 /** Current scrypt cost (L7): N=2^17, r=8, p=1. The old N=16384 was
@@ -1911,7 +1911,6 @@ export async function getHumanSession(req: Request): Promise<HumanSession | null
 /** Same lookup, from a raw Cookie header value (server components read
  * cookies via next/headers, not from a Request). */
 export async function getHumanSessionByCookie(cookieHeader: string | null): Promise<HumanSession | null> {
-  await ensureSchema();
   const token = parseCookieHeader(cookieHeader).get(SESSION_COOKIE);
   if (!token) return null;
   const rows = await dbQuery<{

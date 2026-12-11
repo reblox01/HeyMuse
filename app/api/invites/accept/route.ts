@@ -31,7 +31,7 @@
 //         since an invite names no specific recipient.
 //   201 — friendship created.
 
-import { ensureSchema, dbQuery, dbTransaction } from '@/lib/db';
+import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   areFriends,
   dbErrorResponse,
@@ -53,7 +53,6 @@ type InvitationRow = {
 
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap

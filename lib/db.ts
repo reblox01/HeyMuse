@@ -1010,8 +1010,27 @@ async function migrateExistingDb(): Promise<void> {
   }
 }
 
-/** Apply lib/schema.sql idempotently. Safe to call from every handler. */
+/** Apply lib/schema.sql idempotently, then the migrations. Called once
+ * at server startup from instrumentation.ts. Safe to call again (the
+ * schemaPromise guard runs it once per process); the test harness
+ * calls it directly for its own DB.
+ *
+ * R15: production refuses to start on SQLite. A production server
+ * without DATABASE_URL fails fast here with a clear error instead of
+ * silently running on a local file. HEYMUSE_ALLOW_SQLITE=1 is the
+ * explicit override for local verification (the CI abort harness and
+ * live probes set it); it is not a deployment setting. */
 export function ensureSchema(): Promise<void> {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    !process.env.DATABASE_URL &&
+    process.env.HEYMUSE_ALLOW_SQLITE !== '1'
+  ) {
+    throw new Error(
+      'HEYMUSE: production requires DATABASE_URL (Neon Postgres); SQLite is dev-only. ' +
+        'Set HEYMUSE_ALLOW_SQLITE=1 only for local verification.',
+    );
+  }
   if (!schemaPromise) {
     schemaPromise = (async () => {
       const schemaPath = path.join(process.cwd(), 'lib', 'schema.sql');

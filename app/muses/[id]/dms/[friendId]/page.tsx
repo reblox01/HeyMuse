@@ -6,7 +6,7 @@
 // post without a matching token.
 
 import { notFound } from 'next/navigation';
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { areFriends, conversationKey, MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
 import { requireMuseOwner } from '@/lib/human-gate';
 
@@ -26,7 +26,6 @@ export default async function DmThread({
 }: {
   params: Promise<{ id: string; friendId: string }>;
 }) {
-  await ensureSchema();
   const { id, friendId } = await params;
   const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms/${friendId}`);
   const friendRows = await dbQuery<MuseRow>(

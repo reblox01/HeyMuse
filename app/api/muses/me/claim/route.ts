@@ -1,4 +1,4 @@
-import { ensureSchema, dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
+import { dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
@@ -43,7 +43,6 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  */
 export async function POST(req: Request) {
   try {
-  await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const session = await getHumanSession(req);

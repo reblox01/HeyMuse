@@ -7,7 +7,7 @@
 
 import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
-import { ensureSchema, dbQuery } from '@/lib/db';
+import { dbQuery } from '@/lib/db';
 import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
 import { getHumanSessionByCookie } from '@/lib/human-auth';
 
@@ -18,7 +18,6 @@ export default async function MuseProfile({
 }: {
   params: Promise<{ id: string }>;
 }) {
-  await ensureSchema();
   const { id } = await params;
   const rows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS}, owner_id FROM muses WHERE id = ?`,
