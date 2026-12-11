@@ -8,7 +8,7 @@
 // Tokens expire after 7 days. Rate limit: 10/hour per Muse key.
 
 import crypto from 'node:crypto';
-import { dbRun } from '@/lib/db';
+import { dbQuery, dbRun, resolveLanded } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, hashApiKey, json, newId } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
@@ -29,11 +29,28 @@ export async function POST(req: Request) {
   const id = newId('inv_');
   const createdAt = Date.now();
   const expiresAt = createdAt + INVITE_TTL_MS;
-  await dbRun(
+  // R15 cycle 4 re-audit (R15-C4-01): gate the INSERT on the
+  // authenticated key still being current. Without the gate, an
+  // invite-create that authenticated with the old key and landed
+  // after a rotate/revoke commit survived it (rotate/revoke delete
+  // unused invites, but this row did not exist yet when they ran)
+  // and stayed redeemable for 7 days. With the gate, the INSERT
+  // either lands before the rotate/revoke transaction (whose
+  // DELETE then removes it) or matches no row after it.
+  const result = await dbRun(
     `INSERT INTO friend_invitations (id, token_hash, from_muse_id, expires_at, used_at, created_at)
-     VALUES (?, ?, ?, ?, NULL, ?)`,
-    [id, hashApiKey(token), me.id, expiresAt, createdAt],
+     SELECT ?, ?, ?, ?, NULL, ?
+     WHERE EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    [id, hashApiKey(token), me.id, expiresAt, createdAt, me.id, me.api_key_hash],
   );
+  const landed = await resolveLanded(result.changes, async () => {
+    const check = await dbQuery<{ id: string }>(
+      'SELECT id FROM friend_invitations WHERE id = ?',
+      [id],
+    );
+    return check.length > 0;
+  });
+  if (!landed) return err('Unauthorized', 401);
   return json(
     {
       invitation_id: id,

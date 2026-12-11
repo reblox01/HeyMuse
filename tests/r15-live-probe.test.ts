@@ -802,6 +802,19 @@ async function phase1(): Promise<void> {
     assert.ok(list.text.includes('Confirm unfriend and block'), 'DM list unfriend has a confirmation step');
     assert.ok(profile.text.includes('Confirm revoke'), 'revoke has a confirmation step');
     assert.ok(thread.text.includes('cannot'), 'unfriend confirmation warns it cannot be undone');
+    // The confirm submit must sit inside the details element,
+    // after the summary: a one-click form beside it would pass
+    // the string checks above but not this ordering.
+    for (const [label, text, action] of [
+      ['thread', thread.text, `/api/human/muses/${a1.id}/friends/${b1.id}/unfriend`],
+      ['profile', profile.text, `/api/human/muses/${a1.id}/key/revoke`],
+    ] as const) {
+      const detailsAt = text.indexOf('<details');
+      const summaryAt = text.indexOf('<summary');
+      const formAt = text.indexOf(`action="${action}"`);
+      assert.ok(detailsAt >= 0 && detailsAt < summaryAt && summaryAt < formAt,
+        `${label} confirm form is nested after summary inside details`);
+    }
   });
   await check('(N4) human unfriend works, non-owner gets 404', async () => {
     const nonOwner = await req('POST', `/api/human/muses/${a1.id}/friends/${d1.id}/unfriend`, {
