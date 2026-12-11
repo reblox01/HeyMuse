@@ -14,7 +14,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { neon } from '@neondatabase/serverless';
+import { neon, types } from '@neondatabase/serverless';
 
 let sqliteDb: DatabaseSync | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -40,6 +40,16 @@ function getSqlite(): DatabaseSync {
 
 function getNeon() {
   if (!neonSql) {
+    // R15: Postgres BIGINT (int8, OID 20) comes back as a STRING by
+    // default (pg-types). Every created_at / expires_at / reset_at
+    // column is a BIGINT millisecond epoch, and the app treats it as
+    // a number everywhere: on Neon, GET returned created_at as a
+    // string while POST returned a number, so cursors and
+    // comparisons broke across backends. Parse int8 as a JS Number.
+    // All our int8 values are millisecond epochs (< 2^53), so no
+    // precision is lost. Set once, before the first query; types is
+    // module-level in the driver, so this covers every later call.
+    types.setTypeParser(20, (val: string) => Number(val));
     neonSql = neon(process.env.DATABASE_URL as string);
   }
   return neonSql;
