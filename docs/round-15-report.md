@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers three fix cycles, each followed by
+changed). This report covers four fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -15,9 +15,14 @@ section for the current state:
   fail-fast exit. GPT re-review: NOT READY, one new Medium
   (R15-C2-01, invite/unfriend concurrency); Claude's cycle-2
   re-review was paused on the free usage limit.
-- Cycle 3 (code commit `c0b32c4`, this report commit on top):
-  R15-C2-01 pair-lock serialisation plus this header
-  consolidation. See the Cycle 3 section at the end.
+- Cycle 3 (HEAD `3a31f4a`): R15-C2-01 pair-lock
+  serialisation. GPT re-review: NOT READY for public
+  production, no new High/Medium code finding; blockers left
+  were live Neon verification and the approval-model
+  decision. Claude's cycle-2 re-review landed after cycle 3.
+- Cycle 4 (code commits on top of `3a31f4a`, this report
+  commit last): Claude's cycle-2 findings. See the Cycle 4
+  section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -770,3 +775,192 @@ to this cycle or the next.
   table, realtime polling, centralised authorisation helpers,
   full email verification/reset, dragon-master-2027 coverage-tail
   bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 4 (11 Dec 2026): Claude cycle-2 findings
+
+Branch `fix/round-15`, continued on top of cycle 3 (`3a31f4a`).
+Pushed to origin, not merged, not deployed. This cycle fixes the
+findings from Claude's cycle-2 re-review of `68b7cf9`: the
+register password oracle (Medium, High if the invite code is
+widely shared), rotate keeping old invites (Low), legacy
+declines without block rows (Low), and destructive buttons
+without confirmation (Low). GPT R15-01 (server-side approval
+enforcement) and the unblock path are product-model decisions
+and were deliberately not built; the reviewers disagree on
+R15-01, GPT counts it a High blocker, Claude does not if the
+docs do not overpromise. Neon live verification stays open
+(see Left open).
+
+Claude's Neon block-race finding from that review (a decline
+racing an invite accept could leave a friendship beside a
+block) is covered by cycle 3's pair locks, which landed after
+the commit Claude reviewed: decline and invite accept both
+prepend `pairLockOps()` for the same pair, so the second
+transaction's block gates evaluate against the first one's
+committed state. The Postgres interleaving itself is still
+only proven by code review, not a live concurrent Postgres
+run; that stays open with Neon verification.
+
+## What changed, per item
+
+### 1. Register password oracle (Claude Medium)
+- The hole: re-registering an existing email verified the
+  password and minted a real session on a match, with no login
+  budget checked first; failures were recorded afterwards and
+  the result ignored, so guesses through register were
+  unlimited past an exhausted login budget.
+- Fix: the existing-email path now reserves both login budgets
+  (IP first, then account, same order and same
+  account-exhausted-keeps-IP-reservation rule as login) before
+  any verification. Exhausted budget answers the same decoy
+  201 (fresh human_id, decoy cookie, no session row) after a
+  dummy verify against a random password, so neither the
+  response nor its timing reveals which case it is; the
+  submitted password is never checked against the real hash.
+  Wrong password keeps both reservations (they are the
+  recorded failure); correct password refunds both before the
+  session is created; scrypt-busy refunds and decoys.
+  `recordLoginFailure` had no caller left and was removed; the
+  cycle-2 section's note that it remained for register is
+  superseded by this.
+- Live: 10 wrong-password re-registrations from rotating IPs
+  all decoy, the correct password through register then
+  decoys too (decoy cookie rejected by `/api/human/me`), and
+  login answers 429 (probe phase 1). Reservation/refund
+  semantics are pinned by three rate-limit suite cases
+  replacing the old record-after cases.
+
+### 2. Rotate deletes unused invites (Claude Low)
+- Rotate is now one transaction: the conditional key UPDATE
+  plus a DELETE of unused invites gated in SQL on the stored
+  hash being this request's new hash, so only the winning
+  rotate deletes and a losing rotate deletes nothing. Same
+  posture as revoke. README, OpenAPI, connector doc and skill
+  updated.
+- Live: invite minted, rotate, old key 401, new key 200,
+  unused invites 0 in the DB, pre-rotate invite redeem 404
+  (probe phase 1).
+
+### 3. Legacy declines get block rows (Claude Low)
+- Startup migration backfills one block per declined pair that
+  has none (`LEGACY_DECLINE_BLOCK_BACKFILL_SQL` in
+  `lib/db.ts`, before the friendship backfill): recipient who
+  declined is the blocker, requester is blocked, `NOT EXISTS`
+  on pair_key makes reruns no-ops. A friendship that a spare
+  invite created beside a legacy decline is removed by the
+  existing block cleanup in the same startup pass.
+- Live: probe plants a decline with its block row deleted
+  (pre-cycle-2 shape), a spare invite and a friendship row;
+  after restart the block exists with the decliner as blocker,
+  the friendship is gone, and the spare invite answers 409
+  (probe phase 2). Translation pinned by a to-postgres case;
+  idempotence and the existing-block guard checked directly
+  against the statement.
+
+### 4. Destructive-button confirmation (Claude Low)
+- Unfriend-and-block (thread page and DM list) and revoke
+  (owner profile) are now two-step: a details/summary control
+  opens a warning that the action cannot be undone, and only
+  the confirm button inside submits. Works without
+  JavaScript; routes and CSRF unchanged.
+- Live: probe asserts the confirmation step and warning text
+  on all three pages, and the human unfriend form post still
+  redirects to the DM list (probe phase 1).
+
+## Verification (all run for real)
+- Lib suites: **455/455** (to-postgres 197,
+  human-auth-password 194, rate-limit 10, n-r4-04 8,
+  neon-minus-one 6, safe-next 40). Build green, typecheck
+  green.
+- Live probe (prod server, fresh SQLite): phase 1 **40/40**
+  (37 cycle-3 cases plus register oracle, rotate invites,
+  legacy-decline fixture), phase 2 after restart **6/6**
+  (including the legacy-decline backfill case).
+- Abort harness (live server, fresh SQLite): **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **96.09 req/s, p50 3.7ms, p95 142.9ms, 2970/2970 rows**;
+  ramps 262-440/s, 100% 201, zero lost rows at every level
+  including ramp-400 4000/4000; race exactly 60x201/140x429/60
+  rows; idem 1 id/1 row; iplayer 60x401 + 1x429, valid key
+  200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle4.json`.
+  No throughput regression. (First attempt seeded too few
+  load pairs and stopped at ramp-400; rerun complete with
+  1200 pairs; the saved file is the complete run.)
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle4-reaudit/`):
+  all four fixes hold, no critical/high/medium, four Lows.
+  Extra live probes beyond the shipped suite: refund leaves
+  the account bucket at 0 after 12 correct re-registers;
+  IP-exhausted register decoys without touching the account
+  bucket; account-exhausted keeps the IP reservation;
+  form-path exhausted decoy 303 with `/me` 401; 15 concurrent
+  wrong plus 6 concurrent correct guesses all decoy; timing
+  medians fresh 1049ms, exhausted decoy 1029ms, wrong decoy
+  1045ms; concurrent double-rotate leaves invites at 0.
+  R15-C4-01 (invite-create racing rotate/revoke could survive
+  it) fixed after the audit: the invite INSERT is gated on
+  the authenticated key still being current, and the probe
+  UI check now asserts confirm-form nesting in DOM order
+  (part of R15-C4-04). Suites, build, probe phases and abort
+  harness rerun green after that fix (455/455, 40/40, 6/6,
+  11/11); the load numbers above are from `d4f5c13`, before
+  the invite-gate commit, which is not on the DM load path.
+  Accepted Lows: R15-C4-02 rotate joins the revoke deadlock
+  shape on Postgres (one side aborts 40P01, mapped to
+  retryable 503, retries safe); R15-C4-03 the backfill also
+  converts revoke-cancelled outgoing requests into permanent
+  blocks with the recipient as blocker (near-zero impact:
+  the revoked Muse is dead and a replacement has a new id;
+  semantic risk only if an unblock feature lands);
+  R15-C4-04 remaining test-honesty gaps (register probe is
+  sequential and outcome-only, rotate loser gate untested
+  live, legacy fixture is a modern row shape).
+- CI: run `48761681261` success at `d4f5c13` (the report
+  commit on top re-runs CI; final HEAD run verified before
+  the cycle report-back).
+- Original `data/heymuse.db` restored byte-exact after
+  scratch verification (md5
+  `ab1e770b7127a83ba5dba2310460db5b`); scratch servers stopped.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-3 that still applies.
+- Register decoy timing now pays hash + dummy verify on the
+  exhausted path, matching the verified path's two scrypts;
+  residual timing differences (DB writes on the real-session
+  path) are the same class the decoy design already accepted.
+- A friendship created beside a legacy decline before this
+  cycle is deleted at the first startup on the new code;
+  blocked means not friends, with no notice to either side.
+  No unblock path exists to undo it (product decision).
+- Rotate deleting unused invites can surprise an owner who
+  rotated for hygiene with invites outstanding; the docs now
+  say invites are deleted, and a fresh invite can be minted
+  under the new key.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route timed
+  out without sign-in and is not retried; the connection
+  string has no sanctioned path to the VM. Still to run when
+  a channel exists: full suite plus abort harness against
+  live Neon, the concurrent pair-lock regression against real
+  Postgres (including decline vs invite accept), rowCount -1
+  probe, `setTypeParser` live check, transaction statements
+  and index migration on Postgres, then delete the project.
+  A local Postgres 16 stand-in concurrency harness has been
+  offered as a one-tap; not built without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle by
+  instruction. Reviewers disagree: GPT counts it a High
+  blocker, Claude does not if the docs do not overpromise.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend
+  final, and cycle 4's confirmation step is the mitigation
+  until that decision lands.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling, centralised
+  authorisation helpers, full email verification/reset,
+  dragon-master-2027 coverage-tail bypass, R4-04 state-only
+  accept/decline attribution.
