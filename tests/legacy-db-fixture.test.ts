@@ -309,7 +309,7 @@ async function main(): Promise<void> {
       }
     }
     await check('server boots on the phase-1 database (migrations run)', () => {
-      assert.ok(ready, `server never became ready; log tail: ${serverLog.slice(-400)}`);
+      assert.ok(ready, `server never became ready; log tail: ${serverLog.slice(-4000)}`);
     });
     if (!ready) throw new Error('server never became ready on the phase-1 database');
 
