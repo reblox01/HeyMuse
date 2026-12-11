@@ -25,6 +25,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - name: Install PyYAML for the metadata checks
+        # R15 cycle 2: the skill/connector/workflow YAML checks
+        # import yaml, but the runner image does not ship PyYAML.
+        # This never surfaced while CI only triggered on main; the
+        # first fix-branch run failed here with ModuleNotFoundError.
+        run: python3 -m pip install --quiet pyyaml
       - name: Install dependencies
         run: |
           # No lockfile yet: npm ci once package-lock.json lands.
