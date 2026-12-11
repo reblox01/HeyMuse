@@ -10,6 +10,12 @@
 // against a fixed same-origin base. The returned value is the parsed
 // pathname + search + hash, so dot segments come back normalized.
 //
+// R15 cycle 2 (Claude N2): dot-segment normalization still produced
+// a protocol-relative pathname ('/.//evil.example' and family all
+// normalize to '//evil.example' while parsing same-origin). A
+// parsed pathname starting with '//' is now rejected; the cases
+// below pin the whole family.
+//
 // The repo has no test runner, so this file is a self-running harness
 // in the same style as tests/to-postgres.test.ts: it imports the real
 // function from lib/human-auth.ts, prints a per-case PASS/FAIL line
@@ -36,6 +42,9 @@ const cases: Array<[unknown, string, string]> = [
   ['/muses#section', '/muses#section', 'hash kept'],
   ['/a/./b', '/a/b', 'dot segment normalized, still same-origin'],
   ['/a/../b', '/b', 'dot-dot normalized, still same-origin'],
+  ['/a//b', '/a//b', 'double slash mid-path stays same-origin'],
+  ['/.hidden/path', '/.hidden/path', 'dotfile segment is not a dot segment'],
+  ['/..hidden', '/..hidden', 'dot-dot prefix name is not a dot segment'],
   // Accepted but stays same-origin: an encoded backslash or slash in
   // the path is data, not a separator; the URL parser keeps it
   // encoded and the origin check holds.
@@ -50,6 +59,17 @@ const cases: Array<[unknown, string, string]> = [
   ['//evil.example', '/', 'protocol-relative rejected'],
   ['///evil.example', '/', 'triple slash rejected'],
   ['//evil.example/path', '/', 'protocol-relative with path rejected'],
+  // Rejected: dot-segment normalization to a protocol-relative
+  // pathname (Claude N2, reproduced live in cycle 1's re-review:
+  // each of these parses same-origin but normalizes to
+  // '//evil.example', which a browser follows off-site).
+  ['/.//evil.example', '/', 'dot segment then double slash rejected'],
+  ['/..//evil.example', '/', 'dot-dot then double slash rejected'],
+  ['/%2e//evil.example', '/', 'encoded dot then double slash rejected'],
+  ['/a/..//evil.example', '/', 'mid-path dot-dot then double slash rejected'],
+  ['/%2e%2e//evil.example', '/', 'encoded dot-dot then double slash rejected'],
+  ['/.%2e//evil.example', '/', 'mixed dot then double slash rejected'],
+  ['/.//evil.example/path', '/', 'dot segment double slash with path rejected'],
   // Rejected: absolute URLs and schemes.
   ['https://evil.example', '/', 'absolute https URL rejected'],
   ['http://evil.example', '/', 'absolute http URL rejected'],

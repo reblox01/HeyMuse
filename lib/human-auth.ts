@@ -1997,13 +1997,21 @@ export function ensureAnonCsrf(req: Request): { token: string; setCookie: string
  * '/\evil.example': browsers normalize the backslash to a slash
  * when following a redirect, turning it into the protocol-relative
  * URL //evil.example (Claude and GPT round-15, live-confirmed).
- * The new check rejects backslashes and control characters
- * outright, requires a single leading slash, and verifies the
- * result by parsing it against a fixed same-origin base: anything
- * that does not resolve to a path on this origin is rejected. The
- * returned value is the parsed pathname + search + hash, so
- * '/a/./b' and '/a/../b' come back normalized to their same-origin
- * form. */
+ * The check rejects backslashes and control characters outright,
+ * requires a single leading slash, and verifies the result by
+ * parsing it against a fixed same-origin base: anything that does
+ * not resolve to a path on this origin is rejected. The returned
+ * value is the parsed pathname + search + hash, so '/a/./b' and
+ * '/a/../b' come back normalized to their same-origin form.
+ *
+ * R15 cycle 2 (Claude N2): that was not enough. Dot-segment
+ * normalization can still produce a protocol-relative pathname:
+ * '/.//evil.example', '/..//evil.example', '/%2e//evil.example'
+ * and '/a/..//evil.example' all parse same-origin but normalize to
+ * pathname '//evil.example', which a browser follows to the
+ * attacker host. Cycle 1 claimed safeNext was hardened and
+ * live-proved; the claim covered only the backslash family. A
+ * parsed pathname starting with '//' is now rejected outright. */
 export function safeNext(raw: unknown): string {
   if (typeof raw !== 'string' || raw.length === 0) return '/';
   if (/[\\\x00-\x1f\x7f]/.test(raw)) return '/';
@@ -2015,6 +2023,7 @@ export function safeNext(raw: unknown): string {
     return '/';
   }
   if (url.origin !== 'https://heymuse.local') return '/';
+  if (url.pathname.startsWith('//')) return '/';
   return url.pathname + url.search + url.hash;
 }
 
