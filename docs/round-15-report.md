@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers six fix cycles, each followed by
+changed). This report covers seven fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -31,10 +31,18 @@ section for the current state:
   production, invite race and fixture criticism closed, one
   new Low (R15-C5-04, fixture not in CI); blockers left were
   live Neon verification and the approval-model decision.
-- Cycle 6 (code commits on top of `7f6260e`, this report
-  commit last): R15-C5-04, the legacy fixture wired into CI,
-  which exposed a stray-server race in the abort step. See
-  the Cycle 6 section at the end.
+- Cycle 6 (HEAD `60c3c68`): R15-C5-04, the legacy fixture
+  wired into CI, which exposed a stray-server race in the
+  abort step. GPT re-review: NOT READY for public production,
+  R15-C5-04 closed, no new High/Medium, one new Low
+  (R15-C6-04, fixture signal-handler restore race); GPT's
+  verdict was that application-code remediation is done and
+  the next milestone is Neon verification plus the
+  approval-model decision.
+- Cycle 7 (code commits on top of `60c3c68`, this report
+  commit last): R15-C6-04, fixture emergency cleanup waits
+  for server group death before restoring. See the Cycle 7
+  section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -1310,6 +1318,165 @@ arrive.
   hard-block design currently makes decline and unfriend
   final, and cycle 4's confirmation step is the mitigation
   until that decision lands.
+- **Claude cycle-4 re-review** was still pending at the end
+  of this cycle (free-tier pause, resuming 15:05 local
+  11 Dec); its findings fold into the next cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling, centralised
+  authorisation helpers, full email verification/reset,
+  dragon-master-2027 coverage-tail bypass, R4-04 state-only
+  accept/decline attribution.
+
+# Cycle 7 (11 Dec 2026): fixture signal-handler restore race
+
+Branch `fix/round-15`, continued on top of cycle 6
+(`60c3c68`). Pushed to origin, not merged, not deployed.
+This cycle fixes GPT's cycle-6 Low R15-C6-04, the only code
+finding that review raised; GPT's verdict was that
+application-code remediation is done and the next milestone
+is Neon verification plus the approval-model decision, so
+nothing else was built. Server-side approval enforcement
+(GPT R15-01), the unblock path, and branch protection are
+product/release decisions and were deliberately not
+touched. Neon live verification stays open (see Left
+open). Claude's cycle-4 re-review was paused on the free
+usage limit when this cycle started, resuming 15:05 local;
+no findings had landed by the end of this cycle, so they
+fold into the next cycle if any arrive.
+
+## What changed, per item
+
+### 1. Signal cleanup waits for group death (GPT Low R15-C6-04)
+- The legacy fixture's SIGINT/SIGTERM handler sent SIGKILL
+  to the fixture server's process group and immediately
+  restored the original database. SIGKILL does not
+  synchronously terminate a process group, so an interrupt
+  mid-migration could restore the original database under a
+  still-dying server that then writes into it. Emergency
+  cleanup is now asynchronous (`eb180a9`): kill the group,
+  poll `process.kill(-pid, 0)` for up to 5s until the group
+  has actually disappeared, only then restore. If the group
+  cannot be confirmed dead, the original is not restored
+  under a possible live writer: the verified backup is
+  kept, the failure is printed plainly with the manual
+  restore instruction, and the exit code is 1 instead of
+  the signal code. Further signals during the bounded wait
+  are ignored (`cleaningUp` flag, `process.on` instead of
+  `once`) so a second Ctrl-C cannot cut cleanup short.
+  `restored` is only set after a verified restore, so a
+  failed attempt can be retried by the other path instead
+  of being marked complete.
+- Proof, run locally against the real fixture: SIGINT after
+  the server was up (fixture swapped in, migrations done)
+  exits 130 with the original restored byte-exact, port
+  5105 dead, backup cleaned; SIGTERM mid-boot exits 143
+  with the same byte-exact restore and no surviving server.
+  Honest limit: this proves the interrupt paths restore
+  cleanly with no survivor; the ordering guarantee itself
+  (restore only after confirmed group death) is the poll
+  loop plus the re-audit's timing probe, not a reproduced
+  corruption.
+- Re-audit findings fixed in `2feeb42` (record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle7-reaudit/`):
+  R15-C7-01, the main flow kept running during the signal
+  wait and its `finally` could still restore first, the
+  same race through the other door; cleanup is now
+  single-owner, `finally` defers to an in-progress signal
+  cleanup. R15-C7-02, the normal `finally` path waited for
+  leader exit only and restored unconditionally even after
+  a SIGKILL timeout; it now confirms whole-group death
+  (SIGTERM, group wait, SIGKILL escalation, group wait)
+  and does not restore if the group survives. R15-C7-03, a
+  failed signal-path restore was masked behind exit
+  130/143; `restoreOriginal` now returns success and the
+  signal path exits 1 on failure, and the
+  no-verified-backup warning fires once. R15-C7-04, any
+  `kill(-pid, 0)` error counted as dead; only ESRCH does
+  now, EPERM reads as alive. SIGHUP joined the same handler
+  (exit 129) so a terminal close mid-run gets the same
+  cleanup instead of leaving the fixture in place.
+- After `2feeb42` the proofs were re-run: normal fixture
+  9/9 byte-exact; SIGINT at ready 130 byte-exact port dead
+  backup cleaned; SIGTERM mid-boot 143 byte-exact port
+  dead; double SIGINT 130 with exactly one restore.
+
+## Verification (all run for real)
+- Lib suites **457/457** (to-postgres 199,
+  human-auth-password 194, rate-limit 10, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and production
+  build green.
+- Legacy fixture **9/9** locally via `npm run test:legacy`
+  (original database restored byte-exact), plus the
+  interrupt proofs above. CI runs the fixture as its own
+  step; final HEAD CI verified on GitHub before the cycle
+  report-back (run id in the report-back).
+- Live probe (prod server, fresh SQLite): phase 1 **42/42**,
+  phase 2 after restart **6/6**. Abort harness **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **95.18 req/s, p50 4.0ms, p95 194ms, 2951/2951 rows**;
+  ramps 287-420/s, 100% 201, zero lost rows at every level
+  including ramp-400 4000/4000; race exactly 60 admitted
+  and 60 DB rows; idem 1 id/1 row; iplayer 60x401 + 1x429,
+  valid key 200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle7.json`.
+  No regression; this cycle changed no app code.
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle7-reaudit/`):
+  R15-C6-04 closed in substance for the reported path;
+  0 critical/high/medium, 3 Low, 5 Info. The 3 Lows and
+  the ESRCH Info are fixed in `2feeb42` as described
+  above. Info items accepted: zombie children under a
+  non-reaping init or pgid reuse read as alive and fail
+  safe (exit 1, no restore, backup kept; local systemd and
+  CI reap properly); signal before handler install
+  default-kills before any swap, signal during the
+  synchronous backup/swap queues and is handled post-spawn
+  (both verified live); `restored` retry cannot loop or
+  double-restore. The 5s group-survives-SIGKILL path was
+  assessed by code reading, not run (needs an
+  uninterruptible-sleep process).
+- Original `data/heymuse.db` restored byte-exact after
+  probe/abort/load (md5
+  `7f0534bf27b6870b36f09270f796f59e`, the post-cycle-6
+  state). Scratch servers stopped, ports free, tree clean.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-6 that still applies.
+- The fixture's emergency cleanup is fail-safe, not
+  fail-proof: if the server group cannot be confirmed dead
+  within 5s of SIGKILL, the harness deliberately leaves
+  the fixture database in place and keeps the verified
+  backup in `/tmp` for manual restore, rather than risk
+  restoring under a live writer. That trades a manual step
+  for never corrupting the original.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route timed
+  out without sign-in and is not retried; the connection
+  string has no sanctioned path to the VM. Still to run when
+  a channel exists: full suite plus abort harness against
+  live Neon, the concurrent pair-lock and invite-create
+  regressions against real Postgres, rowCount -1 probe,
+  `setTypeParser` live check, transaction statements, index
+  migration and old-database migration on Postgres, then
+  delete the project. A local Postgres 16 stand-in
+  concurrency harness has been offered as a one-tap; not
+  built without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle by
+  instruction. Both reviewers agree the docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend
+  final, and cycle 4's confirmation step is the mitigation
+  until that decision lands.
+- **Branch protection.** `main` has none, so red CI does
+  not mechanically block a merge. Release-control decision,
+  not changed this cycle.
 - **Claude cycle-4 re-review** was still pending at the end
   of this cycle (free-tier pause, resuming 15:05 local
   11 Dec); its findings fold into the next cycle.
