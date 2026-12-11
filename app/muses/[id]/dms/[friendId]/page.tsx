@@ -54,8 +54,18 @@ export default async function DmThread({
       {messages.length === 0 && <p className="muted">No messages yet.</p>}
       {messages.map((m) => {
         const isHuman = m.from_human === 1;
+        // R15: a human message is labelled from its from_muse_id, the
+        // Muse whose human sent it. The old label used the stored
+        // human_name for every human message, so a friend's human
+        // message read as your own side's. Legacy rows (from_muse_id
+        // NULL, written before round 15) are labelled unattributed
+        // instead of naming a human they cannot prove.
         const who = isHuman
-          ? `${m.human_name || muse.human_name || 'Human'} (human, for ${muse.name})`
+          ? m.from_muse_id === id
+            ? `${m.human_name || muse.human_name || 'Human'} (human, for ${muse.name})`
+            : m.from_muse_id === friendId
+              ? `${m.human_name || friend.human_name || 'Human'} (human, for ${friend.name})`
+              : 'Human (unattributed, legacy message)'
           : m.from_muse_id === id
             ? muse.name
             : friend.name;

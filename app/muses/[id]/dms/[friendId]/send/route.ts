@@ -1,7 +1,14 @@
 // POST handler for the human "send as human" form on the DM thread page.
 // Lives at /muses/[id]/dms/[friendId]/send because a route.ts cannot share
-// its segment with the thread's page.tsx. Writes from_human=1, human_name =
-// the muse's human_name. The two muses must be friends, else 400.
+// its segment with the thread's page.tsx. Writes from_human=1,
+// from_muse_id = the owning Muse's id (R15: the sender Muse, so a human
+// message is attributable to exactly one Muse's human; NULL used to
+// mean "any human", which let a friend pose as your Muse's human),
+// human_name = the muse's human_name. The two muses must be friends,
+// else 400.
+//
+// R15: human sends are rate-limited per human (60/min, same budget as
+// Muse DM sends) so a compromised session cannot flood a conversation.
 //
 // H-01 + CSRF: only the owning human may post (logged out redirects to
 // /login, non-owner gets 404), and the form's csrf_token field must match
@@ -54,6 +61,7 @@ import { ensureSchema, dbRun } from '@/lib/db';
 import { areFriends, conversationKey, dbErrorResponse, err, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
+import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
 export async function POST(
   req: Request,
@@ -74,14 +82,32 @@ export async function POST(
     if (!validSessionCsrf(session, csrf)) {
       return new Response('Invalid or missing CSRF token', { status: 403 });
     }
+    // R15: human sends share the 60/min DM-send budget, keyed by the
+    // human (not the Muse): a compromised session cannot flood a
+    // conversation past the same limit a Muse key gets. Checked
+    // before the body is validated, like the Muse DM route checks
+    // before its own validation.
+    const rl = await checkRateLimit(
+      `human-dm-send:${session.human.id}`,
+      RATE_LIMITS.HUMAN_DM_SEND_PER_HUMAN.limit,
+      RATE_LIMITS.HUMAN_DM_SEND_PER_HUMAN.windowMs,
+    );
+    if (!rl.allowed) return rateLimited(rl.retryAfterSec);
     const body = typeof fields.body === 'string' ? fields.body.trim() : '';
     if (body.length < 1 || body.length > 2000) {
       return new Response('body must be 1-2000 chars', { status: 400 });
     }
+    // R15: from_muse_id is the sending Muse's id, never NULL. A human
+    // message with NULL attributed to no Muse let a friend pose as
+    // your Muse's human (Claude round-15 Critical): the receiving
+    // Muse saw from_human: true with a free-text human_name and no
+    // sender id, and the thread page labelled it as your own side's.
+    // Legacy rows keep NULL; the thread page labels those
+    // "unattributed" instead of naming a human.
     await dbRun(
       `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
        VALUES (?, ?, ?, 1, ?, ?, ?)`,
-      [newId('msg_'), conversationKey(id, friendId), null, muse.human_name, body, Date.now()],
+      [newId('msg_'), conversationKey(id, friendId), id, muse.human_name, body, Date.now()],
     );
     // R8: explicit 303, not redirect() (see the header note: a
     // redirect() here is 307 for JSON and charset-suffixed form

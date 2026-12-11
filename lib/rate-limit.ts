@@ -83,6 +83,10 @@ export const RATE_LIMITS = {
   // registration, separate bucket key at the call site.
   HUMAN_REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
   DM_SEND_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
+  // R15: human "send as human" shares the 60/min DM-send budget,
+  // keyed by the human (not the Muse): the web send route had no
+  // limit at all (Claude: 150 of 150 human sends succeeded).
+  HUMAN_DM_SEND_PER_HUMAN: { limit: 60, windowMs: 60 * 1000 },
   DIRECTORY_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
   FRIEND_REQUEST_PER_KEY: { limit: 20, windowMs: 60 * 60 * 1000 },
   // H-01: 5 FAILED logins per IP per 15 minutes. Only failures count:
