@@ -6,6 +6,8 @@ import {
   getAuthMuse,
   isValidMuseId,
   json,
+  newId,
+  pairKey,
 } from '@/lib/helpers';
 
 /**
@@ -21,6 +23,18 @@ import {
  * dedicated rate limit. 404 when the id is malformed or the two are
  * not friends (no existence leak beyond the friendship itself,
  * which the caller already knows).
+ *
+ * Re-audit M-1: an invite-accepted friendship has NO friend_requests
+ * row, so the UPDATE above marks nothing and the unfriend did not
+ * block a re-request. The third op inserts a 'declined' tombstone
+ * row for the pair when no request row exists (WHERE NOT EXISTS on
+ * pair_key, so it never duplicates a row the UPDATE just marked).
+ * The request route blocks on ANY declined row for the pair_key,
+ * in either direction, so the tombstone closes the loop for
+ * invite-created friendships exactly as the UPDATE does for
+ * request-created ones. The tombstone is 'declined', never
+ * 'accepted', so the startup backfill cannot resurrect the
+ * friendship from it.
  */
 export async function POST(
   req: Request,
@@ -44,6 +58,13 @@ export async function POST(
                   OR (from_muse_id = ? AND to_muse_id = ?))
                 AND status = 'accepted'`,
         params: [me.id, friendId, friendId, me.id],
+      },
+      {
+        // Re-audit M-1 tombstone: only when no request row exists
+        // for the pair (invite-created friendships have none).
+        sql: `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
+              SELECT ?, ?, ?, ?, 'declined', ? WHERE NOT EXISTS (SELECT 1 FROM friend_requests WHERE pair_key = ?)`,
+        params: [newId('fr_'), me.id, friendId, pairKey(me.id, friendId), Date.now(), pairKey(me.id, friendId)],
       },
     ]);
     return json({ unfriended: true, friend_id: friendId });

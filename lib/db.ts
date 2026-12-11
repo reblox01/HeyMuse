@@ -842,6 +842,18 @@ export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
       if (/^\s*(SELECT|WITH)\b/i.test(op.sql)) {
         const rows = stmt.all(...(op.params ?? []));
         out.push({ changes: 0, rows: rows as Record<string, unknown>[] });
+      } else if (/\bRETURNING\b/i.test(op.sql)) {
+        // Re-audit L-2: INSERT/UPDATE/DELETE ... RETURNING returns
+        // rows on Neon but DatabaseSync's run() discards them, so
+        // the SQLite side silently returned { changes: n, rows: [] }
+        // while Neon returned the rows. Route RETURNING statements
+        // through all() like SELECTs, with changes = rows returned,
+        // so both backends agree. (The DM-send upsert is the live
+        // caller: its RETURNING count, reset_at now comes back on
+        // SQLite too; the route only reads changes, so behaviour is
+        // unchanged there.)
+        const rows = stmt.all(...(op.params ?? [])) as Record<string, unknown>[];
+        out.push({ changes: rows.length, rows });
       } else {
         const info = stmt.run(...(op.params ?? []));
         out.push({ changes: Number(info.changes), rows: [] });

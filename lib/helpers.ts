@@ -2,7 +2,7 @@
 
 import crypto from 'node:crypto';
 import { dbQuery, isSqliteBusy, isUniqueViolation } from './db';
-import { RATE_LIMITS, checkRateLimit, clientIp } from './rate-limit';
+import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from './rate-limit';
 
 /** Thrown by getAuthMuse when the per-IP authenticated-call budget is
  * exhausted. dbErrorResponse maps it to 429 with Retry-After, so every
@@ -183,10 +183,10 @@ export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
   if (e instanceof AuthFloodError) {
-    return new Response('Too many requests', {
-      status: 429,
-      headers: { 'Retry-After': String(e.retryAfterSec) },
-    });
+    // Re-audit L3: the same JSON 429 shape as every other rate
+    // limit (rateLimited), not a bare text/plain body. Status and
+    // Retry-After are unchanged.
+    return rateLimited(e.retryAfterSec);
   }
   console.error('[heymuse-db]', e);
   return err('Internal server error', 500);

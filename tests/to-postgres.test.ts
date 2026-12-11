@@ -1105,6 +1105,16 @@ SELECT $1, $2, $3, $4, $5, $6 FROM rate_limit_buckets WHERE bucket_key = $7 AND 
     `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
 SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse_id = $7`,
   ],
+  // Re-audit M-1: the unfriend tombstone (same SQL text as the
+  // route; the risky shape is the placeholder inside the WHERE NOT
+  // EXISTS subquery, which must become $6, not restart the count).
+  [
+    'unfriend declined-tombstone insert translates its six placeholders in order',
+    `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
+              SELECT ?, ?, ?, ?, 'declined', ? WHERE NOT EXISTS (SELECT 1 FROM friend_requests WHERE pair_key = ?)`,
+    `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
+              SELECT $1, $2, $3, $4, 'declined', $5 WHERE NOT EXISTS (SELECT 1 FROM friend_requests WHERE pair_key = $6)`,
+  ],
   [
     'rate-limit conditional delete of one expired bucket',
     RATE_LIMIT_DELETE_KEY_SQL,

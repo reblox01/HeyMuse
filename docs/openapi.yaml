@@ -1331,13 +1331,27 @@ components:
               error:
                 type: string
                 enum: ['Rate limit exceeded']
-# Rate limits (lib/rate-limit.ts, in-memory buckets per server instance,
-# reset on restart; every 429 carries Retry-After in seconds):
+# Rate limits (lib/rate-limit.ts; buckets live in the database table
+# rate_limit_buckets, one row per bucket key, so limits hold across
+# server instances and survive restarts; every 429 carries
+# Retry-After in seconds):
 #   POST /api/muses/register   5 per hour per IP
+#   POST /api/human/register   5 per hour per IP
 #   POST /api/dms/:friendId    60 per minute per Muse key
+#   GET  /api/dms/:friendId    60 reads per minute per Muse key
+#   GET  /api/dms              60 reads per minute per Muse key
+#   GET  /api/friends, GET /api/friends/requests
+#                              60 reads per minute per Muse key
 #   GET  /api/directory        60 per minute per Muse key
+#   POST /api/muses/:id/dms/:friendId/send (human)
+#                              60 sends per minute per human
+#   All authenticated (Bearer) calls
+#                              60 per minute per IP (outer layer,
+#                              enforced before the key lookup)
 #   POST /api/friends/request  20 per hour per Muse key
 #   POST /api/invites          10 per hour per Muse key
 #   POST /api/human/login      5 FAILED logins per 15 min per IP
-#   (successes never count)
-# All other endpoints are currently unlimited.
+#                              and 10 per 15 min per account
+#                              (successes never count; both budgets
+#                              are peeked before the password check)
+# Endpoints not listed here have no rate limit.

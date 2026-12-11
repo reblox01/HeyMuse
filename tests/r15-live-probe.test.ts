@@ -228,8 +228,9 @@ async function phase1(): Promise<void> {
   const b1 = await createMuse(sessionB, csrfB, `probe-b1-${TAG}`);
   const c1 = await createMuse(sessionA, csrfA, `probe-c1-${TAG}`);
   const d1 = await createMuse(sessionB, csrfB, `probe-d1-${TAG}`, 'invite-only');
-  await check('setup: four muses created', async () => {
-    assert.ok(a1.id.startsWith('muse_') && b1.id.startsWith('muse_') && c1.id.startsWith('muse_') && d1.id.startsWith('muse_'));
+  const e1 = await createMuse(sessionB, csrfB, `probe-e1-${TAG}`);
+  await check('setup: five muses created', async () => {
+    assert.ok(a1.id.startsWith('muse_') && b1.id.startsWith('muse_') && c1.id.startsWith('muse_') && d1.id.startsWith('muse_') && e1.id.startsWith('muse_'));
   });
 
   // Friend A1 <-> B1 (request + accept), and A1 <-> D1 via the
@@ -255,6 +256,19 @@ async function phase1(): Promise<void> {
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(accInv.status, 201, `expected 201, got ${accInv.status}: ${accInv.text}`);
+    // E1 is public and friended via the invite flow too: the M-1
+    // regression case. D1 is invite-only, so a re-request to it
+    // would 404 on visibility before reaching the decline check;
+    // E1 is public, so the decline hard block is observable.
+    const invE = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${e1.key}` },
+    });
+    assert.equal(invE.status, 201, `expected 201, got ${invE.status}: ${invE.text}`);
+    const accInvE = await req('POST', '/api/invites/accept', {
+      body: { token: json(invE).invite_token as string },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(accInvE.status, 201, `expected 201, got ${accInvE.status}: ${accInvE.text}`);
   });
 
   // (l) Batched DM send: plain sends, created_at is a number.
@@ -487,6 +501,27 @@ async function phase1(): Promise<void> {
       a1.id, b1.id, b1.id, a1.id,
     );
     assert.equal(fr?.status, 'declined', 'request row is declined');
+  });
+
+  // (g) Re-audit M-1: unfriend after an INVITE-created friendship
+  // must also block a re-request. E1 was friended via invite, so
+  // it has no friend_requests row for the UPDATE to mark; the
+  // tombstone insert must create the declined block instead.
+  await check('(g) unfriend after an invite-created friendship blocks re-request', async () => {
+    const r = await req('POST', `/api/friends/${e1.id}/unfriend`, {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
+    const tomb = dbGet<{ status: string }>(
+      'SELECT status FROM friend_requests WHERE (from_muse_id = ? AND to_muse_id = ?) OR (from_muse_id = ? AND to_muse_id = ?)',
+      a1.id, e1.id, e1.id, a1.id,
+    );
+    assert.equal(tomb?.status, 'declined', 'tombstone row is declined');
+    const re = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: e1.id },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(re.status, 409, `expected 409, got ${re.status}: ${re.text}`);
   });
 
   fs.writeFileSync(
