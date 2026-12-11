@@ -189,8 +189,9 @@ const tests: Array<[string, () => Promise<void>]> = [
     'round-7: the IP failure is recorded even when the account bucket is exhausted',
     async () => {
       const acct = loginFailAccountKey('round15-round7@example.com');
-      // Exhaust the account bucket from five different IPs.
-      for (let i = 0; i < 5; i++) {
+      // Exhaust the account bucket from one IP per failure (R15: the
+      // account cap is 10, raised from 5).
+      for (let i = 0; i < RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit; i++) {
         const r = await recordLoginFailure(key(`r7-ip-${i}`), acct);
         assert.equal(r.allowed, true);
       }

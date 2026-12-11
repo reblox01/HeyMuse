@@ -56,15 +56,19 @@ type ScryptParams = { N: number; r: number; p: number };
  * work to SCRYPT_MAX_CONCURRENT runs at once with a short FIFO
  * queue; past that the attempt gets a cheap 429 (ScryptBusyError)
  * without burning a scrypt. The queue DELAYS rather than rejects:
- * a correct password from a burned IP still returns 200 (it waits
+ * a correct password from a live budget still returns 200 (it waits
  * at most ~2s behind a full queue), and the failure buckets are
- * untouched, so the R4-1 invariant (a correct password never 429s
- * on a burned budget) still holds. The only 429s this guard emits
- * are for bursts past 2 running + 8 queued concurrent attempts,
- * which is a flood, not a login. Residual: under a sustained flood
- * the guard still runs 2 scrypts continuously; that is the price of
- * never rejecting a correct password cheaply, and deployment-level
- * throttling (WAF / reverse-proxy rate limiting) is the outer layer.
+ * untouched by the semaphore, so the R4-1 invariant used to be that
+ * a correct password never 429s on a burned budget. R15 reversed
+ * that invariant at the login route: an exhausted failure budget
+ * now answers 429 BEFORE verification (Claude round-15), so a
+ * correct password from a burned budget can 429 at the budget gate,
+ * not at the semaphore. The semaphore itself still only delays;
+ * its 429s are only for bursts past 2 running + 8 queued
+ * concurrent attempts, which is a flood, not a login. Residual: under
+ * a sustained flood the guard still runs 2 scrypts continuously; that
+ * is the price of the budget gate, and deployment-level throttling
+ * (WAF / reverse-proxy rate limiting) is the outer layer.
  * scryptSlotStats() exposes the bound for live verification.
  * NEW-R6-07 (round 6): the queue is now bounded in TIME as well as
  * length, and it honours disconnects. A waiter that sits queued

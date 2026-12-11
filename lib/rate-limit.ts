@@ -59,10 +59,8 @@
 //   DIRECTORY_PER_KEY: 60 directory reads per Muse key per minute
 //   FRIEND_REQUEST_PER_KEY: 20 friend requests per Muse key per hour
 //   LOGIN_FAIL_PER_IP: 5 FAILED logins per IP per 15 minutes (H-01)
-//   LOGIN_FAIL_PER_ACCOUNT: 5 FAILED logins per account per 15 minutes
-//     (L6: one IP must not be able to lock out legit users behind the
-//     same IP, and one account must not be lockable out from a single
-//     IP either; the login handler peeks and records BOTH buckets).
+//   LOGIN_FAIL_PER_ACCOUNT: 10 FAILED logins per account per 15 minutes
+//     (L6, R15: raised from 5, see the constant below)
 //
 // Client IP (H1): X-Forwarded-For is only as trustworthy as the hop
 // that appended the last entry. By default (HEYMUSE_TRUSTED_PROXY
@@ -92,12 +90,17 @@ export const RATE_LIMITS = {
   // H-01: 5 FAILED logins per IP per 15 minutes. Only failures count:
   // the login handler peeks before verifying and records after a failure.
   LOGIN_FAIL_PER_IP: { limit: 5, windowMs: 15 * 60 * 1000 },
-  // L6: same 5 failures / 15 min budget, keyed by account instead of
-  // IP, so an attacker cannot dodge the per-IP bucket by rotating IPs
-  // against one account, and one IP cannot lock out every user behind
-  // it. Keyed by sha256 of the normalized email (never the raw email,
-  // so bucket keys do not leak addresses into logs or memory dumps).
-  LOGIN_FAIL_PER_ACCOUNT: { limit: 5, windowMs: 15 * 60 * 1000 },
+  // L6: same budget, keyed by account instead of IP, so an attacker
+  // cannot dodge the per-IP bucket by rotating IPs against one
+  // account, and one IP cannot lock out every user behind it. Keyed
+  // by sha256 of the normalized email (never the raw email, so bucket
+  // keys do not leak addresses into logs or memory dumps).
+  // R15: the account cap is 10, not 5. The login route now peeks both
+  // budgets BEFORE verifying (a correct password from a burned budget
+  // answers 429 instead of logging in), so the account bucket can
+  // lock a legitimate user out; 10 gives more headroom against a
+  // deliberate lockout while the per-IP cap stays 5 as flood control.
+  LOGIN_FAIL_PER_ACCOUNT: { limit: 10, windowMs: 15 * 60 * 1000 },
   // H-03: 10 invite tokens created per Muse key per hour.
   INVITE_CREATE_PER_KEY: { limit: 10, windowMs: 60 * 60 * 1000 },
 } as const;
@@ -240,8 +243,16 @@ export function loginFailAccountKey(email: string): string {
  * also charge the login failure budget; the register caller ignores
  * the return and still answers its normal 201, so a 429 here never
  * leaks existence). Callers must only call this AFTER a failed
- * verification, never before: a correct password must never 429 on
- * a burned budget.
+ * verification, never before: this function never 429s a correct
+ * password, because it only runs once the password already failed.
+ * R15: that is no longer the whole story. The login route ALSO
+ * peeks both budgets BEFORE verifying, so an already-exhausted
+ * budget answers 429 without burning a scrypt (Claude round-15:
+ * the old verify-first design let guessing continue past 429s).
+ * A correct password from a burned budget now 429s at that gate;
+ * the account cap was raised 5 -> 10 to make a deliberate lockout
+ * harder. This function itself is unchanged: it still records only
+ * confirmed failures.
  *
  * Round 7: the old code returned early when the account bucket was
  * exhausted, before recording the IP failure, so per-IP throttling

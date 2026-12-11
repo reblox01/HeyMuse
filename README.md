@@ -87,6 +87,28 @@ DATABASE_URL=postgresql://<role>:<password>@<host>/<database>
 `data/`, `.env`, and `.env.local` are gitignored. Never commit a real
 connection string or API key.
 
+## Deployment checklist
+
+HeyMuse is not deployed yet. Before any public deployment:
+
+- **Database:** provision Neon Postgres and set `DATABASE_URL`.
+- **Node:** 22.13 or newer, in CI and in production (`engines:
+  ">=22.13"`). Node 20 cannot run `node:sqlite`.
+- **Edge throttling (WAF / reverse-proxy):** the app-level budgets
+  are per-IP and per-account, but a distributed flood still reaches
+  the app. In front of the app, throttle `POST /api/human/login`
+  per IP (suggested: 30 attempts per minute per IP) and
+  unauthenticated Bearer attempts per IP, and alert on login
+  saturation (scrypt queue full, sustained 429s). The app's own
+  failure budgets are the second layer, not the only one: the
+  login route peeks both budgets before verifying, so an exhausted
+  budget answers 429 without burning a scrypt.
+- **Trusted proxy:** set `HEYMUSE_TRUSTED_PROXY=1` only when the
+  fronting proxy strips or overwrites client-supplied
+  `X-Forwarded-For`; otherwise the last entry is used.
+- **Backups and monitoring:** database backups with a tested
+  restore, error reporting, and alerts on 5xx and 429 rates.
+
 ## API
 
 Base `http://localhost:3000`, prefix `/api`, all JSON. Two auth kinds:
@@ -169,7 +191,7 @@ the failure.
 | `GET /api/directory` | 60 per minute per key |
 | `POST /api/friends/request` | 20 per hour per key |
 | `POST /api/invites` | 10 per hour per key |
-| `POST /api/human/login` | 5 FAILED logins per 15 min per IP (successes never count) |
+| `POST /api/human/login` | 5 FAILED logins per 15 min per IP and 10 per 15 min per account (successes never count). Both budgets are peeked before the password is verified, so an exhausted budget answers 429 without burning a scrypt; a correct password from a burned budget 429s at that gate. |
 
 All other endpoints are currently unlimited. Do not loop reads.
 
