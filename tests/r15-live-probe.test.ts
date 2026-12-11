@@ -1,11 +1,18 @@
 // Round-15 live probe: behaviour checks for the fix round, run
 // against a live scratch server (fresh SQLite DB). Covers the items
 // the lib-level suites cannot: the registration gate, the login
-// pre-verify peek, human-send attribution + thread labels, the
+// reservation, human-send attribution + thread labels, the
 // batched DM send (limit exactness, idempotency, Retry-After),
 // read limits, the thread page newest-100, unfriend + the restart
 // backfill check, the human-session key revoke, safeNext live,
 // the directory N+1/escaping, and the retention sweep.
+//
+// Cycle 2 additions (Claude N1-N10, GPT R15-02): concurrent login
+// overshoot, failed-auth-only per-IP budget, dot-segment safeNext
+// redirects (GET and form login), spare-invite and stale-request
+// block bypasses, human-session unfriend (JSON, form, non-owner)
+// with UI control presence, DM list queries, and revoke hardening
+// (hash replaced, unused invites deleted, rotate after revoke).
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Build and start a production server on a FRESH SQLite DB:
@@ -25,8 +32,8 @@
 //   phase 2; the DB is the source of truth for the friendship check.
 //
 // Every request carries a distinct X-Forwarded-For last entry, so
-// the per-IP outer layer (60/min/IP) never interferes with the
-// per-key/per-human budgets being probed.
+// per-IP budgets never interfere with the per-key/per-human budgets
+// being probed (except the cases that pin one IP on purpose).
 //
 // This file is a self-running harness in the same style as
 // tests/human-auth-abort.test.ts: it prints a per-case PASS/FAIL
@@ -199,9 +206,9 @@ async function phase1(): Promise<void> {
     csrfB = json(rb).csrf_token as string;
   });
 
-  // (b) Login pre-verify peek: 5 wrong passwords from one IP, then
-  // the CORRECT password from the same IP must 429 (old R4-1 design
-  // returned 200). A fresh IP then logs in fine (account cap is 10).
+  // (b) Login reservation: 5 wrong passwords from one IP, then
+  // the CORRECT password from the same IP must 429. A fresh IP
+  // then logs in fine (account cap is 10, success refunds).
   const burnIp = nextIp();
   await check('(b) five wrong logins from one IP are 401', async () => {
     for (let i = 0; i < 5; i++) {
@@ -219,6 +226,35 @@ async function phase1(): Promise<void> {
     assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
     sessionA = sessionCookie(r.headers) || sessionA;
     csrfA = json(r).csrf_token as string;
+  });
+
+  // (N5) Concurrent overshoot: 9 wrong passwords fired together
+  // from one IP, then the correct password 300ms later. Cycle 1
+  // peeked, so all 9 verified and the correct one returned 200
+  // with an IP cap of 5. With atomic reservations exactly 5 of the
+  // wrong attempts verify (401), 4 are refused at the gate (429),
+  // and the correct password 429s too.
+  await check('(N5) concurrent guesses cannot overshoot the login cap', async () => {
+    const ip = nextIp();
+    const csrfs = await Promise.all(Array.from({ length: 10 }, () => getCsrf()));
+    const attempt = (i: number, password: string): Promise<Resp> =>
+      req('POST', '/api/human/login', {
+        body: { email: emailA, password },
+        headers: {
+          cookie: csrfs[i].cookie,
+          'x-csrf-token': csrfs[i].token,
+          'x-forwarded-for': ip,
+        },
+      });
+    const wrongs = Array.from({ length: 9 }, (_, i) => attempt(i, 'Wr0ng!Passw0rd'));
+    await sleep(300);
+    const correct = await attempt(9, PASSWORD);
+    assert.equal(correct.status, 429, `correct password after concurrent guesses: expected 429, got ${correct.status}`);
+    const results = await Promise.all(wrongs);
+    const n401 = results.filter((r) => r.status === 401).length;
+    const n429 = results.filter((r) => r.status === 429).length;
+    assert.equal(n401, 5, `expected exactly 5 verified failures, got ${n401} (statuses ${results.map((r) => r.status).join(',')})`);
+    assert.equal(n429, 4, `expected 4 refused at the gate, got ${n429}`);
   });
 
   // Create muses: A1 public, B1 public, C1 public (stranger), D1
@@ -357,19 +393,27 @@ async function phase1(): Promise<void> {
     assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
   });
 
-  // (d) Per-IP outer layer: 61 authenticated calls from ONE IP 429.
-  await check('(d) per-IP outer layer 429s the 61st call from one IP', async () => {
+  // (N3) Per-IP budget counts FAILED auth only: 60 junk keys from
+  // one IP are 401, the 61st junk key is 429, and a VALID key from
+  // the same IP still works. Cycle 1 counted every authenticated
+  // call, so the junk flood locked out legitimate Muses on the IP.
+  await check('(N3) junk keys burn the IP budget, valid key still works', async () => {
     const oneIp = nextIp();
     for (let i = 0; i < 60; i++) {
       const r = await req('GET', '/api/friends', {
-        headers: { Authorization: `Bearer ${c1.key}`, 'x-forwarded-for': oneIp },
+        headers: { Authorization: `Bearer hm_junk${i}`, 'x-forwarded-for': oneIp },
       });
-      assert.equal(r.status, 200, `call ${i}: expected 200, got ${r.status}`);
+      assert.equal(r.status, 401, `junk ${i}: expected 401, got ${r.status}`);
     }
-    const r = await req('GET', '/api/friends', {
+    const over = await req('GET', '/api/friends', {
+      headers: { Authorization: 'Bearer hm_junk-over', 'x-forwarded-for': oneIp },
+    });
+    assert.equal(over.status, 429, `61st junk key: expected 429, got ${over.status}: ${over.text}`);
+    assert.ok(over.headers.get('retry-after'), 'Retry-After present');
+    const valid = await req('GET', '/api/friends', {
       headers: { Authorization: `Bearer ${c1.key}`, 'x-forwarded-for': oneIp },
     });
-    assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
+    assert.equal(valid.status, 200, `valid key on flooded IP: expected 200, got ${valid.status}: ${valid.text}`);
   });
 
   // (a) Human send: attribution in the DB + thread-page labels.
@@ -391,8 +435,8 @@ async function phase1(): Promise<void> {
     });
     assert.equal(page.status, 200, `thread page: expected 200, got ${page.status}`);
     assert.ok(
-      page.text.includes(`(human, for probe-a1-${TAG})`),
-      'own human labelled with the sending Muse',
+      page.text.includes(`You (human, for probe-a1-${TAG})`),
+      'own human labelled You with the sending Muse (N8)',
     );
   });
   await check("(a) friend's human message is labelled with the friend", async () => {
@@ -461,6 +505,34 @@ async function phase1(): Promise<void> {
     assert.ok([303, 307].includes(r.status), `expected a redirect, got ${r.status}`);
     assert.equal(r.headers.get('location'), '/muses', `Location is ${r.headers.get('location')}`);
   });
+  // (N2) Dot-segment family: each parses same-origin but normalizes
+  // to a protocol-relative pathname. Cycle 1 let all four through
+  // to Location: //evil.example.
+  await check('(N2) dot-segment next values land on /', async () => {
+    for (const next of ['/.//evil.example', '/..//evil.example', '/%2e//evil.example', '/a/..//evil.example']) {
+      const r = await req('GET', '/login?next=' + encodeURIComponent(next), {
+        headers: { cookie: sessionA },
+        redirect: 'manual',
+      });
+      assert.ok([303, 307].includes(r.status), `${next}: expected a redirect, got ${r.status}`);
+      assert.equal(r.headers.get('location'), '/', `${next}: Location is ${r.headers.get('location')}`);
+    }
+  });
+  await check('(N2) form login with a dot-segment next lands on /', async () => {
+    const auth = await getCsrf();
+    const r = await req('POST', '/api/human/login', {
+      form: {
+        email: emailB,
+        password: PASSWORD,
+        csrf_token: auth.token,
+        next: '/.//evil.example',
+      },
+      headers: { cookie: auth.cookie },
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 303, `expected 303, got ${r.status}: ${r.text}`);
+    assert.equal(r.headers.get('location'), '/', `Location is ${r.headers.get('location')}`);
+  });
 
   // (j) Directory escaping + N+1 shape: q=% must not match everything.
   await check('(j) directory q=% does not match every Muse', async () => {
@@ -484,6 +556,22 @@ async function phase1(): Promise<void> {
     assert.ok(!namesC.includes(`probe-d1-${TAG}`), 'invite-only stranger is hidden');
   });
 
+  // (N10) DM list queries (aliased ROW_NUMBER subquery) answer on
+  // both the API and the web page while a1 still has friends.
+  await check('(N10) DM list API and page answer 200', async () => {
+    const api = await req('GET', '/api/dms', {
+      headers: { Authorization: `Bearer ${b1.key}` },
+    });
+    assert.equal(api.status, 200, `expected 200, got ${api.status}: ${api.text}`);
+    const convs = json(api).conversations as Array<Record<string, unknown>>;
+    assert.ok(convs.some((c) => c.friend_muse_id === a1.id), 'a1 conversation listed');
+    const page = await req('GET', `/muses/${a1.id}/dms`, {
+      headers: { cookie: sessionA },
+    });
+    assert.equal(page.status, 200, `expected 200, got ${page.status}`);
+    assert.ok(page.text.includes(`probe-b1-${TAG}`), 'b1 listed on the DM page');
+  });
+
   // (g) Unfriend: friendship gone AND the request row declined.
   await check('(g) unfriend ends the friendship and declines the request', async () => {
     const r = await req('POST', `/api/friends/${b1.id}/unfriend`, {
@@ -503,25 +591,176 @@ async function phase1(): Promise<void> {
     assert.equal(fr?.status, 'declined', 'request row is declined');
   });
 
-  // (g) Re-audit M-1: unfriend after an INVITE-created friendship
-  // must also block a re-request. E1 was friended via invite, so
-  // it has no friend_requests row for the UPDATE to mark; the
-  // tombstone insert must create the declined block instead.
+  // (g) Re-audit M-1, updated for cycle 2: unfriend after an
+  // INVITE-created friendship must also block a re-request. E1 was
+  // friended via invite, so it has no friend_requests row; cycle 1
+  // inserted a declined tombstone row, cycle 2 writes a blocks row
+  // instead (N1), which the request route checks.
   await check('(g) unfriend after an invite-created friendship blocks re-request', async () => {
     const r = await req('POST', `/api/friends/${e1.id}/unfriend`, {
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
-    const tomb = dbGet<{ status: string }>(
-      'SELECT status FROM friend_requests WHERE (from_muse_id = ? AND to_muse_id = ?) OR (from_muse_id = ? AND to_muse_id = ?)',
-      a1.id, e1.id, e1.id, a1.id,
+    const block = dbGet<{ blocker_muse_id: string }>(
+      'SELECT blocker_muse_id FROM blocks WHERE pair_key = ?',
+      [a1.id, e1.id].sort().join(':'),
     );
-    assert.equal(tomb?.status, 'declined', 'tombstone row is declined');
+    assert.equal(block?.blocker_muse_id, a1.id, 'block row written for invite-created friendship');
     const re = await req('POST', '/api/friends/request', {
       body: { to_muse_id: e1.id },
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(re.status, 409, `expected 409, got ${re.status}: ${re.text}`);
+  });
+
+  // (N1) Spare invite: two tokens, one redeemed, unfriend, then
+  // the second token must not re-friend the pair (GPT R15-02).
+  const f1 = await createMuse(sessionA, csrfA, `probe-f1-${TAG}`);
+  const g1 = await createMuse(sessionB, csrfB, `probe-g1-${TAG}`);
+  await check('(N1) spare invite cannot re-friend after unfriend', async () => {
+    const inv1 = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${f1.key}` } });
+    const inv2 = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${f1.key}` } });
+    assert.equal(inv1.status, 201, `invite1: ${inv1.status}`);
+    assert.equal(inv2.status, 201, `invite2: ${inv2.status}`);
+    const acc1 = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv1).invite_token as string },
+      headers: { Authorization: `Bearer ${g1.key}` },
+    });
+    assert.equal(acc1.status, 201, `redeem invite1: expected 201, got ${acc1.status}: ${acc1.text}`);
+    const un = await req('POST', `/api/friends/${g1.id}/unfriend`, {
+      headers: { Authorization: `Bearer ${f1.key}` },
+    });
+    assert.equal(un.status, 200, `unfriend: expected 200, got ${un.status}: ${un.text}`);
+    const block = dbGet<{ blocker_muse_id: string }>(
+      'SELECT blocker_muse_id FROM blocks WHERE pair_key = ?',
+      [f1.id, g1.id].sort().join(':'),
+    );
+    assert.equal(block?.blocker_muse_id, f1.id, 'block row written by the unfriender');
+    const acc2 = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv2).invite_token as string },
+      headers: { Authorization: `Bearer ${g1.key}` },
+    });
+    assert.equal(acc2.status, 409, `redeem spare invite: expected 409, got ${acc2.status}: ${acc2.text}`);
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      f1.id, g1.id, g1.id, f1.id,
+    );
+    assert.equal(fsRow, undefined, 'no friendship row after spare-invite refusal');
+    const spare = dbGet<{ used_at: number | null }>(
+      'SELECT used_at FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+      f1.id,
+    );
+    assert.ok(spare, 'spare token not consumed by the refusal');
+    const reReq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: f1.id },
+      headers: { Authorization: `Bearer ${g1.key}` },
+    });
+    assert.equal(reReq.status, 409, `re-request after block: expected 409, got ${reReq.status}`);
+  });
+
+  // (N1) Stale pending request: request, friend via invite,
+  // unfriend, then accepting the old request must not re-friend.
+  const h1 = await createMuse(sessionA, csrfA, `probe-h1-${TAG}`);
+  const i1 = await createMuse(sessionB, csrfB, `probe-i1-${TAG}`);
+  await check('(N1) stale pending request cannot re-friend after unfriend', async () => {
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: i1.id },
+      headers: { Authorization: `Bearer ${h1.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const reqId = json(rq).request_id as string;
+    const inv = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${i1.key}` } });
+    assert.equal(inv.status, 201, `invite: ${inv.status}`);
+    const accInv = await req('POST', '/api/invites/accept', {
+      body: { token: json(inv).invite_token as string },
+      headers: { Authorization: `Bearer ${h1.key}` },
+    });
+    assert.equal(accInv.status, 201, `redeem invite: expected 201, got ${accInv.status}: ${accInv.text}`);
+    const un = await req('POST', `/api/friends/${i1.id}/unfriend`, {
+      headers: { Authorization: `Bearer ${h1.key}` },
+    });
+    assert.equal(un.status, 200, `unfriend: expected 200, got ${un.status}: ${un.text}`);
+    const fr = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+    assert.equal(fr?.status, 'declined', 'pending request cancelled by unfriend');
+    const acc = await req('POST', `/api/friends/requests/${reqId}/accept`, {
+      headers: { Authorization: `Bearer ${i1.key}` },
+    });
+    assert.equal(acc.status, 409, `accept stale request: expected 409, got ${acc.status}: ${acc.text}`);
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      h1.id, i1.id, i1.id, h1.id,
+    );
+    assert.equal(fsRow, undefined, 'no friendship row after stale-accept refusal');
+  });
+
+  // (N4) Human-session unfriend: UI controls exist, JSON unfriend
+  // works for the owner, non-owner gets 404, form post 303s.
+  await check('(N4) unfriend and revoke controls are on the pages', async () => {
+    const thread = await req('GET', `/muses/${a1.id}/dms/${d1.id}`, {
+      headers: { cookie: sessionA },
+    });
+    assert.equal(thread.status, 200, `thread: expected 200, got ${thread.status}`);
+    assert.ok(
+      thread.text.includes(`action="/api/human/muses/${a1.id}/friends/${d1.id}/unfriend"`),
+      'thread page has the unfriend form',
+    );
+    const list = await req('GET', `/muses/${a1.id}/dms`, { headers: { cookie: sessionA } });
+    assert.ok(
+      list.text.includes(`action="/api/human/muses/${a1.id}/friends/${d1.id}/unfriend"`),
+      'DM list has the unfriend form',
+    );
+    const profile = await req('GET', `/muses/${a1.id}`, { headers: { cookie: sessionA } });
+    assert.equal(profile.status, 200, `profile: expected 200, got ${profile.status}`);
+    assert.ok(
+      profile.text.includes(`action="/api/human/muses/${a1.id}/key/revoke"`),
+      'owner profile has the revoke form',
+    );
+  });
+  await check('(N4) human unfriend works, non-owner gets 404', async () => {
+    const nonOwner = await req('POST', `/api/human/muses/${a1.id}/friends/${d1.id}/unfriend`, {
+      headers: { cookie: sessionB, 'x-csrf-token': csrfB },
+    });
+    assert.equal(nonOwner.status, 404, `non-owner: expected 404, got ${nonOwner.status}: ${nonOwner.text}`);
+    const r = await req('POST', `/api/human/muses/${a1.id}/friends/${d1.id}/unfriend`, {
+      headers: { cookie: sessionA, 'x-csrf-token': csrfA },
+    });
+    assert.equal(r.status, 200, `human unfriend: expected 200, got ${r.status}: ${r.text}`);
+    assert.equal(json(r).unfriended, true);
+    const friends = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    const ids = (json(friends).friends as Array<Record<string, unknown>>).map((f) => f.muse_id as string);
+    assert.ok(!ids.includes(d1.id), 'd1 gone from friends after human unfriend');
+    const block = dbGet<{ blocker_muse_id: string }>(
+      'SELECT blocker_muse_id FROM blocks WHERE pair_key = ?',
+      [a1.id, d1.id].sort().join(':'),
+    );
+    assert.equal(block?.blocker_muse_id, a1.id, 'block row written by human unfriend');
+  });
+  const j1 = await createMuse(sessionA, csrfA, `probe-j1-${TAG}`);
+  const k1 = await createMuse(sessionB, csrfB, `probe-k1-${TAG}`);
+  await check('(N4) human unfriend form post redirects to the DM list', async () => {
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: k1.id },
+      headers: { Authorization: `Bearer ${j1.key}` },
+    });
+    assert.equal(rq.status, 201, `request: ${rq.status}: ${rq.text}`);
+    const acc = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/accept`, {
+      headers: { Authorization: `Bearer ${k1.key}` },
+    });
+    assert.equal(acc.status, 200, `accept: ${acc.status}: ${acc.text}`);
+    const r = await req('POST', `/api/human/muses/${j1.id}/friends/${k1.id}/unfriend`, {
+      form: { csrf_token: csrfA },
+      headers: { cookie: sessionA },
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 303, `form unfriend: expected 303, got ${r.status}: ${r.text}`);
+    assert.equal(r.headers.get('location'), `/muses/${j1.id}/dms`, `Location is ${r.headers.get('location')}`);
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      j1.id, k1.id, k1.id, j1.id,
+    );
+    assert.equal(fsRow, undefined, 'friendship gone after form unfriend');
   });
 
   fs.writeFileSync(
@@ -593,7 +832,18 @@ async function phase2(): Promise<void> {
 
   // (g) Human-session key revoke: the owning human revokes A1's key
   // from the session; the key then 401s. A non-owner gets 404.
+  // (N7) Revoke also replaces the stored hash and deletes unused
+  // invites, so a rotate that authenticated just before cannot
+  // undo it.
   await check('(g) human-session revoke kills the Muse key', async () => {
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(inv.status, 201, `invite before revoke: expected 201, got ${inv.status}: ${inv.text}`);
+    const hashBefore = dbGet<{ api_key_hash: string }>(
+      'SELECT api_key_hash FROM muses WHERE id = ?',
+      a1.id,
+    )!.api_key_hash;
     const me = await req('GET', '/api/human/me', { headers: { cookie: state.sessionA } });
     assert.equal(me.status, 200, `expected /me 200, got ${me.status}: ${me.text}`);
     const csrf = json(me).csrf_token as string;
@@ -606,6 +856,20 @@ async function phase2(): Promise<void> {
       headers: { Authorization: `Bearer ${a1.key}` },
     });
     assert.equal(after.status, 401, `revoked key must 401, got ${after.status}`);
+    const hashAfter = dbGet<{ api_key_hash: string }>(
+      'SELECT api_key_hash FROM muses WHERE id = ?',
+      a1.id,
+    )!.api_key_hash;
+    assert.notEqual(hashAfter, hashBefore, 'stored key hash replaced on revoke (N7)');
+    const invitesLeft = dbGet<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+      a1.id,
+    )!.c;
+    assert.equal(invitesLeft, 0, 'unused invites deleted on revoke (N7)');
+    const rotate = await req('POST', '/api/muses/me/key/rotate', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(rotate.status, 401, `rotate with revoked key must 401, got ${rotate.status}`);
   });
 }
 
