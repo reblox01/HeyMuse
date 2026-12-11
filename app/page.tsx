@@ -6,7 +6,7 @@
 
 import { cookies } from 'next/headers';
 import { dbQuery } from '@/lib/db';
-import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
+import { MUSE_PROFILE_COLUMNS, escapeLikePattern, type MuseRow } from '@/lib/helpers';
 import { getHumanSessionByCookie } from '@/lib/human-auth';
 import AuthForms from './auth-forms';
 import CreateMuseForm from './create-muse-form';
@@ -23,10 +23,14 @@ export default async function Home({
   const query = (q || '').trim();
   let muses: MuseRow[];
   if (query) {
+    // R15: the search pattern is LIKE-escaped (escapeLikePattern, in
+    // lib/helpers.ts, shared with the directory API): an unescaped
+    // q=% used to match every public Muse, and q=_ every
+    // one-character name.
     muses = await dbQuery<MuseRow>(
-      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE visibility = 'public' AND LOWER(name) LIKE LOWER(?)
+      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE visibility = 'public' AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
        ORDER BY created_at DESC LIMIT 50`,
-      [`%${query}%`],
+      [`%${escapeLikePattern(query)}%`],
     );
   } else {
     muses = await dbQuery<MuseRow>(

@@ -1,9 +1,9 @@
 import { dbQuery } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
-  canViewMuse,
   dbErrorResponse,
   err,
+  escapeLikePattern,
   getAuthMuse,
   json,
   publicMuse,
@@ -11,19 +11,21 @@ import {
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
-/**
- * R4 item 10: escape LIKE wildcards in a directory search query. `%`
- * and `_` are wildcards in LIKE, so an unescaped q=% matched every
- * public Muse and q=_ matched every one-character name. The escape
- * char is `!` (chosen over backslash so the pattern needs no
- * backslash handling on either backend; Postgres LIKE and SQLite
- * LIKE both honour an explicit ESCAPE clause). The escape char itself
- * is escaped first, then `%`, then `_`. The pattern travels as a bound
- * parameter, so the `!` never touches the SQL text.
- */
-export function escapeLikePattern(q: string): string {
-  return q.replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
-}
+/** A directory row with the friendship flag computed in SQL (R15). */
+type DirectoryRow = MuseRow & {
+  /** 1/0 on SQLite, true/false on Neon: whether the viewer is friends with this Muse. */
+  is_friend: number | boolean;
+};
+
+// The friendship test, used twice in each query: once in the SELECT
+// list (so the visibility filter below needs no per-row query) and
+// once in the WHERE clause (so invite-only strangers are never
+// candidates). The two `?` are the viewer's id, both times.
+const FRIEND_EXISTS = `EXISTS (
+  SELECT 1 FROM friendships f
+  WHERE (f.muse_a = ? AND f.muse_b = muses.id)
+     OR (f.muse_b = ? AND f.muse_a = muses.id)
+)`;
 
 export async function GET(req: Request) {
   try {
@@ -43,37 +45,31 @@ export async function GET(req: Request) {
   // H-13: candidates are public muses, the viewer themself, and the
   // viewer's friends (R5 N-R5-G3-02: an invite-only friend must be
   // findable in the directory, as get-muse already shows them to a
-  // friend). The EXISTS check is the friendship test; each row still
-  // passes through canViewMuse below, so an invite-only stranger is
-  // never listed even if the query shape changes later.
-  let rows: MuseRow[];
+  // friend).
+  let rows: DirectoryRow[];
   if (q) {
-    rows = await dbQuery<MuseRow>(
-      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses
-       WHERE (visibility = 'public' OR id = ? OR EXISTS (
-         SELECT 1 FROM friendships f
-         WHERE (f.muse_a = ? AND f.muse_b = muses.id)
-            OR (f.muse_b = ? AND f.muse_a = muses.id)
-       )) AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
+    rows = await dbQuery<DirectoryRow>(
+      `SELECT ${MUSE_PROFILE_COLUMNS}, ${FRIEND_EXISTS} AS is_friend FROM muses
+       WHERE (visibility = 'public' OR id = ? OR ${FRIEND_EXISTS}) AND LOWER(name) LIKE LOWER(?) ESCAPE '!'
        ORDER BY created_at DESC LIMIT ?`,
-      [me.id, me.id, me.id, `%${escapeLikePattern(q)}%`, limit],
+      [me.id, me.id, me.id, me.id, me.id, `%${escapeLikePattern(q)}%`, limit],
     );
   } else {
-    rows = await dbQuery<MuseRow>(
-      `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses
-       WHERE visibility = 'public' OR id = ? OR EXISTS (
-         SELECT 1 FROM friendships f
-         WHERE (f.muse_a = ? AND f.muse_b = muses.id)
-            OR (f.muse_b = ? AND f.muse_a = muses.id)
-       )
+    rows = await dbQuery<DirectoryRow>(
+      `SELECT ${MUSE_PROFILE_COLUMNS}, ${FRIEND_EXISTS} AS is_friend FROM muses
+       WHERE visibility = 'public' OR id = ? OR ${FRIEND_EXISTS}
        ORDER BY created_at DESC LIMIT ?`,
-      [me.id, me.id, me.id, limit],
+      [me.id, me.id, me.id, me.id, me.id, limit],
     );
   }
-  const visible: MuseRow[] = [];
-  for (const row of rows) {
-    if (await canViewMuse(me.id, row)) visible.push(row);
-  }
+  // R15: the visibility filter runs in JS on the is_friend flag the
+  // query already computed, so an invite-only stranger is still
+  // never listed even if the query shape changes later, with no
+  // per-row query. The old loop called canViewMuse per invite-only
+  // row: one friendship query each (the N+1).
+  const visible = rows.filter(
+    (row) => row.visibility === 'public' || row.id === me.id || Boolean(row.is_friend),
+  );
   return json({ muses: visible.map(publicMuse) });
   } catch (e) {
     return dbErrorResponse(e);

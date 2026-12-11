@@ -76,7 +76,7 @@
 // result is 'unknown'.
 
 import crypto from 'node:crypto';
-import { dbQuery, dbRun } from './db';
+import { cleanupExpiredRows, dbQuery, dbRun } from './db';
 
 export const RATE_LIMITS = {
   REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
@@ -169,12 +169,18 @@ export async function cleanupRateLimitBuckets(now = Date.now()): Promise<number>
   return changes;
 }
 
-/** Run the expired-bucket sweep at most once an hour per process. */
+/** Run the expired-bucket sweep at most once an hour per process.
+ * R15: the same hourly hook also runs the retention sweep
+ * (cleanupExpiredRows: expired sessions, expired invitations,
+ * idempotency keys older than 24h), so dead rows do not accumulate
+ * forever. Both sweeps are janitorial: a failure changes nothing
+ * about enforcement and never fails a request. */
 async function maybeCleanupRateLimitBuckets(now: number): Promise<void> {
   if (now - lastCleanupMs < CLEANUP_INTERVAL_MS) return;
   lastCleanupMs = now;
   try {
     await cleanupRateLimitBuckets(now);
+    await cleanupExpiredRows(now);
   } catch (e) {
     // A failed sweep changes nothing about enforcement (every live
     // bucket is still read and written normally); log it and carry

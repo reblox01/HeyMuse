@@ -620,6 +620,28 @@ export async function dbRun(sqlText: string, params: any[] = []): Promise<{ chan
 }
 
 /**
+ * R15 retention sweep: delete expired sessions, expired friend
+ * invitations, and idempotency keys older than 24h. Sessions and
+ * invitations carry their own expiry (expires_at); idempotency keys
+ * are only needed for the retry window, and 24h is generous (the
+ * client waits out a Retry-After once, clamped 0-60s). Returns how
+ * many rows were removed. Janitorial only: callers log failures
+ * instead of propagating them. On Neon a DELETE can report rowCount
+ * -1 (unknown), which counts as 0 here; the rows are still deleted.
+ */
+export async function cleanupExpiredRows(now = Date.now()): Promise<number> {
+  const sessions = await dbRun('DELETE FROM sessions WHERE expires_at <= ?', [now]);
+  const invites = await dbRun('DELETE FROM friend_invitations WHERE expires_at <= ?', [now]);
+  const keys = await dbRun('DELETE FROM idempotency_keys WHERE created_at <= ?', [
+    now - 24 * 60 * 60 * 1000,
+  ]);
+  return [sessions.changes, invites.changes, keys.changes].reduce(
+    (sum, c) => sum + Math.max(0, c),
+    0,
+  );
+}
+
+/**
  * N-R4-04: decide whether a conditional UPDATE landed, from the
  * affected-row count plus (only when the count is unknown) a
  * follow-up read. `changes === 1` means it landed; any other
@@ -1007,6 +1029,27 @@ async function migrateExistingDb(): Promise<void> {
       }
     }
     friendshipsBackfilled = true;
+  }
+  // R15: the message index needs the id tie-breaker
+  // (conversation_key, created_at DESC, id DESC) so newest-first
+  // reads are deterministic when two messages share a created_at
+  // millisecond. CREATE INDEX IF NOT EXISTS never replaces an
+  // existing index, so the changed definition in schema.sql alone
+  // would leave old DBs on the old index: rebuild it here when its
+  // definition lacks the tie-breaker. The definition text is read
+  // from sqlite_master on SQLite and pg_indexes on Neon; both carry
+  // 'id DESC' only in the new definition.
+  const idxDef = await dbQuery<{ def: string }>(
+    usingNeon()
+      ? 'SELECT indexdef AS def FROM pg_indexes WHERE indexname = ?'
+      : "SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = ?",
+    ['idx_messages_conversation'],
+  );
+  if (!(idxDef[0]?.def ?? '').includes('id DESC')) {
+    await dbRun('DROP INDEX IF EXISTS idx_messages_conversation');
+    await dbRun(
+      'CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at DESC, id DESC)',
+    );
   }
 }
 

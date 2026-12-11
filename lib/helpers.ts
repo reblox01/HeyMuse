@@ -192,6 +192,22 @@ export function dbErrorResponse(e: unknown): Response {
   return err('Internal server error', 500);
 }
 
+/**
+ * R4 item 10: escape LIKE wildcards in a search query. `%` and `_`
+ * are wildcards in LIKE, so an unescaped q=% matched every public
+ * Muse and q=_ matched every one-character name. The escape char is
+ * `!` (chosen over backslash so the pattern needs no backslash
+ * handling on either backend; Postgres LIKE and SQLite LIKE both
+ * honour an explicit ESCAPE clause). The escape char itself is
+ * escaped first, then `%`, then `_`. The pattern travels as a bound
+ * parameter, so the `!` never touches the SQL text. R15: moved here
+ * from the directory route so the web home page uses the same
+ * escaping (its `%${query}%` had none).
+ */
+export function escapeLikePattern(q: string): string {
+  return q.replace(/!/g, '!!').replace(/%/g, '!%').replace(/_/g, '!_');
+}
+
 /** Friendship = a row in the friendships table (H-14). False when either
  * side does not exist, since a nonexistent Muse has no friendship row (B-08). */
 export async function areFriends(a: string, b: string): Promise<boolean> {

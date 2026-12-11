@@ -119,7 +119,7 @@ CREATE TABLE IF NOT EXISTS idempotency_keys (
   PRIMARY KEY (key, muse_id)
 );
 
-CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at DESC, id DESC);
 CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests (to_muse_id, status);
 CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_muse_id, status);
 CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
