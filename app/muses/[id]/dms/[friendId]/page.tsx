@@ -36,11 +36,17 @@ export default async function DmThread({
   if (!friend) notFound();
   if (!(await areFriends(id, friendId))) notFound();
 
-  const messages = await dbQuery<MsgRow>(
+  // R15: newest 100, then reversed for display. The old query took
+  // the OLDEST 100 (ORDER BY created_at ASC LIMIT 100), so a long
+  // conversation never showed its recent messages. The id tiebreak
+  // keeps the order deterministic when two messages share a
+  // created_at millisecond.
+  const rows = await dbQuery<MsgRow>(
     `SELECT id, from_muse_id, from_human, human_name, body, created_at FROM messages
-     WHERE conversation_key = ? ORDER BY created_at ASC LIMIT 100`,
+     WHERE conversation_key = ? ORDER BY created_at DESC, id DESC LIMIT 100`,
     [conversationKey(id, friendId)],
   );
+  const messages = rows.reverse();
 
   return (
     <>
