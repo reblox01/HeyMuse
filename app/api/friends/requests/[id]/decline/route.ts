@@ -1,5 +1,5 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
-import { blockInsertOp, dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
+import { blockInsertOp, dbErrorResponse, err, getAuthMuse, json, pairLockOps } from '@/lib/helpers';
 
 export async function POST(
   req: Request,
@@ -58,6 +58,10 @@ export async function POST(
   // happen"; see the full surface note in friends accept
   // (R4-04)).
   const results = await dbTransaction([
+    // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the block
+    // written here serialises against invite redemption / request
+    // accept for the same pair.
+    ...pairLockOps(me.id, fr.from_muse_id),
     {
       sql: `UPDATE friend_requests SET status = 'declined' WHERE id = ? AND status = 'pending'`,
       params: [id],
@@ -69,7 +73,7 @@ export async function POST(
       [id],
     ),
   ]);
-  const { changes } = results[0];
+  const { changes } = results[2];
   let declined = changes === 1;
   if (!declined && changes === -1) {
     // On SQLite changes is always 0 or 1, so this path only triggers

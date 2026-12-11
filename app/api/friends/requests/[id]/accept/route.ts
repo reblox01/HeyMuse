@@ -8,6 +8,7 @@ import {
   json,
   newId,
   pairKey,
+  pairLockOps,
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
@@ -114,6 +115,12 @@ export async function POST(
   let results;
   try {
     results = await dbTransaction([
+      // R15 cycle 3 (GPT R15-C2-01): pair lock first. The request
+      // row lock alone did not serialise this accept against an
+      // unfriend (the unfriend DELETE runs before its request
+      // UPDATE, so it could miss this accept's uncommitted
+      // friendship row and still commit the block).
+      ...pairLockOps(fr.from_muse_id, fr.to_muse_id),
       {
         sql: "UPDATE friend_requests SET status = 'accepted' WHERE id = ? AND status = 'pending'",
         params: [id],
@@ -142,8 +149,8 @@ export async function POST(
   } catch (e) {
     return dbErrorResponse(e);
   }
-  let accepted = results[0].changes === 1;
-  if (!accepted && results[0].changes === -1) {
+  let accepted = results[2].changes === 1;
+  if (!accepted && results[2].changes === -1) {
     // Neon reports an unknown rowCount (-1): verify with a follow-up
     // read. The accept succeeded only if the request is accepted AND
     // the friendship row exists; otherwise the 409 below stands. On

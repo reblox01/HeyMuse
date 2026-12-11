@@ -33,6 +33,7 @@ import {
   RATE_LIMIT_PEEK_SQL,
   RATE_LIMIT_UPSERT_SQL,
 } from '../lib/rate-limit.js';
+import { PAIR_LOCK_INSERT_SQL, PAIR_LOCK_TAKE_SQL } from '../lib/helpers.js';
 
 const cases: Array<[name: string, input: string, expected: string]> = [
   // R4-02: E-strings. The `?` inside stays; the `?` after is $1.
@@ -1119,6 +1120,19 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'rate-limit conditional delete of one expired bucket',
     RATE_LIMIT_DELETE_KEY_SQL,
     'DELETE FROM rate_limit_buckets WHERE bucket_key = $1 AND reset_at <= $2',
+  ],
+  // R15 cycle 3 (GPT R15-C2-01): the pair-lock ops. ON CONFLICT
+  // (pair_key) carries no placeholder; the two VALUES placeholders
+  // and the UPDATE placeholder must translate in order.
+  [
+    'pair-lock insert translates in order',
+    PAIR_LOCK_INSERT_SQL,
+    'INSERT INTO pair_locks (pair_key, created_at) VALUES ($1, $2) ON CONFLICT (pair_key) DO NOTHING',
+  ],
+  [
+    'pair-lock take translates in order',
+    PAIR_LOCK_TAKE_SQL,
+    'UPDATE pair_locks SET created_at = created_at WHERE pair_key = $1',
   ],
   [
     'rate-limit expired-bucket sweep',

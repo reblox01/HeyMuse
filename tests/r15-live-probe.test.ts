@@ -16,6 +16,15 @@
 // Re-audit additions: decline spare-invite bypass (B-1), revoke
 // cancels outgoing pending requests (B-3), headerless auth flood
 // (A-1), lowercase bearer (A-2), own-side badge (B-2).
+// Cycle 3 addition (GPT R15-C2-01): concurrent invite redemption
+// vs unfriend for the same pair must never end with a friendship
+// beside a block. NOTE: this probe runs on SQLite, where BEGIN
+// IMMEDIATE already serialises writers, so it pins the invariant
+// and the status codes, not the Postgres READ COMMITTED
+// interleaving; the pair-lock ops that close that interleaving
+// are covered by the to-postgres translation cases and code
+// review. A real concurrent run against Postgres stays open
+// with the live Neon verification.
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Build and start a production server on a FRESH SQLite DB:
@@ -824,6 +833,46 @@ async function phase1(): Promise<void> {
       l1.id, m1.id, m1.id, l1.id,
     );
     assert.equal(fsRow, undefined, 'no friendship row after decline-bypass refusal');
+  });
+
+  // (R15-C2-01) Concurrent spare-invite redemption vs unfriend,
+  // 20 fresh pairs: whichever order the two transactions land in,
+  // the end state must be block present, friendship absent, no
+  // 500s. The redeem answers 409 either way (already friends if
+  // it runs first, blocked if the unfriend lands first); the
+  // unfriend answers 200.
+  await check('(R15-C2-01) concurrent redeem vs unfriend never leaves friendship + block', async () => {
+    for (let i = 0; i < 20; i++) {
+      const x = await createMuse(sessionA, csrfA, `probe-c3x${i}-${TAG}`);
+      const y = await createMuse(sessionB, csrfB, `probe-c3y${i}-${TAG}`);
+      const inv1 = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${x.key}` } });
+      const inv2 = await req('POST', '/api/invites', { headers: { Authorization: `Bearer ${x.key}` } });
+      assert.equal(inv1.status, 201, `pair ${i} invite1: ${inv1.status}`);
+      assert.equal(inv2.status, 201, `pair ${i} invite2: ${inv2.status}`);
+      const acc1 = await req('POST', '/api/invites/accept', {
+        body: { token: json(inv1).invite_token as string },
+        headers: { Authorization: `Bearer ${y.key}` },
+      });
+      assert.equal(acc1.status, 201, `pair ${i} redeem invite1: ${acc1.status}: ${acc1.text}`);
+      const [redeem, unfriend] = await Promise.all([
+        req('POST', '/api/invites/accept', {
+          body: { token: json(inv2).invite_token as string },
+          headers: { Authorization: `Bearer ${y.key}` },
+        }),
+        req('POST', `/api/friends/${y.id}/unfriend`, {
+          headers: { Authorization: `Bearer ${x.key}` },
+        }),
+      ]);
+      assert.equal(unfriend.status, 200, `pair ${i} unfriend: ${unfriend.status}: ${unfriend.text}`);
+      assert.equal(redeem.status, 409, `pair ${i} concurrent redeem: expected 409, got ${redeem.status}: ${redeem.text}`);
+      const pk = [x.id, y.id].sort().join(':');
+      const fsRow = dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', ...pk.split(':'));
+      assert.equal(fsRow, undefined, `pair ${i}: no friendship beside the block`);
+      const block = dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk);
+      assert.ok(block, `pair ${i}: block row present`);
+      const lock = dbGet('SELECT pair_key FROM pair_locks WHERE pair_key = ?', pk);
+      assert.ok(lock, `pair ${i}: pair lock row taken`);
+    }
   });
 
   fs.writeFileSync(

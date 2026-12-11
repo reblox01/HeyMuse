@@ -277,6 +277,41 @@ export async function isBlocked(a: string, b: string): Promise<boolean> {
   return rows.length > 0;
 }
 
+export const PAIR_LOCK_INSERT_SQL =
+  'INSERT INTO pair_locks (pair_key, created_at) VALUES (?, ?) ON CONFLICT (pair_key) DO NOTHING';
+export const PAIR_LOCK_TAKE_SQL =
+  'UPDATE pair_locks SET created_at = created_at WHERE pair_key = ?';
+
+/**
+ * R15 cycle 3 (GPT R15-C2-01): take the pair's lock row as the
+ * first ops of a transaction. Every transaction that creates a
+ * friendship or a block for a pair (friend request, request
+ * accept, decline, invite accept, unfriend) starts with these, so
+ * pair transactions serialise against each other.
+ *
+ * Why: on Postgres READ COMMITTED each statement sees a fresh
+ * snapshot, so the SQL gates alone do not serialise. Invite
+ * accept claimed the token gated on no block, an unfriend could
+ * then commit the block, and the friendship INSERT (gated only on
+ * the claim) recreated the friendship after the block. With the
+ * lock row taken first, the second pair transaction waits at the
+ * UPDATE until the first commits, then its gates evaluate against
+ * the committed state. The INSERT ... ON CONFLICT DO NOTHING
+ * creates the row on first use: a concurrent first use waits on
+ * the unique index, then does nothing, and the UPDATE then waits
+ * on the row lock the first transaction holds. One pair per
+ * transaction, so no lock-ordering deadlock. On SQLite the ops
+ * are harmless: BEGIN IMMEDIATE already serialises writers.
+ * Lock rows are never deleted.
+ */
+export function pairLockOps(a: string, b: string): TxOp[] {
+  const pk = pairKey(a, b);
+  return [
+    { sql: PAIR_LOCK_INSERT_SQL, params: [pk, Date.now()] },
+    { sql: PAIR_LOCK_TAKE_SQL, params: [pk] },
+  ];
+}
+
 /**
  * R15 cycle 2 (Claude N1): the unfriend transaction, shared by the
  * Muse-key route (POST /api/friends/:friendId/unfriend) and the
@@ -298,6 +333,9 @@ export function unfriendOps(blockerId: string, friendId: string): TxOp[] {
   const [a, b] = [blockerId, friendId].sort();
   const pk = pairKey(blockerId, friendId);
   return [
+    // R15 cycle 3 (GPT R15-C2-01): serialise against invite
+    // redemption / request accept for the same pair.
+    ...pairLockOps(blockerId, friendId),
     {
       sql: 'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ?',
       params: [a, b],

@@ -111,6 +111,23 @@ CREATE TABLE IF NOT EXISTS blocks (
   UNIQUE(pair_key, blocker_muse_id)
 );
 
+-- R15 cycle 3 (GPT R15-C2-01): per-pair serialisation locks. Every
+-- transaction that creates a friendship or a block for a pair
+-- (friend request, request accept, decline, invite accept,
+-- unfriend) first takes the pair's lock row (lib/helpers.ts
+-- pairLockOps), so on Postgres READ COMMITTED an invite redemption
+-- and an unfriend for the same pair cannot interleave: without it,
+-- the invite claim could pass its block check, the unfriend could
+-- then commit the block, and the friendship INSERT (which only
+-- checked the claim) would recreate the friendship after the
+-- block. One row per pair ever interacted with; rows are never
+-- deleted (deleting a lock row another transaction is about to
+-- take would reopen the race).
+CREATE TABLE IF NOT EXISTS pair_locks (
+  pair_key TEXT PRIMARY KEY,
+  created_at BIGINT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   conversation_key TEXT NOT NULL,

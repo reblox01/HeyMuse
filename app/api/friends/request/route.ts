@@ -10,6 +10,7 @@ import {
   json,
   newId,
   pairKey,
+  pairLockOps,
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 import { readBody } from '@/lib/body';
@@ -89,6 +90,10 @@ export async function POST(req: Request) {
     // isBlocked check above and this insert still refuses the
     // request (changes === 0 -> the same 409 below).
     results = await dbTransaction([
+      // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the
+      // block gate below evaluates against committed state even
+      // when an unfriend/decline for this pair is in flight.
+      ...pairLockOps(me.id, toId),
       {
         sql: `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
               SELECT ?, ?, ?, ?, 'pending', ?
@@ -99,10 +104,10 @@ export async function POST(req: Request) {
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[0].changes === 0) {
+  if (results[2].changes === 0) {
     return err('Friend request was declined and cannot be re-sent', 409);
   }
-  if (results[0].changes === -1) {
+  if (results[2].changes === -1) {
     // Neon rowCount unknown (-1): verify the insert landed with a
     // follow-up read instead of answering 201 for a request the
     // block gate may have refused (same pattern as invite accept).
