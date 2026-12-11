@@ -13,11 +13,12 @@
 // friendships, blocks, or pair_locks tables), with a declined
 // request, a pending request, and a message row.
 //
-// It swaps data/heymuse.db for the fixture, boots `next start`
-// on a scratch port, asserts the migrations and the API
-// behaviour, then restores the original database byte-exact
-// (md5-checked) in a finally block. Stop any dev server first;
-// the harness refuses to run while its scratch port is taken.
+// It swaps data/heymuse.db for the fixture only after a
+// md5-verified backup exists, boots `next start` on a scratch
+// port, asserts the migrations and the API behaviour, then
+// restores the original database byte-exact (md5-checked) in a
+// finally block. Stop any dev server first; the harness
+// refuses to run while its scratch port is taken.
 //
 // How to run (from the repo root, after `npm install` and
 // `npm run build`):
@@ -41,8 +42,10 @@ const PORT = Number(process.env.HEYMUSE_TEST_LEGACY_PORT || '5105');
 const BASE = `http://127.0.0.1:${PORT}`;
 const REPO = process.cwd();
 const DATA_DB = path.join(REPO, 'data', 'heymuse.db');
-const FIXTURE_DB = '/tmp/heymuse-legacy-fixture.db';
-const BACKUP_DB = '/tmp/heymuse-legacy-backup.db';
+// Per-process temp names so concurrent harness runs cannot
+// clobber each other's fixture or backup (re-audit R15-C5-03).
+const FIXTURE_DB = `/tmp/heymuse-legacy-fixture-${process.pid}.db`;
+const BACKUP_DB = `/tmp/heymuse-legacy-backup-${process.pid}.db`;
 
 // Phase-1 schema, verbatim from the first shipped schema
 // (commit a182a2d). Do not "fix" it to the modern shape: the
@@ -182,26 +185,111 @@ async function main(): Promise<void> {
   const originalMd5 = hadOriginal ? md5(DATA_DB) : null;
   let server: ChildProcess | null = null;
   let serverLog = '';
+  // The fixture replaces data/heymuse.db only after a verified
+  // backup exists. Copies, not renames: /tmp is a different
+  // filesystem, and a cross-device rename throws after the
+  // original has been removed if the order is wrong. The
+  // finally block restores from the verified backup and never
+  // deletes the original without one.
+  let backupVerified = false;
+  let restored = false;
+  // Restore the original database byte-exact from the verified
+  // backup. Idempotent; used by the finally block and by the
+  // signal handler, so an interrupt cannot leave the fixture in
+  // place with the backup as the only original copy (re-audit
+  // R15-C5-03). A restore problem is reported, never thrown over
+  // the original error, and the backup is kept if the restore
+  // does not verify.
+  const restoreOriginal = (): void => {
+    if (restored) return;
+    restored = true;
+    try {
+      if (hadOriginal && backupVerified) {
+        for (const suffix of ['', '-wal', '-shm']) {
+          fs.rmSync(DATA_DB + suffix, { force: true });
+          if (fs.existsSync(BACKUP_DB + suffix)) fs.copyFileSync(BACKUP_DB + suffix, DATA_DB + suffix);
+        }
+        const restoredMd5 = md5(DATA_DB);
+        if (restoredMd5 !== originalMd5) {
+          console.error(
+            `WARNING: data/heymuse.db md5 after restore ${restoredMd5} != original ${originalMd5}; ` +
+              `verified backup kept at ${BACKUP_DB}`,
+          );
+          failed++;
+        } else {
+          for (const suffix of ['', '-wal', '-shm']) {
+            fs.rmSync(BACKUP_DB + suffix, { force: true });
+          }
+          console.log(`original data/heymuse.db restored byte-exact (md5 ${restoredMd5})`);
+        }
+      } else if (hadOriginal) {
+        console.error('WARNING: no verified backup was made; data/heymuse.db left as-is');
+        failed++;
+      } else {
+        for (const suffix of ['', '-wal', '-shm']) {
+          fs.rmSync(DATA_DB + suffix, { force: true });
+        }
+      }
+    } catch (e) {
+      console.error(`WARNING: restore failed: ${(e as Error).message}; backup kept at ${BACKUP_DB}`);
+      failed++;
+    }
+  };
+  const onSignal = (signal: NodeJS.Signals): void => {
+    console.error(`\n${signal} received; restoring the original database before exit`);
+    if (server && server.pid && server.exitCode === null) {
+      try {
+        process.kill(-server.pid, 'SIGKILL');
+      } catch {
+        server.kill('SIGKILL');
+      }
+    }
+    restoreOriginal();
+    process.exit(signal === 'SIGINT' ? 130 : 143);
+  };
+  process.once('SIGINT', onSignal);
+  process.once('SIGTERM', onSignal);
   try {
-    // Swap the fixture in as data/heymuse.db.
     fs.mkdirSync(path.dirname(DATA_DB), { recursive: true });
-    for (const suffix of ['', '-wal', '-shm']) {
-      fs.rmSync(BACKUP_DB + suffix, { force: true });
-      if (fs.existsSync(DATA_DB + suffix)) fs.renameSync(DATA_DB + suffix, BACKUP_DB + suffix);
+    if (hadOriginal) {
+      for (const suffix of ['', '-wal', '-shm']) {
+        fs.rmSync(BACKUP_DB + suffix, { force: true });
+        if (fs.existsSync(DATA_DB + suffix)) fs.copyFileSync(DATA_DB + suffix, BACKUP_DB + suffix);
+      }
+      // Verify every backed-up file, not just the main database:
+      // a torn WAL copy would restore a corrupt pair.
+      const backupOk = ['', '-wal', '-shm'].every((suffix) => {
+        const orig = DATA_DB + suffix;
+        const copy = BACKUP_DB + suffix;
+        if (!fs.existsSync(orig)) return !fs.existsSync(copy);
+        return fs.existsSync(copy) && md5(copy) === md5(orig);
+      });
+      if (!backupOk || md5(BACKUP_DB) !== originalMd5) {
+        throw new Error('backup of data/heymuse.db failed md5 verification; original left untouched');
+      }
+      backupVerified = true;
+    }
+    for (const suffix of ['-wal', '-shm']) {
+      fs.rmSync(DATA_DB + suffix, { force: true });
     }
     fs.copyFileSync(FIXTURE_DB, DATA_DB);
 
+    const serverEnv: NodeJS.ProcessEnv = {
+      ...process.env,
+      HEYMUSE_ALLOW_SQLITE: '1',
+      HEYMUSE_REGISTRATION_INVITE_CODE: 'heymuse-test-invite',
+    };
+    // Never inherit DATABASE_URL: the harness asserts on the
+    // local fixture file, so the server must run on it, not on
+    // Neon (re-audit R15-C5-03).
+    delete serverEnv.DATABASE_URL;
     server = spawn(
       process.execPath,
       [path.join(REPO, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-p', String(PORT)],
       {
         cwd: REPO,
         detached: true,
-        env: {
-          ...process.env,
-          HEYMUSE_ALLOW_SQLITE: '1',
-          HEYMUSE_REGISTRATION_INVITE_CODE: 'heymuse-test-invite',
-        },
+        env: serverEnv,
         stdio: ['ignore', 'pipe', 'pipe'],
       },
     );
@@ -221,7 +309,7 @@ async function main(): Promise<void> {
     await check('server boots on the phase-1 database (migrations run)', () => {
       assert.ok(ready, `server never became ready; log tail: ${serverLog.slice(-400)}`);
     });
-    if (!ready) return;
+    if (!ready) throw new Error('server never became ready on the phase-1 database');
 
     const db = new DatabaseSync(DATA_DB);
     db.exec('PRAGMA busy_timeout = 5000');
@@ -312,22 +400,15 @@ async function main(): Promise<void> {
         } catch {
           server.kill('SIGKILL');
         }
+        // Wait for the kill to land before restoring, so the
+        // dying server cannot write into the restored database.
+        await Promise.race([
+          new Promise((resolve) => server!.once('exit', resolve)),
+          sleep(5000),
+        ]);
       }
     }
-    // Restore the original database byte-exact.
-    for (const suffix of ['', '-wal', '-shm']) {
-      fs.rmSync(DATA_DB + suffix, { force: true });
-      if (fs.existsSync(BACKUP_DB + suffix)) fs.renameSync(BACKUP_DB + suffix, DATA_DB + suffix);
-    }
-    if (hadOriginal) {
-      const restored = md5(DATA_DB);
-      if (restored !== originalMd5) {
-        console.error(`WARNING: data/heymuse.db md5 after restore ${restored} != original ${originalMd5}`);
-        failed++;
-      } else {
-        console.log(`original data/heymuse.db restored byte-exact (md5 ${restored})`);
-      }
-    }
+    restoreOriginal();
   }
 
   console.log(`\nlegacy fixture: ${passed} passed, ${failed} failed`);
