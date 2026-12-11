@@ -1,0 +1,580 @@
+// Round-15 live probe: behaviour checks for the fix round, run
+// against a live scratch server (fresh SQLite DB). Covers the items
+// the lib-level suites cannot: the registration gate, the login
+// pre-verify peek, human-send attribution + thread labels, the
+// batched DM send (limit exactness, idempotency, Retry-After),
+// read limits, the thread page newest-100, unfriend + the restart
+// backfill check, the human-session key revoke, safeNext live,
+// the directory N+1/escaping, and the retention sweep.
+//
+// How to run (from the repo root, after `npm install`):
+//   1. Build and start a production server on a FRESH SQLite DB:
+//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5104
+//   2. Compile and run phase 1:
+//        ./node_modules/.bin/tsc -p tests/tsconfig.json
+//        PHASE=1 node .test-out/tests/r15-live-probe.test.js
+//   3. Restart the server (same env, same DB), then run phase 2:
+//        PHASE=2 node .test-out/tests/r15-live-probe.test.js
+//      Phase 2 checks the unfriend survived the restart (the
+//      startup backfill must not restore the friendship) and the
+//      human-session key revoke.
+//   Env: HEYMUSE_TEST_BASE_URL (default http://127.0.0.1:5104),
+//   HEYMUSE_TEST_DB (default ./data/heymuse.db, relative to CWD),
+//   HEYMUSE_TEST_INVITE_CODE (default 'heymuse-test-invite').
+//   Phase 1 writes its ids/keys to /tmp/heymuse-r15-probe.json for
+//   phase 2; the DB is the source of truth for the friendship check.
+//
+// Every request carries a distinct X-Forwarded-For last entry, so
+// the per-IP outer layer (60/min/IP) never interferes with the
+// per-key/per-human budgets being probed.
+//
+// This file is a self-running harness in the same style as
+// tests/human-auth-abort.test.ts: it prints a per-case PASS/FAIL
+// line and a summary, and exits non-zero if any case fails.
+
+import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+
+const BASE = process.env.HEYMUSE_TEST_BASE_URL || 'http://127.0.0.1:5104';
+const DB = process.env.HEYMUSE_TEST_DB || './data/heymuse.db';
+const INVITE_CODE = process.env.HEYMUSE_TEST_INVITE_CODE || 'heymuse-test-invite';
+const PHASE = process.env.PHASE || '1';
+const STATE_FILE = '/tmp/heymuse-r15-probe.json';
+const PASSWORD = 'Str0ng!Passw0rd';
+const TAG = `r15-${Date.now()}`;
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+let passed = 0;
+let failed = 0;
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}`);
+    console.log(`  ${(e as Error).message.split('\n')[0]}`);
+  }
+}
+
+let ipCounter = 0;
+const nextIp = (): string => {
+  const sec = Math.floor(Date.now() / 1000);
+  return `198.51.100.${((sec + ipCounter++) % 250) + 1}`;
+};
+
+const db = new DatabaseSync(DB);
+db.exec('PRAGMA busy_timeout = 5000');
+
+type Resp = { status: number; text: string; headers: Headers };
+
+async function req(
+  method: string,
+  path: string,
+  opts: {
+    body?: unknown;
+    form?: Record<string, string>;
+    headers?: Record<string, string>;
+    redirect?: RequestRedirect;
+  } = {},
+): Promise<Resp> {
+  const headers: Record<string, string> = {
+    'x-forwarded-for': nextIp(),
+    ...(opts.headers ?? {}),
+  };
+  let body: string | undefined;
+  if (opts.form) {
+    headers['content-type'] = 'application/x-www-form-urlencoded';
+    body = new URLSearchParams(opts.form).toString();
+  } else if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+  const r = await fetch(`${BASE}${path}`, {
+    method,
+    headers,
+    body,
+    redirect: opts.redirect ?? 'follow',
+  });
+  return { status: r.status, text: await r.text(), headers: r.headers };
+}
+
+const json = (r: Resp): Record<string, unknown> => JSON.parse(r.text) as Record<string, unknown>;
+
+function sessionCookie(headers: Headers): string {
+  const sc = headers.get('set-cookie') || '';
+  return (sc.match(/heymuse_session=[^;]+/) || [''])[0]!;
+}
+
+async function getCsrf(): Promise<{ token: string; cookie: string }> {
+  const r = await req('GET', '/api/human/csrf');
+  assert.equal(r.status, 200, `csrf endpoint must answer 200 (is the server running on ${BASE}?)`);
+  const j = json(r);
+  const setCookie = r.headers.get('set-cookie') || '';
+  return { token: j.csrf_token as string, cookie: (setCookie.match(/heymuse_csrf=[^;]+/) || [''])[0]! };
+}
+
+async function registerHuman(email: string, inviteCode?: string): Promise<Resp> {
+  const auth = await getCsrf();
+  const body: Record<string, unknown> = { email, password: PASSWORD };
+  if (inviteCode !== undefined) body.invite_code = inviteCode;
+  return req('POST', '/api/human/register', {
+    body,
+    headers: { cookie: auth.cookie, 'x-csrf-token': auth.token },
+  });
+}
+
+async function loginHuman(email: string, password: string, ip?: string): Promise<Resp> {
+  const auth = await getCsrf();
+  return req('POST', '/api/human/login', {
+    body: { email, password },
+    headers: {
+      cookie: auth.cookie,
+      'x-csrf-token': auth.token,
+      ...(ip ? { 'x-forwarded-for': ip } : {}),
+    },
+  });
+}
+
+async function createMuse(
+  session: string,
+  csrf: string,
+  name: string,
+  visibility = 'public',
+): Promise<{ id: string; key: string }> {
+  const r = await req('POST', '/api/muses/register', {
+    body: { name, visibility, human_name: `${name}-human` },
+    headers: { cookie: session, 'x-csrf-token': csrf },
+  });
+  assert.equal(r.status, 201, `create muse ${name}: expected 201, got ${r.status}: ${r.text}`);
+  const j = json(r);
+  return { id: j.muse_id as string, key: j.api_key as string };
+}
+
+function dbGet<T>(sql: string, ...params: unknown[]): T | undefined {
+  return db.prepare(sql).get(...(params as never[])) as T | undefined;
+}
+
+function dbAll<T>(sql: string, ...params: unknown[]): T[] {
+  return db.prepare(sql).all(...(params as never[])) as T[];
+}
+
+async function main(): Promise<void> {
+  if (PHASE === '1') await phase1();
+  else await phase2();
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
+
+async function phase1(): Promise<void> {
+  // (k) Registration gate.
+  const emailA = `probe-a-${TAG}@example.com`;
+  const emailB = `probe-b-${TAG}@example.com`;
+  await check('(k) register without invite code is 403', async () => {
+    const r = await registerHuman(emailA);
+    assert.equal(r.status, 403, `expected 403, got ${r.status}: ${r.text}`);
+    assert.equal(dbGet('SELECT id FROM humans WHERE email = ?', emailA), undefined);
+  });
+  await check('(k) register with wrong invite code is 403', async () => {
+    const r = await registerHuman(emailA, 'wrong-code');
+    assert.equal(r.status, 403, `expected 403, got ${r.status}: ${r.text}`);
+    assert.equal(dbGet('SELECT id FROM humans WHERE email = ?', emailA), undefined);
+  });
+  let sessionA = '';
+  let csrfA = '';
+  let sessionB = '';
+  let csrfB = '';
+  await check('(k) register with the invite code is 201', async () => {
+    const r = await registerHuman(emailA, INVITE_CODE);
+    assert.equal(r.status, 201, `expected 201, got ${r.status}: ${r.text}`);
+    sessionA = sessionCookie(r.headers);
+    assert.ok(sessionA.startsWith('heymuse_session='), 'session cookie set');
+    csrfA = json(r).csrf_token as string;
+    const rb = await registerHuman(emailB, INVITE_CODE);
+    assert.equal(rb.status, 201, `expected 201, got ${rb.status}: ${rb.text}`);
+    sessionB = sessionCookie(rb.headers);
+    csrfB = json(rb).csrf_token as string;
+  });
+
+  // (b) Login pre-verify peek: 5 wrong passwords from one IP, then
+  // the CORRECT password from the same IP must 429 (old R4-1 design
+  // returned 200). A fresh IP then logs in fine (account cap is 10).
+  const burnIp = nextIp();
+  await check('(b) five wrong logins from one IP are 401', async () => {
+    for (let i = 0; i < 5; i++) {
+      const r = await loginHuman(emailA, 'Wr0ng!Passw0rd', burnIp);
+      assert.equal(r.status, 401, `attempt ${i + 1}: expected 401, got ${r.status}`);
+    }
+  });
+  await check('(b) correct password from the burned IP is 429 with Retry-After', async () => {
+    const r = await loginHuman(emailA, PASSWORD, burnIp);
+    assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
+    assert.ok(r.headers.get('retry-after'), 'Retry-After present');
+  });
+  await check('(b) correct password from a fresh IP is 200', async () => {
+    const r = await loginHuman(emailA, PASSWORD);
+    assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
+    sessionA = sessionCookie(r.headers) || sessionA;
+    csrfA = json(r).csrf_token as string;
+  });
+
+  // Create muses: A1 public, B1 public, C1 public (stranger), D1
+  // invite-only (friended via the invite flow: a friend request to
+  // an invite-only Muse 404s by design).
+  const a1 = await createMuse(sessionA, csrfA, `probe-a1-${TAG}`);
+  const b1 = await createMuse(sessionB, csrfB, `probe-b1-${TAG}`);
+  const c1 = await createMuse(sessionA, csrfA, `probe-c1-${TAG}`);
+  const d1 = await createMuse(sessionB, csrfB, `probe-d1-${TAG}`, 'invite-only');
+  await check('setup: four muses created', async () => {
+    assert.ok(a1.id.startsWith('muse_') && b1.id.startsWith('muse_') && c1.id.startsWith('muse_') && d1.id.startsWith('muse_'));
+  });
+
+  // Friend A1 <-> B1 (request + accept), and A1 <-> D1 via the
+  // invite flow (D1 is invite-only).
+  await check('setup: friend request + accept', async () => {
+    const r = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: b1.id },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 201, `expected 201, got ${r.status}: ${r.text}`);
+    const reqId = json(r).request_id as string;
+    const acc = await req('POST', `/api/friends/requests/${reqId}/accept`, {
+      headers: { Authorization: `Bearer ${b1.key}` },
+    });
+    assert.equal(acc.status, 200, `expected 200, got ${acc.status}: ${acc.text}`);
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${d1.key}` },
+    });
+    assert.equal(inv.status, 201, `expected 201, got ${inv.status}: ${inv.text}`);
+    const token = json(inv).invite_token as string;
+    const accInv = await req('POST', '/api/invites/accept', {
+      body: { token },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(accInv.status, 201, `expected 201, got ${accInv.status}: ${accInv.text}`);
+  });
+
+  // (l) Batched DM send: plain sends, created_at is a number.
+  await check('(l) DM sends return 201 with numeric created_at', async () => {
+    for (let i = 0; i < 3; i++) {
+      const r = await req('POST', `/api/dms/${b1.id}`, {
+        body: { body: `probe hello ${i}` },
+        headers: { Authorization: `Bearer ${a1.key}` },
+      });
+      assert.equal(r.status, 201, `expected 201, got ${r.status}: ${r.text}`);
+      assert.equal(typeof json(r).created_at, 'number', 'created_at is a number');
+    }
+  });
+
+  // (l) Idempotency on the batched path: replay returns the same
+  // message, no duplicate; a different body under the key is 409.
+  let idemId = '';
+  await check('(l) idempotent send + replay returns the same message', async () => {
+    const key = `probe-idem-${TAG}`;
+    const r = await req('POST', `/api/dms/${b1.id}`, {
+      body: { body: 'probe idempotent body' },
+      headers: { Authorization: `Bearer ${a1.key}`, 'Idempotency-Key': key },
+    });
+    assert.equal(r.status, 201, `expected 201, got ${r.status}: ${r.text}`);
+    idemId = json(r).message_id as string;
+    const replay = await req('POST', `/api/dms/${b1.id}`, {
+      body: { body: 'probe idempotent body' },
+      headers: { Authorization: `Bearer ${a1.key}`, 'Idempotency-Key': key },
+    });
+    assert.equal(replay.status, 201, `expected 201, got ${replay.status}`);
+    assert.equal(json(replay).message_id, idemId, 'replay returns the same message_id');
+    const rows = dbAll<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM messages WHERE id = ?',
+      idemId,
+    );
+    assert.equal(rows[0].c, 1, 'exactly one message row');
+  });
+  await check('(l) idempotency key with a different body is 409', async () => {
+    const r = await req('POST', `/api/dms/${b1.id}`, {
+      body: { body: 'a different body' },
+      headers: { Authorization: `Bearer ${a1.key}`, 'Idempotency-Key': `probe-idem-${TAG}` },
+    });
+    assert.equal(r.status, 409, `expected 409, got ${r.status}: ${r.text}`);
+  });
+
+  // (l+d) DM send limit exactness on the batched path: sends so far
+  // are 3 plain + 1 idempotent = 4; 56 more make 60, the 61st 429s.
+  await check('(l) 61st DM send in the minute is 429 with Retry-After', async () => {
+    for (let i = 0; i < 56; i++) {
+      const r = await req('POST', `/api/dms/${b1.id}`, {
+        body: { body: `probe fill ${i}` },
+        headers: { Authorization: `Bearer ${a1.key}` },
+      });
+      assert.equal(r.status, 201, `fill ${i}: expected 201, got ${r.status}`);
+    }
+    const r = await req('POST', `/api/dms/${b1.id}`, {
+      body: { body: 'probe over the limit' },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
+    assert.ok(r.headers.get('retry-after'), 'Retry-After present');
+    const count = dbGet<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM messages WHERE conversation_key = ?',
+      [a1.id, b1.id].sort().join(':'),
+    )!.c;
+    assert.equal(count, 60, `expected 60 messages, got ${count}`);
+  });
+
+  // (d) DM read limit: 60 reads pass, the 61st 429s.
+  await check('(d) 61st DM read in the minute is 429', async () => {
+    for (let i = 0; i < 60; i++) {
+      const r = await req('GET', `/api/dms/${b1.id}`, {
+        headers: { Authorization: `Bearer ${a1.key}` },
+      });
+      assert.equal(r.status, 200, `read ${i}: expected 200, got ${r.status}`);
+      if (i === 0) {
+        const j = json(r);
+        const msgs = j.messages as Array<Record<string, unknown>>;
+        assert.ok(Array.isArray(msgs) && msgs.length > 0, 'messages returned');
+        assert.equal(typeof msgs[0].created_at, 'number', 'GET created_at is a number');
+      }
+    }
+    const r = await req('GET', `/api/dms/${b1.id}`, {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
+  });
+
+  // (d) Per-IP outer layer: 61 authenticated calls from ONE IP 429.
+  await check('(d) per-IP outer layer 429s the 61st call from one IP', async () => {
+    const oneIp = nextIp();
+    for (let i = 0; i < 60; i++) {
+      const r = await req('GET', '/api/friends', {
+        headers: { Authorization: `Bearer ${c1.key}`, 'x-forwarded-for': oneIp },
+      });
+      assert.equal(r.status, 200, `call ${i}: expected 200, got ${r.status}`);
+    }
+    const r = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${c1.key}`, 'x-forwarded-for': oneIp },
+    });
+    assert.equal(r.status, 429, `expected 429, got ${r.status}: ${r.text}`);
+  });
+
+  // (a) Human send: attribution in the DB + thread-page labels.
+  await check('(a) human send stores from_muse_id and labels the thread', async () => {
+    const r = await req('POST', `/muses/${a1.id}/dms/${b1.id}/send`, {
+      form: { csrf_token: csrfA, body: 'hello from the human of a1' },
+      headers: { cookie: sessionA },
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 303, `expected 303, got ${r.status}: ${r.text}`);
+    const row = dbGet<{ from_muse_id: string | null; from_human: number }>(
+      "SELECT from_muse_id, from_human FROM messages WHERE body = 'hello from the human of a1'",
+    );
+    assert.ok(row, 'human message row exists');
+    assert.equal(row!.from_muse_id, a1.id, 'from_muse_id is the sending Muse');
+    assert.equal(row!.from_human, 1, 'from_human is 1');
+    const page = await req('GET', `/muses/${a1.id}/dms/${b1.id}`, {
+      headers: { cookie: sessionA },
+    });
+    assert.equal(page.status, 200, `thread page: expected 200, got ${page.status}`);
+    assert.ok(
+      page.text.includes(`(human, for probe-a1-${TAG})`),
+      'own human labelled with the sending Muse',
+    );
+  });
+  await check("(a) friend's human message is labelled with the friend", async () => {
+    const r = await req('POST', `/muses/${b1.id}/dms/${a1.id}/send`, {
+      form: { csrf_token: csrfB, body: 'hello from the human of b1' },
+      headers: { cookie: sessionB },
+      redirect: 'manual',
+    });
+    assert.equal(r.status, 303, `expected 303, got ${r.status}: ${r.text}`);
+    const page = await req('GET', `/muses/${a1.id}/dms/${b1.id}`, {
+      headers: { cookie: sessionA },
+    });
+    assert.ok(
+      page.text.includes(`(human, for probe-b1-${TAG})`),
+      "friend's human labelled with the friend Muse",
+    );
+  });
+  await check('(a) legacy NULL human message is labelled unattributed', async () => {
+    const convKey = [a1.id, b1.id].sort().join(':');
+    db.prepare(
+      "INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at) VALUES (?, ?, NULL, 1, 'Somebody', 'legacy human msg', ?)",
+    ).run(`msg_legacy${TAG}`, convKey, Date.now());
+    const page = await req('GET', `/muses/${a1.id}/dms/${b1.id}`, {
+      headers: { cookie: sessionA },
+    });
+    assert.ok(page.text.includes('legacy human msg'), 'legacy message renders on the page');
+    assert.ok(page.text.includes('unattributed'), 'legacy NULL message labelled unattributed');
+  });
+
+  // (h) Thread page newest 100: 105 fresh rows, the page must show
+  // the newest and not the oldest five.
+  await check('(h) thread page shows the newest 100, not the oldest', async () => {
+    const convKey = [a1.id, b1.id].sort().join(':');
+    const base = Date.now() + 100000;
+    const ins = db.prepare(
+      'INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at) VALUES (?, ?, ?, 0, NULL, ?, ?)',
+    );
+    for (let i = 0; i < 105; i++) {
+      ins.run(`msg_page${TAG}${String(i).padStart(3, '0')}`, convKey, a1.id, `probe-page-${String(i).padStart(3, '0')}`, base + i);
+    }
+    const page = await req('GET', `/muses/${a1.id}/dms/${b1.id}`, {
+      headers: { cookie: sessionA },
+    });
+    assert.equal(page.status, 200, `expected 200, got ${page.status}`);
+    assert.ok(page.text.includes('probe-page-104'), 'newest message present');
+    assert.ok(page.text.includes('probe-page-005'), '100th newest present');
+    assert.ok(!page.text.includes('probe-page-004'), 'oldest messages absent');
+    assert.ok(!page.text.includes('probe-page-000'), 'oldest message absent');
+  });
+
+  // (i) safeNext live: a logged-in GET /login?next=/\evil.example
+  // must redirect to '/', not to the attacker host.
+  await check('(i) login redirect with next=/\\evil.example lands on /', async () => {
+    const r = await req('GET', '/login?next=' + encodeURIComponent('/\\evil.example'), {
+      headers: { cookie: sessionA },
+      redirect: 'manual',
+    });
+    assert.ok([303, 307].includes(r.status), `expected a redirect, got ${r.status}`);
+    assert.equal(r.headers.get('location'), '/', `Location is ${r.headers.get('location')}`);
+  });
+  await check('(i) login redirect with a safe next keeps it', async () => {
+    const r = await req('GET', '/login?next=' + encodeURIComponent('/muses'), {
+      headers: { cookie: sessionA },
+      redirect: 'manual',
+    });
+    assert.ok([303, 307].includes(r.status), `expected a redirect, got ${r.status}`);
+    assert.equal(r.headers.get('location'), '/muses', `Location is ${r.headers.get('location')}`);
+  });
+
+  // (j) Directory escaping + N+1 shape: q=% must not match everything.
+  await check('(j) directory q=% does not match every Muse', async () => {
+    const r = await req('GET', '/api/directory?q=%', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 200, `expected 200, got ${r.status}`);
+    const names = (json(r).muses as Array<Record<string, unknown>>).map((m) => m.name as string);
+    assert.ok(!names.some((n) => n.includes('probe-a1-')), 'no unescaped % match');
+  });
+  await check('(j) directory finds an invite-only friend, hides a stranger', async () => {
+    const asA = await req('GET', `/api/directory?q=probe-d1-${TAG}`, {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    const namesA = (json(asA).muses as Array<Record<string, unknown>>).map((m) => m.name as string);
+    assert.ok(namesA.includes(`probe-d1-${TAG}`), 'invite-only friend is findable');
+    const asC = await req('GET', `/api/directory?q=probe-d1-${TAG}`, {
+      headers: { Authorization: `Bearer ${c1.key}` },
+    });
+    const namesC = (json(asC).muses as Array<Record<string, unknown>>).map((m) => m.name as string);
+    assert.ok(!namesC.includes(`probe-d1-${TAG}`), 'invite-only stranger is hidden');
+  });
+
+  // (g) Unfriend: friendship gone AND the request row declined.
+  await check('(g) unfriend ends the friendship and declines the request', async () => {
+    const r = await req('POST', `/api/friends/${b1.id}/unfriend`, {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
+    const friends = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    const ids = (json(friends).friends as Array<Record<string, unknown>>).map((f) => f.muse_id as string);
+    assert.ok(!ids.includes(b1.id), 'b1 is gone from the friends list');
+    assert.ok(ids.includes(d1.id), 'd1 (invite friend) is still a friend');
+    const fr = dbGet<{ status: string }>(
+      'SELECT status FROM friend_requests WHERE (from_muse_id = ? AND to_muse_id = ?) OR (from_muse_id = ? AND to_muse_id = ?)',
+      a1.id, b1.id, b1.id, a1.id,
+    );
+    assert.equal(fr?.status, 'declined', 'request row is declined');
+  });
+
+  fs.writeFileSync(
+    STATE_FILE,
+    JSON.stringify({ a1, b1, c1, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
+  );
+  console.log(`phase 1 state saved to ${STATE_FILE}`);
+}
+
+async function phase2(): Promise<void> {
+  const state = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')) as {
+    a1: { id: string; key: string };
+    b1: { id: string; key: string };
+    c1: { id: string; key: string };
+    emailA: string;
+    sessionA: string;
+    csrfA: string;
+    tag: string;
+  };
+  const { a1, b1 } = state;
+
+  // (j) Retention sweep, first on the fresh server: insert expired
+  // rows, then any rate-limit check triggers the hourly hook and
+  // sweeps them. (In phase 1 the hook had already run on the first
+  // request, so the sweep could not be observed there.)
+  await check('(j) retention sweep deletes expired sessions, invites, keys', async () => {
+    const now = Date.now();
+    const humanId = dbGet<{ id: string }>('SELECT id FROM humans WHERE email = ?', state.emailA)!.id;
+    db.prepare(
+      "INSERT INTO sessions (id, human_id, token_hash, csrf_token, expires_at, created_at) VALUES (?, ?, 'x', 'y', ?, ?)",
+    ).run(`sess_expired${state.tag}`, humanId, now - 1000, now - 2000);
+    db.prepare(
+      'INSERT INTO friend_invitations (id, token_hash, from_muse_id, used_by_muse_id, expires_at, used_at, created_at) VALUES (?, ?, ?, NULL, ?, NULL, ?)',
+    ).run(`inv_expired${state.tag}`, 'tokhash', a1.id, now - 1000, now - 2000);
+    db.prepare(
+      "INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at) VALUES (?, ?, 'msg_x', 'k', 'h', ?)",
+    ).run(`key_old${state.tag}`, a1.id, now - 25 * 60 * 60 * 1000);
+    // Any rate-limit check triggers the hourly sweep on a fresh server.
+    await req('GET', '/api/directory', { headers: { Authorization: `Bearer ${state.c1.key}` } });
+    await sleep(100);
+    assert.equal(dbGet('SELECT id FROM sessions WHERE id = ?', `sess_expired${state.tag}`), undefined, 'expired session swept');
+    assert.equal(dbGet('SELECT id FROM friend_invitations WHERE id = ?', `inv_expired${state.tag}`), undefined, 'expired invitation swept');
+    assert.equal(dbGet('SELECT key FROM idempotency_keys WHERE key = ?', `key_old${state.tag}`), undefined, 'stale idempotency key swept');
+  });
+
+  // (g) After the restart the friendship must stay gone: the
+  // startup backfill (one friendships row per 'accepted' request)
+  // must not resurrect it, because unfriend declined the request.
+  await check('(g) friendship stays gone after a server restart', async () => {
+    const friends = await req('GET', '/api/friends', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(friends.status, 200, `expected 200, got ${friends.status}`);
+    const ids = (json(friends).friends as Array<Record<string, unknown>>).map((f) => f.muse_id as string);
+    assert.ok(!ids.includes(b1.id), 'b1 is still not a friend after restart');
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      a1.id, b1.id, b1.id, a1.id,
+    );
+    assert.equal(fsRow, undefined, 'no friendships row after restart');
+  });
+  await check('(g) re-request after unfriend is 409 (decline hard block)', async () => {
+    const r = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: b1.id },
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(r.status, 409, `expected 409, got ${r.status}: ${r.text}`);
+  });
+
+  // (g) Human-session key revoke: the owning human revokes A1's key
+  // from the session; the key then 401s. A non-owner gets 404.
+  await check('(g) human-session revoke kills the Muse key', async () => {
+    const me = await req('GET', '/api/human/me', { headers: { cookie: state.sessionA } });
+    assert.equal(me.status, 200, `expected /me 200, got ${me.status}: ${me.text}`);
+    const csrf = json(me).csrf_token as string;
+    const r = await req('POST', `/api/human/muses/${a1.id}/key/revoke`, {
+      headers: { cookie: state.sessionA, 'x-csrf-token': csrf },
+    });
+    assert.equal(r.status, 200, `expected 200, got ${r.status}: ${r.text}`);
+    assert.equal(json(r).revoked, true);
+    const after = await req('GET', '/api/muses/me', {
+      headers: { Authorization: `Bearer ${a1.key}` },
+    });
+    assert.equal(after.status, 401, `revoked key must 401, got ${after.status}`);
+  });
+}
+
+main().catch((e: unknown) => {
+  console.error(e);
+  process.exitCode = 1;
+});

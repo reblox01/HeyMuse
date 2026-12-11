@@ -1,4 +1,4 @@
-import { dbQuery, dbRun, isUniqueViolation } from '@/lib/db';
+import { dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
 import {
   areFriends,
   conversationKey,
@@ -13,9 +13,11 @@ import {
   sha256Hex,
 } from '@/lib/helpers';
 import {
-  DM_SEND_BATCH_IDEMPOTENT_SQL,
-  DM_SEND_BATCH_SQL,
+  DM_SEND_KEY_SQL,
+  DM_SEND_MESSAGE_BY_KEY_SQL,
+  DM_SEND_MESSAGE_SQL,
   RATE_LIMITS,
+  RATE_LIMIT_UPSERT_SQL,
   checkRateLimit,
   peekRateLimit,
   rateLimited,
@@ -158,9 +160,9 @@ export async function GET(req: Request, { params }: Ctx) {
   }
 }
 
-// R15: one statement for the whole send (DM_SEND_BATCH_SQL, in
+// R15: one transaction for the whole send (DM_SEND_*_SQL, in
 // lib/rate-limit.ts): the rate-limit upsert and the message insert
-// land in a single transaction, so a send costs one COMMIT instead
+// land in a single dbTransaction, so a send costs one COMMIT instead
 // of two. Behaviour change: the budget is now consumed only for
 // requests that pass the friendship gate and body validation (the
 // old flow checked the limit first, so invalid sends burned budget
@@ -222,32 +224,39 @@ export async function POST(req: Request, { params }: Ctx) {
   // reset_at, now, now, reset_at.
   const upsertParams = [bucketKey, now + windowMs, now, now, now + windowMs];
   try {
-    // One statement (see DM_SEND_BATCH_SQL above): the upsert and
-    // the insert land in a single transaction, so a send costs one
-    // COMMIT instead of two. When the bucket is exhausted the
-    // statement inserts nothing and returns no row.
-    const inserted = await dbQuery<{ id: string }>(
-      idemKey ? DM_SEND_BATCH_IDEMPOTENT_SQL : DM_SEND_BATCH_SQL,
-      idemKey
-        ? [
-            ...upsertParams,
-            idemKey,
-            me.id,
-            id,
-            convKey,
-            bodyHash,
-            createdAt,
-            limit,
-            id,
-            convKey,
-            me.id,
-            trimmed,
-            createdAt,
-            limit,
-          ]
-        : [...upsertParams, id, convKey, me.id, trimmed, createdAt, limit],
-    );
-    if (inserted.length === 0) {
+    // One transaction (see DM_SEND_*_SQL in lib/rate-limit.ts):
+    // the upsert, then the inserts gated in SQL on the rows it just
+    // wrote. The last op's `changes` says whether the message
+    // landed (1) or the budget was exhausted (0). On Neon changes
+    // can be -1 (unknown), so verify with a follow-up read by id
+    // (the N-R4-04 pattern) instead of trusting it.
+    const ops = idemKey
+      ? [
+          { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
+          {
+            sql: DM_SEND_KEY_SQL,
+            params: [idemKey, me.id, id, convKey, bodyHash, createdAt, bucketKey, limit],
+          },
+          {
+            sql: DM_SEND_MESSAGE_BY_KEY_SQL,
+            params: [id, convKey, me.id, trimmed, createdAt, idemKey, me.id],
+          },
+        ]
+      : [
+          { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
+          {
+            sql: DM_SEND_MESSAGE_SQL,
+            params: [id, convKey, me.id, trimmed, createdAt, bucketKey, limit],
+          },
+        ];
+    const results = await dbTransaction(ops);
+    const landed = results[results.length - 1];
+    let inserted = landed.changes === 1;
+    if (!inserted && landed.changes === -1) {
+      const check = await dbQuery<{ id: string }>('SELECT id FROM messages WHERE id = ?', [id]);
+      inserted = check.length > 0;
+    }
+    if (!inserted) {
       // Budget exhausted: peek (never increments) for Retry-After.
       const peek = await peekRateLimit(bucketKey, limit, windowMs);
       return rateLimited(peek.retryAfterSec);
