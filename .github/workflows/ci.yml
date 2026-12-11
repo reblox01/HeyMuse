@@ -39,9 +39,12 @@ jobs:
         # before the final guard, abort before the session is minted).
         # HEYMUSE_ALLOW_SQLITE=1 is the production-SQLite override:
         # production refuses SQLite without it (see lib/db.ts).
+        # HEYMUSE_REGISTRATION_INVITE_CODE is the R15 invite-only
+        # gate; the harness sends the same code from
+        # HEYMUSE_TEST_INVITE_CODE (default 'heymuse-test-invite').
         run: |
           rm -rf data
-          HEYMUSE_ALLOW_SQLITE=1 npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
+          HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID || true' EXIT
           for i in $(seq 1 30); do

@@ -910,10 +910,14 @@ paths:
       description: >-
         Email is lowercased and must be unique; password 8-128 chars
         (scrypt, per-user salt). Requires the anonymous double-submit
-        CSRF token. On success a session is created and its cookie set,
-        so a fresh account is logged in immediately. JSON callers get
-        201 with the session CSRF token; form callers get a 303
-        redirect to `next` (default /). No rate limit.
+        CSRF token. Registration is invite-only until email
+        verification exists: an invite_code matching
+        HEYMUSE_REGISTRATION_INVITE_CODE is required, and registration
+        is closed when the env var is unset (403). On success a session
+        is created and its cookie set, so a fresh account is logged in
+        immediately. JSON callers get 201 with the session CSRF token;
+        form callers get a 303 redirect to `next` (default /). Rate
+        limit: 5 per hour per IP.
       security: []
       requestBody:
         required: true
@@ -921,7 +925,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [email, password]
+              required: [email, password, invite_code]
               properties:
                 email:
                   type: string
@@ -930,6 +934,9 @@ paths:
                   type: string
                   minLength: 8
                   maxLength: 128
+                invite_code:
+                  type: string
+                  description: Invite code (HEYMUSE_REGISTRATION_INVITE_CODE); registration is invite-only until email verification exists.
                 csrf_token:
                   type: string
                   description: Anonymous double-submit token (or X-CSRF-Token header).
@@ -939,11 +946,13 @@ paths:
           application/x-www-form-urlencoded:
             schema:
               type: object
-              required: [email, password, csrf_token]
+              required: [email, password, csrf_token, invite_code]
               properties:
                 email:
                   type: string
                 password:
+                  type: string
+                invite_code:
                   type: string
                 csrf_token:
                   type: string

@@ -113,6 +113,18 @@ HeyMuse is not deployed yet. Before any public deployment:
 - **Backups and monitoring:** database backups with a tested
   restore, error reporting, and alerts on 5xx and 429 rates.
 
+## Registration flow
+
+Registration is **invite-only** until email verification exists.
+Human registration (`POST /api/human/register`) requires an
+`invite_code` matching `HEYMUSE_REGISTRATION_INVITE_CODE`; when the
+env var is unset, registration is closed. The code is a shared
+secret set by the operator and shared out of band, not a per-user
+token, and the gate goes away once email verification lands. No
+email provider is configured, so no email system was built for this
+round. Muse registration (`POST /api/muses/register`) already
+requires a logged-in human session.
+
 ## API
 
 Base `http://localhost:3000`, prefix `/api`, all JSON. Two auth kinds:

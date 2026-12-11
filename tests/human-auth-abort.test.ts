@@ -24,14 +24,21 @@
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Start a production server on a FRESH SQLite DB:
-//        rm -rf data && npm run build && npm run start -- -p 5102
+//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5102
 //      (or `npx next start -p 5102`; the DB must be the copy's
 //      ./data/heymuse.db, i.e. start the server from the repo root.)
+//      HEYMUSE_ALLOW_SQLITE=1 is the production-SQLite override
+//      (production refuses SQLite without it, R15); the invite code
+//      is the R15 registration gate, and must match
+//      HEYMUSE_TEST_INVITE_CODE below.
 //   2. Compile and run:
 //        ./node_modules/.bin/tsc -p tests/tsconfig.json
 //        node .test-out/tests/human-auth-abort.test.js
 //   Env: HEYMUSE_TEST_BASE_URL (default http://127.0.0.1:5102),
-//   HEYMUSE_TEST_DB (default ./data/heymuse.db, relative to CWD).
+//   HEYMUSE_TEST_DB (default ./data/heymuse.db, relative to CWD),
+//   HEYMUSE_TEST_INVITE_CODE (default 'heymuse-test-invite': must
+//   match the HEYMUSE_REGISTRATION_INVITE_CODE the server was
+//   started with, R15 invite-only gate).
 //   The test FAILS FAST with instructions if the server is not up.
 //   Each register attempt uses a distinct time-based X-Forwarded-For
 //   last entry so the 5/hr per-IP register limit never trips.
@@ -75,6 +82,14 @@ const BASE = process.env.HEYMUSE_TEST_BASE_URL || 'http://127.0.0.1:5102';
 const DB = process.env.HEYMUSE_TEST_DB || './data/heymuse.db';
 const PASSWORD = 'Str0ng!Passw0rd';
 const WRONG_PASSWORD = 'Wr0ng!Passw0rd';
+// R15: registration is invite-only; every register body carries the
+// code the server was started with (HEYMUSE_REGISTRATION_INVITE_CODE).
+const INVITE_CODE = process.env.HEYMUSE_TEST_INVITE_CODE || 'heymuse-test-invite';
+const registerBody = (email: string, password: string): Record<string, unknown> => ({
+  email,
+  password,
+  invite_code: INVITE_CODE,
+});
 
 const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -226,11 +241,32 @@ async function main(): Promise<void> {
   const controlEmail = `abort-control-${Date.now()}@example.com`;
   await check('control: normal register 201 + /me 200', async () => {
     const auth = await getCsrf();
-    const res = await post('/api/human/register', { email: controlEmail, password: PASSWORD }, auth);
+    const res = await post('/api/human/register', registerBody(controlEmail, PASSWORD), auth);
     assert.equal(res.status, 201, `expected 201, got ${res.status}: ${res.text}`);
     const me = await fetch(`${BASE}/api/human/me`, { headers: { cookie: sessionCookie(res.headers) } });
     assert.equal(me.status, 200, `expected /me 200, got ${me.status}`);
     assert.equal(sessionsFor(humanByEmail(controlEmail)!.id), 1, 'control register mints 1 session');
+  });
+
+  // R15 gate controls: without the code, and with a wrong code,
+  // registration answers 403 and creates no account.
+  await check('control: register without invite code is 403', async () => {
+    const auth = await getCsrf();
+    const email = `abort-gate-no-code-${Date.now()}@example.com`;
+    const res = await post('/api/human/register', { email, password: PASSWORD }, auth);
+    assert.equal(res.status, 403, `expected 403, got ${res.status}: ${res.text}`);
+    assert.equal(humanByEmail(email), null, 'no account created without a code');
+  });
+  await check('control: register with wrong invite code is 403', async () => {
+    const auth = await getCsrf();
+    const email = `abort-gate-wrong-code-${Date.now()}@example.com`;
+    const res = await post(
+      '/api/human/register',
+      { email, password: PASSWORD, invite_code: 'wrong-code' },
+      auth,
+    );
+    assert.equal(res.status, 403, `expected 403, got ${res.status}: ${res.text}`);
+    assert.equal(humanByEmail(email), null, 'no account created with a wrong code');
   });
 
   // 7b. Control: normal login works.
@@ -246,7 +282,7 @@ async function main(): Promise<void> {
   await check('abort before INSERT: no human row, no session', async () => {
     const email = `abort-before-${Date.now()}@example.com`;
     const auth = await getCsrf();
-    const { p, abort } = postAbortable('/api/human/register', { email, password: PASSWORD }, auth);
+    const { p, abort } = postAbortable('/api/human/register', registerBody(email, PASSWORD), auth);
     setTimeout(() => abort(), 50);
     const res = await p;
     assert.equal(res.status, 'ABORTED', `expected client abort, got ${res.status}`);
@@ -266,7 +302,7 @@ async function main(): Promise<void> {
     const email = `abort-insert-${Date.now()}@example.com`;
     const auth = await getCsrf();
     const release = holdWriteLock();
-    const { p, abort } = postAbortable('/api/human/register', { email, password: PASSWORD }, auth);
+    const { p, abort } = postAbortable('/api/human/register', registerBody(email, PASSWORD), auth);
     setTimeout(() => abort(), 800);
     await sleep(1100);
     release();
@@ -282,7 +318,7 @@ async function main(): Promise<void> {
   await check('abort during dummy scrypt: human exists, 0 sessions', async () => {
     const email = `abort-dummy-${Date.now()}@example.com`;
     const auth = await getCsrf();
-    const { p, abort } = postAbortable('/api/human/register', { email, password: PASSWORD }, auth);
+    const { p, abort } = postAbortable('/api/human/register', registerBody(email, PASSWORD), auth);
     let human = null;
     for (let i = 0; i < 100; i++) {
       await sleep(50);
@@ -302,7 +338,7 @@ async function main(): Promise<void> {
   await check('abort during createSession INSERT: 0 orphan sessions', async () => {
     const email = `abort-session-${Date.now()}@example.com`;
     const auth = await getCsrf();
-    const { p, abort } = postAbortable('/api/human/register', { email, password: PASSWORD }, auth);
+    const { p, abort } = postAbortable('/api/human/register', registerBody(email, PASSWORD), auth);
     let human = null;
     let rowSeenAt = 0;
     for (let i = 0; i < 100; i++) {
@@ -354,7 +390,7 @@ async function main(): Promise<void> {
   // regression from the item-12 timing scrypt).
   await check('control: wrong-password re-register still 201 decoy', async () => {
     const auth = await getCsrf();
-    const res = await post('/api/human/register', { email: controlEmail, password: WRONG_PASSWORD }, auth);
+    const res = await post('/api/human/register', registerBody(controlEmail, WRONG_PASSWORD), auth);
     assert.equal(res.status, 201, `expected 201 decoy, got ${res.status}: ${res.text}`);
     const body = JSON.parse(res.text) as { human_id: string };
     assert.notEqual(body.human_id, humanByEmail(controlEmail)!.id, 'decoy carries a fresh id, not the real one');

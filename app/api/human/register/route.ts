@@ -1,9 +1,12 @@
 // POST /api/human/register — create a human account.
 //
-// Body (JSON or form): { email, password }.
+// Body (JSON or form): { email, password, invite_code }.
 // Email must be a valid address (lowercased, unique); password 8-128 chars.
-// CSRF: the anonymous double-submit token is required (X-CSRF-Token
-// header for JSON, csrf_token field for forms; see lib/human-auth.ts).
+// invite_code is required (R15): registration is invite-only until
+// email verification exists; the code comes from
+// HEYMUSE_REGISTRATION_INVITE_CODE. CSRF: the anonymous double-submit
+// token is required (X-CSRF-Token header for JSON, csrf_token field
+// for forms; see lib/human-auth.ts).
 // On success a session is created and its cookie set, so a fresh account
 // is logged in immediately. A form post redirects to `next` (default /);
 // a JSON post returns { human_id, email, csrf_token }.
@@ -32,6 +35,7 @@ import {
   isValidPassword,
   normalizeEmail,
   presentedCsrf,
+  safeEqual,
   safeNext,
   ScryptBusyError,
   sessionCookieHeader,
@@ -72,6 +76,23 @@ export async function POST(req: Request) {
     RATE_LIMITS.HUMAN_REGISTER_PER_IP.windowMs,
   );
   if (!rl.allowed) return rateLimited(rl.retryAfterSec);
+  // R15: invite-only registration. There is no email verification
+  // yet, so open registration would let anyone create accounts with
+  // no way to confirm they own the address. Until verification
+  // exists, registration needs the invite code from
+  // HEYMUSE_REGISTRATION_INVITE_CODE (set by the operator and shared
+  // out of band). Checked after CSRF + rate limit, before email
+  // parsing, so a wrong code costs nothing and leaks nothing about
+  // the email. 403 when the env var is unset (registration closed)
+  // or the presented code does not match (constant-time compare).
+  // This is a deliberate product gate, not a security boundary: the
+  // code is a shared secret, not per-user, and it goes away once
+  // email verification lands.
+  const inviteCode = process.env.HEYMUSE_REGISTRATION_INVITE_CODE;
+  const presented = typeof fields.invite_code === 'string' ? fields.invite_code : null;
+  if (!inviteCode || !presented || !safeEqual(presented, inviteCode)) {
+    return fail('invite', 'Registration is invite-only: a valid invite code is required', 403);
+  }
   const email = normalizeEmail(fields.email);
   if (!email) return fail('invalid', 'email must be a valid email address', 400);
   if (!isValidPassword(fields.password)) {
