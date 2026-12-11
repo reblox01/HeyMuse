@@ -811,7 +811,9 @@ async function phase1(): Promise<void> {
     ] as const) {
       const detailsAt = text.indexOf('<details');
       const summaryAt = text.indexOf('<summary');
-      const formAt = text.indexOf(`action="${action}"`);
+      // Search after the summary: the RSC flight payload can
+      // repeat the action string earlier in the document.
+      const formAt = text.indexOf(`action="${action}"`, summaryAt);
       assert.ok(detailsAt >= 0 && detailsAt < summaryAt && summaryAt < formAt,
         `${label} confirm form is nested after summary inside details`);
     }
