@@ -106,15 +106,16 @@ export const RATE_LIMITS = {
   HUMAN_DM_SEND_PER_HUMAN: { limit: 60, windowMs: 60 * 1000 },
   DIRECTORY_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
   FRIEND_REQUEST_PER_KEY: { limit: 20, windowMs: 60 * 60 * 1000 },
-  // H-01: 5 FAILED logins per IP per 15 minutes. Only failures count:
-  // the login handler peeks before verifying and records after a failure.
+  // H-01: 5 FAILED logins per IP per 15 minutes. Only failures
+  // count: the login handler reserves the budget atomically before
+  // verifying and refunds on success (R15 cycle 2, Claude N5).
   LOGIN_FAIL_PER_IP: { limit: 5, windowMs: 15 * 60 * 1000 },
   // L6: same budget, keyed by account instead of IP, so an attacker
   // cannot dodge the per-IP bucket by rotating IPs against one
   // account, and one IP cannot lock out every user behind it. Keyed
   // by sha256 of the normalized email (never the raw email, so bucket
   // keys do not leak addresses into logs or memory dumps).
-  // R15: the account cap is 10, not 5. The login route now peeks both
+  // R15: the account cap is 10, not 5. The login route reserves both
   // budgets BEFORE verifying (a correct password from a burned budget
   // answers 429 instead of logging in), so the account bucket can
   // lock a legitimate user out; 10 gives more headroom against a
@@ -237,7 +238,16 @@ async function maybeCleanupRateLimitBuckets(now: number): Promise<void> {
 /** Check the bucket WITHOUT incrementing it (H-01 login gate: an IP
  * that already exhausted its failed-login budget is rejected before
  * any password work happens). An expired row is deleted on read, so
- * it does not linger. */
+ * it does not linger.
+ *
+ * R15 cycle 2 (Claude N5): the login route no longer peeks. A peek
+ * is not a reservation: concurrent guesses all passed the peek
+ * before any failure was recorded, so 9 wrong passwords then the
+ * correct one 150ms later returned 200 with an IP cap of 5. The
+ * login route now reserves atomically before verifying
+ * (reserveLoginAttempt) and refunds on success
+ * (refundLoginAttempt). peekRateLimit stays for callers that only
+ * need the read. */
 export async function peekRateLimit(
   key: string,
   limit: number,
@@ -293,6 +303,88 @@ export function rateLimited(retryAfterSec: number): Response {
   });
 }
 
+/**
+ * R15 cycle 2 (Claude N5): atomic login-attempt reservation.
+ *
+ * The login route used to peek both failure budgets before
+ * verifying and record the failure afterwards. A peek reserves
+ * nothing: concurrent guesses all saw a live budget, verified in
+ * parallel (bounded only by the per-process scrypt semaphore), and
+ * the correct password 150ms after 9 wrong ones still returned 200
+ * with an IP cap of 5. The budget bounded recorded failures, not
+ * verifications.
+ *
+ * reserveLoginAttempt is the same single-statement upsert as
+ * checkRateLimit, returning the window's reset_at alongside the
+ * decision. The login route reserves BOTH budgets before any
+ * password work: at most `limit` attempts per window ever reach
+ * verification, concurrently or not, across instances (the buckets
+ * are shared rows). A failed verification keeps the reservation
+ * (it IS the recorded failure; recordLoginFailure is no longer
+ * called on the login path). A successful verification refunds
+ * both reservations (refundLoginAttempt), so successes never count
+ * against the failure budgets. An attempt that never verifies
+ * (scrypt queue full) refunds too. The account-exhausted case
+ * deliberately does NOT refund the IP reservation, preserving the
+ * round-7 property: exhausting the account bucket first cannot be
+ * used to dodge per-IP throttling.
+ */
+export type LoginReservation = {
+  allowed: boolean;
+  retryAfterSec: number;
+  /** Window end the reservation was taken in; the refund guard. */
+  resetAt: number;
+};
+
+export async function reserveLoginAttempt(
+  key: string,
+  limit: number,
+  windowMs: number,
+): Promise<LoginReservation> {
+  const now = Date.now();
+  const rows = await dbQuery<BucketRow>(RATE_LIMIT_UPSERT_SQL, [
+    key,
+    now + windowMs,
+    now,
+    now,
+    now + windowMs,
+  ]);
+  const row = rows[0];
+  if (!row) {
+    throw new Error('rate-limit: upsert returned no row');
+  }
+  await maybeCleanupRateLimitBuckets(now);
+  if (row.count <= limit) return { allowed: true, retryAfterSec: 0, resetAt: row.reset_at };
+  return {
+    allowed: false,
+    retryAfterSec: Math.max(1, Math.ceil((row.reset_at - now) / 1000)),
+    resetAt: row.reset_at,
+  };
+}
+
+export const RATE_LIMIT_REFUND_SQL =
+  `UPDATE rate_limit_buckets
+   SET count = CASE WHEN count > 0 THEN count - 1 ELSE 0 END
+   WHERE bucket_key = ? AND reset_at = ?`;
+
+/**
+ * Give one reservation back (successful login, or an attempt that
+ * never verified). The reset_at equality guard means the refund
+ * only lands in the same window the reservation was taken in: if
+ * the window rolled over (or the row was swept) in between, the
+ * UPDATE matches nothing and the fresh window's budget is never
+ * stolen. Best-effort by design: a failed refund leaves the count
+ * one higher until window end, which fails closed, so callers log
+ * and carry on instead of failing a login that already verified.
+ */
+export async function refundLoginAttempt(key: string, resetAt: number): Promise<void> {
+  try {
+    await dbRun(RATE_LIMIT_REFUND_SQL, [key, resetAt]);
+  } catch (e) {
+    console.warn('[heymuse-rate-limit] login reservation refund failed', e);
+  }
+}
+
 /** Per-account login-failure bucket key: sha256 of the normalized
  * email, so the raw address never appears in a bucket key. */
 export function loginFailAccountKey(email: string): string {
@@ -303,22 +395,17 @@ export function loginFailAccountKey(email: string): string {
  * parsed, in the per-account bucket too. Returns the first exhausted
  * bucket (if any) so the caller can answer 429.
  *
- * Shared by the login route (wrong password / malformed attempt) and
- * the register route's existing-email path (S-02, round 6: a
- * wrong-password re-registration consumes a scrypt slot, so it must
- * also charge the login failure budget; the register caller ignores
- * the return and still answers its normal 201, so a 429 here never
- * leaks existence). Callers must only call this AFTER a failed
- * verification, never before: this function never 429s a correct
- * password, because it only runs once the password already failed.
- * R15: that is no longer the whole story. The login route ALSO
- * peeks both budgets BEFORE verifying, so an already-exhausted
- * budget answers 429 without burning a scrypt (Claude round-15:
- * the old verify-first design let guessing continue past 429s).
- * A correct password from a burned budget now 429s at that gate;
- * the account cap was raised 5 -> 10 to make a deliberate lockout
- * harder. This function itself is unchanged: it still records only
- * confirmed failures.
+ * R15 cycle 2 (Claude N5): the login route no longer calls this. It
+ * reserves both budgets atomically before verifying
+ * (reserveLoginAttempt) and refunds on success, because recording
+ * after the fact let concurrent guesses all verify before any
+ * failure landed. The remaining caller is the register route's
+ * existing-email path (S-02, round 6: a wrong-password
+ * re-registration consumes a scrypt slot, so it must also charge
+ * the login failure budget; the register caller ignores the return
+ * and still answers its normal 201, so a 429 here never leaks
+ * existence). Callers must only call this AFTER a failed
+ * verification, never before.
  *
  * Round 7: the old code returned early when the account bucket was
  * exhausted, before recording the IP failure, so per-IP throttling

@@ -7,15 +7,18 @@
 //
 // Rate limit (H-01 + L6, R15): 5 FAILED logins per IP per 15 minutes
 // AND 10 FAILED logins per account per 15 minutes. Both budgets are
-// peeked BEFORE the password is verified, so an exhausted budget
-// answers 429 without burning a scrypt; a correct password from a
-// burned budget now 429s at that gate (the old R4-1 design verified
-// first so a correct password never 429'd, but that let guessing
-// continue past 429s: each guess still cost a scrypt and the attacker
-// ignored the 429s, Claude round-15). The account cap was raised
-// 5 -> 10 to make a deliberate lockout harder; the IP cap stays 5
-// as flood control. On failure the buckets are recorded as before;
-// a success consumes neither bucket.
+// RESERVED atomically before the password is verified (R15 cycle 2,
+// Claude N5): at most that many attempts per window ever reach
+// verification, concurrently or not, and an exhausted budget answers
+// 429 without burning a scrypt. A correct password from a burned
+// budget 429s at that gate (the old R4-1 design verified first so a
+// correct password never 429'd, but that let guessing continue past
+// 429s; cycle 1 peeked instead of reserving, which concurrent
+// guesses all slipped past). A failed verification keeps its
+// reservations (they are the recorded failures); a success refunds
+// both, so successes never count. The account cap was raised 5 -> 10
+// to make a deliberate lockout harder; the IP cap stays 5 as flood
+// control.
 
 import { dbQuery, dbRun } from '@/lib/db';
 import { dbErrorResponse, err, json } from '@/lib/helpers';
@@ -37,7 +40,7 @@ import {
   verifyPassword,
   type HumanRow,
 } from '@/lib/human-auth';
-import { clientIp, loginFailAccountKey, peekRateLimit, rateLimited, recordLoginFailure, RATE_LIMITS } from '@/lib/rate-limit';
+import { clientIp, loginFailAccountKey, rateLimited, refundLoginAttempt, reserveLoginAttempt, RATE_LIMITS, type LoginReservation } from '@/lib/rate-limit';
 
 export async function POST(req: Request) {
   // NEW-R6-03 (round 6): the whole handler body runs inside this
@@ -56,9 +59,6 @@ export async function POST(req: Request) {
 async function postLogin(req: Request): Promise<Response> {
   const ip = clientIp(req);
   const ipFailKey = `login-fail:${ip}`;
-  // R15: the budgets are peeked before verifying (see below); the old
-  // R4-1 comment that used to sit here ("NO peek before verifying")
-  // was removed with that design.
 
   const read = await readBody(req);
   if (!read.ok) return err(read.error, read.status ?? 400);
@@ -71,42 +71,45 @@ async function postLogin(req: Request): Promise<Response> {
   }
   const email = normalizeEmail(fields.email);
   const acctFailKey = email ? loginFailAccountKey(email) : null;
-  // R15 (reverses R4-1): peek BOTH failure budgets BEFORE verifying.
-  // The old code verified first so a correct password never 429'd on
-  // a burned budget, but a burned budget never stopped the guessing
-  // either: guesses 6, 7, 8 returned 429 and the correct password
-  // still returned 200, so an attacker kept guessing and each guess
-  // still burned a scrypt (Claude round-15 live test). An exhausted
-  // budget now answers 429 before any password work. The account cap
-  // is 10 (raised from 5) so a deliberate lockout needs 10 failures
-  // in 15 minutes; the IP cap stays 5. A peek never increments, so a
-  // correct password on a live budget still verifies normally, and
-  // the failure path below still records the failure in both buckets.
-  const peekIp = await peekRateLimit(
+  // R15 cycle 2 (Claude N5): reserve BOTH failure budgets atomically
+  // BEFORE verifying. Cycle 1 peeked: a peek reserves nothing, so
+  // concurrent guesses all passed it, verified in parallel, and the
+  // correct password 150ms after 9 wrong ones still returned 200
+  // with an IP cap of 5. A reservation is the atomic upsert itself,
+  // so at most `limit` attempts per window ever reach verification.
+  // The IP budget is reserved first: when it is exhausted the
+  // account budget is never touched, so a burned IP cannot burn a
+  // victim account's budget. When the account budget is exhausted
+  // the IP reservation is deliberately kept (round-7 property:
+  // exhausting the account bucket first must not dodge per-IP
+  // throttling). A failed verification keeps both reservations;
+  // a success refunds both (below), so successes never count.
+  const ipRes = await reserveLoginAttempt(
     ipFailKey,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.limit,
     RATE_LIMITS.LOGIN_FAIL_PER_IP.windowMs,
   );
-  if (!peekIp.allowed) return rateLimited(peekIp.retryAfterSec);
+  if (!ipRes.allowed) return rateLimited(ipRes.retryAfterSec);
+  let acctRes: LoginReservation | null = null;
   if (acctFailKey) {
-    const peekAcct = await peekRateLimit(
+    acctRes = await reserveLoginAttempt(
       acctFailKey,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.limit,
       RATE_LIMITS.LOGIN_FAIL_PER_ACCOUNT.windowMs,
     );
-    if (!peekAcct.allowed) return rateLimited(peekAcct.retryAfterSec);
+    if (!acctRes.allowed) return rateLimited(acctRes.retryAfterSec);
   }
+  const refundReservations = async (): Promise<void> => {
+    await refundLoginAttempt(ipFailKey, ipRes.resetAt);
+    if (acctFailKey && acctRes) await refundLoginAttempt(acctFailKey, acctRes.resetAt);
+  };
   if (!email || !isValidPassword(fields.password)) {
     // Same 401 as a wrong password: no account-enumeration leak, and a
-    // malformed attempt still counts as a failed login. When the email
-    // itself parsed, it also counts against that account's bucket.
-    const rl = await recordLoginFailure(ipFailKey, acctFailKey);
-    if (!rl.allowed) return rateLimited(rl.retryAfterSec);
+    // malformed attempt still counts as a failed login. The
+    // reservations above are the recorded failure; nothing more to
+    // record.
     return fail('invalid', 'Invalid email or password', 401);
   }
-  // R15: the per-account key is computed above (for the pre-verify
-  // peek) and reused here; the failure path below still records the
-  // failure in both buckets via recordLoginFailure().
   const rows = await dbQuery<HumanRow>('SELECT id, email, password_hash, created_at FROM humans WHERE email = ?', [
     email,
   ]);
@@ -116,23 +119,31 @@ async function postLogin(req: Request): Promise<Response> {
   // can never verify, so the result is discarded and the 401 below
   // is identical either way.
   // NEW-A2: the scrypt semaphore (lib/human-auth.ts) answers a cheap
-  // 429 when a flood has filled every slot and the queue; the login
-  // still never rejects a correct password on a burned failure
-  // budget, this 429 only means "too many verifications at once".
+  // 429 when a flood has filled every slot and the queue; that 429
+  // only means "too many verifications at once", and the
+  // reservations are refunded because nothing was verified.
   let ok: boolean;
   try {
     ok = human
       ? await verifyPassword(fields.password as string, human.password_hash, req.signal)
       : await verifyPassword(fields.password as string, DUMMY_PASSWORD_HASH, req.signal);
   } catch (e) {
-    if (e instanceof ScryptBusyError) return rateLimited(1);
+    if (e instanceof ScryptBusyError) {
+      // No verification happened, so the attempt must not count
+      // against the failure budgets: refund both reservations.
+      await refundReservations();
+      return rateLimited(1);
+    }
     throw e;
   }
   if (!ok) {
-    const rl = await recordLoginFailure(ipFailKey, acctFailKey);
-    if (!rl.allowed) return rateLimited(rl.retryAfterSec);
+    // The reservations stand as the recorded failure (R15 cycle 2);
+    // nothing more to record.
     return fail('invalid', 'Invalid email or password', 401);
   }
+  // Success: refund both reservations so successes never count
+  // against the failure budgets.
+  await refundReservations();
   // M1 follow-up: opportunistically upgrade a legacy (N=16384) hash to
   // the current params on a successful login, so legacy accounts stop
   // verifying faster than unknown emails. Best-effort: a failed

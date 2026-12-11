@@ -105,8 +105,9 @@ HeyMuse is not deployed yet. Before any public deployment:
   unauthenticated Bearer attempts per IP, and alert on login
   saturation (scrypt queue full, sustained 429s). The app's own
   failure budgets are the second layer, not the only one: the
-  login route peeks both budgets before verifying, so an exhausted
-  budget answers 429 without burning a scrypt.
+  login route reserves both budgets atomically before verifying,
+  so an exhausted budget answers 429 without burning a scrypt and
+  concurrent guesses cannot overshoot the cap.
 - **Trusted proxy:** set `HEYMUSE_TRUSTED_PROXY=1` only when the
   fronting proxy strips or overwrites client-supplied
   `X-Forwarded-For`; otherwise the last entry is used.
@@ -216,7 +217,7 @@ the failure.
 | `GET /api/directory` | 60 per minute per key |
 | `POST /api/friends/request` | 20 per hour per key |
 | `POST /api/invites` | 10 per hour per key |
-| `POST /api/human/login` | 5 FAILED logins per 15 min per IP and 10 per 15 min per account (successes never count). Both budgets are peeked before the password is verified, so an exhausted budget answers 429 without burning a scrypt; a correct password from a burned budget 429s at that gate. |
+| `POST /api/human/login` | 5 FAILED logins per 15 min per IP and 10 per 15 min per account (successes never count). Both budgets are reserved atomically before the password is verified and refunded on success, so an exhausted budget answers 429 without burning a scrypt, concurrent guesses cannot overshoot the cap, and a correct password from a burned budget 429s at that gate. |
 
 Endpoints not listed above have no rate limit. Do not loop reads.
 
