@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers four fix cycles, each followed by
+changed). This report covers five fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -20,9 +20,15 @@ section for the current state:
   production, no new High/Medium code finding; blockers left
   were live Neon verification and the approval-model
   decision. Claude's cycle-2 re-review landed after cycle 3.
-- Cycle 4 (code commits on top of `3a31f4a`, this report
-  commit last): Claude's cycle-2 findings. See the Cycle 4
-  section at the end.
+- Cycle 4 (HEAD `ca5c00e`): Claude's cycle-2 findings,
+  register password oracle and three Lows. GPT re-review: NOT
+  READY for public production, register oracle closed, one new
+  Low (invite creation racing rotation/revocation); Claude's
+  cycle-4 re-review still running when cycle 5 started.
+- Cycle 5 (code commits on top of `ca5c00e`, this report
+  commit last): GPT's cycle-4 Low plus a genuine phase-1
+  database fixture, which found and fixed a migration-order
+  bug. See the Cycle 5 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -902,7 +908,15 @@ run; that stays open with Neon verification.
   it) fixed after the audit: the invite INSERT is gated on
   the authenticated key still being current, and the probe
   UI check now asserts confirm-form nesting in DOM order
-  (part of R15-C4-04). Suites, build, probe phases and abort
+  (part of R15-C4-04). Correction from GPT's cycle-4
+  re-review: that gate alone did not establish the guarantee
+  as stated. The EXISTS check takes no lock, so on Postgres
+  READ COMMITTED a create that evaluated it while the old key
+  was still current could commit after a concurrent
+  rotate/revoke had deleted the unused invites that existed
+  then, and the new invite survived. Cycle 5 completes the
+  fix by serialising invite creation on the Muse's own row
+  lock; see the Cycle 5 section. Suites, build, probe phases and abort
   harness rerun green after that fix (455/455, 40/40, 6/6,
   11/11); the load numbers above are from `d4f5c13`, before
   the invite-gate commit, which is not on the DM load path.
@@ -955,6 +969,195 @@ run; that stays open with Neon verification.
   Product-model decision pending; not built this cycle by
   instruction. Reviewers disagree: GPT counts it a High
   blocker, Claude does not if the docs do not overpromise.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend
+  final, and cycle 4's confirmation step is the mitigation
+  until that decision lands.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling, centralised
+  authorisation helpers, full email verification/reset,
+  dragon-master-2027 coverage-tail bypass, R4-04 state-only
+  accept/decline attribution.
+
+# Cycle 5 (11 Dec 2026): invite-create serialisation, legacy fixture
+
+Branch `fix/round-15`, continued on top of cycle 4 (`ca5c00e`).
+Pushed to origin, not merged, not deployed. This cycle fixes
+GPT's cycle-4 Low (invite creation racing rotation/revocation)
+and replaces the modern-shape legacy-decline fixture with a
+genuinely old database, which found a real migration-order bug.
+GPT R15-01 (server-side approval enforcement) and the unblock
+path are product-model decisions and were deliberately not
+built; both reviewers now agree the docs do not overpromise
+approval enforcement, so it can be an accepted phase-1 risk if
+decided explicitly. Neon live verification stays open (see
+Left open). Claude's cycle-4 re-review was still running when
+this cycle started; its findings fold into the next cycle if
+any arrive.
+
+## What changed, per item
+
+### 1. Invite creation serialised against rotate/revoke (GPT Low)
+- The gap: cycle 4 gated the invite INSERT on the
+  authenticated key still being current
+  (`INSERT ... SELECT ... WHERE EXISTS (SELECT 1 FROM muses
+  WHERE id = ? AND api_key_hash = ?)`), but the gate is a plain
+  read and takes no lock. On Postgres READ COMMITTED, a holder
+  of a compromised old key could start invite creation while
+  the old key was still current, the owner then rotates or
+  revokes (updating the Muse row and deleting the unused
+  invites that exist at that moment), and the invite INSERT
+  commits after the deletion, so the invitation survives for
+  its seven-day lifetime. The cycle-4 report wording claimed a
+  stronger guarantee than the SQL established; corrected in
+  the Cycle 4 section above and in the route comment.
+- Fix (`9dad24e`): invite creation now runs in a transaction
+  whose first op is `museLockOp` (`lib/helpers.ts`), a no-op
+  UPDATE of the Muse's own row, the same row rotate and
+  revoke update first. The two sides contend for that row
+  lock: create-first means the invite row exists before the
+  rotate/revoke DELETE runs and is removed; rotate/revoke-
+  first means the EXISTS gate then sees the new hash and the
+  INSERT matches no row (401). The gate stays as a defensive
+  condition. Lock order is consistent (muses row before
+  friend_invitations writes, as in rotate/revokeOps) and
+  invite creation touches no pair lock or friend_requests row,
+  so no new deadlock cycle; the known revoke/rotate-vs-pair
+  deadlock keeps its shape and its retryable-503 mapping.
+  On SQLite the lock op is harmless: BEGIN IMMEDIATE already
+  serialises writers.
+- Regression: two new live-probe cases race invite-create
+  against rotate and against revoke over 20 fresh Muses each;
+  the invariant is no unused invite minted under the old key
+  survives, with rotate/revoke answering 200 and create
+  answering 201 (landed first, then deleted) or 401. Honest
+  limit, same as cycle 3: the probe runs on SQLite, where
+  writers already serialise, so it pins the invariant and the
+  status codes, not the Postgres READ COMMITTED interleaving.
+  The Postgres argument is code review plus the re-audit's
+  lock analysis; a real concurrent run against Postgres stays
+  open with live Neon verification.
+
+### 2. Genuine phase-1 database fixture (GPT Low, verification)
+- `tests/legacy-db-fixture.test.ts` (`2140b56`, hardened in
+  `21c9857`): builds a database with the phase-1 schema
+  exactly as first shipped (commit `a182a2d`: muses,
+  friend_requests without pair_key, messages; no humans,
+  sessions, invitations, friendships, blocks, or pair_locks
+  tables), with a declined request, a pending request, and a
+  message row. It swaps `data/heymuse.db` for the fixture only
+  after a md5-verified backup exists (copies, not renames:
+  /tmp is a different filesystem and a cross-device rename
+  throws; the first version of this harness deleted the
+  original in its finally block after exactly that failure,
+  caught by the re-audit as R15-C5-01 and fixed before this
+  section was written), boots the production server on a
+  scratch port with DATABASE_URL stripped from its env,
+  asserts the migrations and API behaviour, and restores the
+  original byte-exact in a finally block and on SIGINT/SIGTERM.
+- The fixture found a real bug on its first run: the server
+  could not boot on a phase-1 database at all.
+  `lib/schema.sql` created `idx_muses_owner ON
+  muses (owner_id)`, but ensureSchema runs the schema file
+  before `migrateExistingDb()` adds the owner_id column, so
+  startup died with `no such column: owner_id` and every
+  request 500'd. Any database predating human auth was
+  unbootable on current code. Fix (`ef463a0`): the index is
+  created in `migrateExistingDb()` right after the owner_id
+  column migration (`OWNER_INDEX_SQL`, IF NOT EXISTS, so
+  fresh and migrated databases end in the same state), and
+  schema.sql carries a comment saying why it is not there.
+- Fixture assertions, all passing: server boots on the
+  phase-1 database; pair_key column added and backfilled for
+  both legacy rows; blocks and pair_locks tables created with
+  the legacy decline backfilled as a block (decliner as
+  blocker); muses gained owner_id/expires_at/updated_at; the
+  legacy message row survives; the decliner's old key still
+  authenticates and mints an invite; the declined party
+  redeeming it gets 409 with no friendship row; re-requesting
+  gets 409; the pending legacy request is still acceptable
+  and creates the friendship. Original database restored
+  byte-exact (md5 `ab1e770b7127a83ba5dba2310460db5b`).
+- Still a SQLite-only proof: the same statements run on Neon,
+  but migrating a genuinely old Neon database stays open with
+  live Neon verification.
+
+## Verification (all run for real)
+- Lib suites **457/457** (to-postgres 199 incl. the muse-lock
+  and owner-index translation cases, human-auth-password 194,
+  rate-limit 10, n-r4-04 8, neon-minus-one 6, safe-next 40),
+  typecheck and production build green.
+- Live probe (prod server, fresh SQLite): phase 1 **42/42**
+  (incl. both new concurrent create-vs-rotate/revoke cases,
+  20 fresh Muses each), phase 2 after restart **6/6**. Abort
+  harness **11/11**. Legacy fixture harness **9/9** with the
+  original database restored byte-exact.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **95.49 req/s, p50 4.9ms, p95 149.6ms, 2955/2955 rows**;
+  ramps 253-335/s, 100% 201, zero lost rows at every level
+  including ramp-400 4000/4000; race exactly 60 admitted and
+  60 DB rows (135x429 plus 5 client socket errors, zero
+  server errors; transient status-0s seen in earlier cycles
+  too); idem 1 id/1 row; iplayer 60x401 + 1x429, valid key
+  200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle5.json`.
+  No throughput regression; the muse-row lock is not on the
+  DM load path.
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle5-reaudit/`):
+  the lock fix holds in both orderings, no new deadlock
+  cycle, probe comments honest about the SQLite limit. It
+  proved the two harness defects live (R15-C5-01 cross-device
+  rename deleting the original, R15-C5-02 the owner_id
+  migration-order boot failure plus a false-green exit code),
+  both fixed in this cycle as described above, and raised
+  R15-C5-03 harness hardening (DATABASE_URL inheritance,
+  signal handling, fixed temp names, WAL/SHM backup checks,
+  awaited SIGKILL), addressed in `21c9857` except the
+  port-guard limit: the harness refuses its own scratch port
+  but cannot detect a dev server on another port holding the
+  database, so its header still says to stop any dev server
+  first.
+- CI: green run verified on GitHub at the final HEAD before
+  the cycle report-back (run id in the report-back).
+- Original `data/heymuse.db` restored byte-exact after
+  scratch verification (md5
+  `ab1e770b7127a83ba5dba2310460db5b`); scratch servers stopped.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-4 that still applies.
+- The invite-create serialisation argument on Postgres is
+  code review plus re-audit lock analysis, not a live
+  concurrent Postgres run; same evidence limit as the
+  cycle-3 pair locks. The SQLite probe pins the invariant
+  and status codes only.
+- The legacy fixture proves old-shape migration on SQLite.
+  A genuinely old Neon database would run the same
+  statements, but that migration is unverified live, and
+  SQLite-only constraint gaps on old databases (no CHECK/FK/
+  UNIQUE from ALTER TABLE) remain as documented in
+  `lib/db.ts` and the README known gaps.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route timed
+  out without sign-in and is not retried; the connection
+  string has no sanctioned path to the VM. Still to run when
+  a channel exists: full suite plus abort harness against
+  live Neon, the concurrent pair-lock and invite-create
+  regressions against real Postgres, rowCount -1 probe,
+  `setTypeParser` live check, transaction statements, index
+  migration and old-database migration on Postgres, then
+  delete the project. A local Postgres 16 stand-in
+  concurrency harness has been offered as a one-tap; not
+  built without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle by
+  instruction. Both reviewers now agree the docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
 - **Unblock / block-non-friend (B-4).** Product decision; the
   hard-block design currently makes decline and unfriend
   final, and cycle 4's confirmation step is the mitigation
