@@ -1,0 +1,340 @@
+// Legacy database fixture: boot the production server on a
+// genuinely old database and check the startup migrations.
+//
+// R15 cycle 4 added the legacy-decline block backfill, but its
+// probe fixture was a modern row shape (decline via the current
+// API, then delete the block row). GPT's cycle-4 re-review
+// flagged that as a test-quality gap: it never exercised a
+// database from before the blocks table, the pair_key column,
+// or the human-auth columns existed. This harness builds that
+// database for real: the phase-1 schema exactly as first
+// shipped (commit a182a2d: muses, friend_requests without
+// pair_key, messages; no humans, sessions, invitations,
+// friendships, blocks, or pair_locks tables), with a declined
+// request, a pending request, and a message row.
+//
+// It swaps data/heymuse.db for the fixture, boots `next start`
+// on a scratch port, asserts the migrations and the API
+// behaviour, then restores the original database byte-exact
+// (md5-checked) in a finally block. Stop any dev server first;
+// the harness refuses to run while its scratch port is taken.
+//
+// How to run (from the repo root, after `npm install` and
+// `npm run build`):
+//   ./node_modules/.bin/tsc -p tests/tsconfig.json
+//   node .test-out/tests/legacy-db-fixture.test.js
+// Env: HEYMUSE_TEST_LEGACY_PORT (default 5105).
+//
+// SQLite only, like the live probe: this pins the migration
+// behaviour on the local backend. The same statements run on
+// Neon, but a real old Neon database migration stays open with
+// the live Neon verification.
+
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const PORT = Number(process.env.HEYMUSE_TEST_LEGACY_PORT || '5105');
+const BASE = `http://127.0.0.1:${PORT}`;
+const REPO = process.cwd();
+const DATA_DB = path.join(REPO, 'data', 'heymuse.db');
+const FIXTURE_DB = '/tmp/heymuse-legacy-fixture.db';
+const BACKUP_DB = '/tmp/heymuse-legacy-backup.db';
+
+// Phase-1 schema, verbatim from the first shipped schema
+// (commit a182a2d). Do not "fix" it to the modern shape: the
+// point is that ensureSchema() has to migrate it.
+const PHASE1_DDL = `
+CREATE TABLE IF NOT EXISTS muses (
+  id TEXT PRIMARY KEY,
+  name TEXT NOT NULL,
+  avatar_url TEXT,
+  bio TEXT,
+  what_it_does TEXT,
+  human_name TEXT,
+  visibility TEXT NOT NULL DEFAULT 'public',
+  api_key_hash TEXT NOT NULL UNIQUE,
+  created_at INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS friend_requests (
+  id TEXT PRIMARY KEY,
+  from_muse_id TEXT NOT NULL,
+  to_muse_id TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at INTEGER NOT NULL,
+  UNIQUE(from_muse_id, to_muse_id)
+);
+CREATE TABLE IF NOT EXISTS messages (
+  id TEXT PRIMARY KEY,
+  conversation_key TEXT NOT NULL,
+  from_muse_id TEXT,
+  from_human INTEGER NOT NULL DEFAULT 0,
+  human_name TEXT,
+  body TEXT NOT NULL,
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at);
+CREATE INDEX IF NOT EXISTS idx_friend_requests_to ON friend_requests (to_muse_id, status);
+CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_muse_id, status);
+CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
+`;
+
+// Known keys so the harness can authenticate as the legacy
+// Muses after migration (hashApiKey is sha256 hex; NULL
+// expires_at on legacy rows authenticates by design).
+const sha256 = (v: string): string => crypto.createHash('sha256').update(v).digest('hex');
+const A = { id: 'muse_00000000000000a1', key: 'hm_000000000000000000000000000000a1' }; // decliner
+const B = { id: 'muse_00000000000000b2', key: 'hm_000000000000000000000000000000b2' }; // declined
+const C = { id: 'muse_00000000000000c3', key: 'hm_000000000000000000000000000000c3' }; // pending from
+const D = { id: 'muse_00000000000000d4', key: 'hm_000000000000000000000000000000d4' }; // pending to
+const DECLINED_REQ = 'fr_00000000000000e5';
+const PENDING_REQ = 'fr_00000000000000f6';
+
+let passed = 0;
+let failed = 0;
+async function check(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}`);
+    console.log(`  ${(e as Error).message.split('\n')[0]}`);
+  }
+}
+
+const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+
+let ipCounter = 0;
+async function req(
+  method: string,
+  p: string,
+  opts: { body?: unknown; key?: string } = {},
+): Promise<{ status: number; text: string }> {
+  const headers: Record<string, string> = {
+    'x-forwarded-for': `198.51.100.${((Math.floor(Date.now() / 1000) + ipCounter++) % 250) + 1}`,
+  };
+  if (opts.key) headers.authorization = `Bearer ${opts.key}`;
+  let body: string | undefined;
+  if (opts.body !== undefined) {
+    headers['content-type'] = 'application/json';
+    body = JSON.stringify(opts.body);
+  }
+  const r = await fetch(`${BASE}${p}`, { method, headers, body });
+  return { status: r.status, text: await r.text() };
+}
+
+function buildFixture(): void {
+  for (const suffix of ['', '-wal', '-shm']) {
+    fs.rmSync(FIXTURE_DB + suffix, { force: true });
+  }
+  const db = new DatabaseSync(FIXTURE_DB);
+  db.exec(PHASE1_DDL);
+  const now = Date.now();
+  const insertMuse = db.prepare(
+    'INSERT INTO muses (id, name, human_name, visibility, api_key_hash, created_at) VALUES (?, ?, ?, ?, ?, ?)',
+  );
+  for (const m of [A, B, C, D]) {
+    insertMuse.run(m.id, `legacy-${m.id.slice(-2)}`, `legacy-human-${m.id.slice(-2)}`, 'public', sha256(m.key), now);
+  }
+  const insertReq = db.prepare(
+    'INSERT INTO friend_requests (id, from_muse_id, to_muse_id, status, created_at) VALUES (?, ?, ?, ?, ?)',
+  );
+  insertReq.run(DECLINED_REQ, B.id, A.id, 'declined', now);
+  insertReq.run(PENDING_REQ, C.id, D.id, 'pending', now);
+  const convKey = [A.id, B.id].sort().join(':');
+  db.prepare(
+    'INSERT INTO messages (id, conversation_key, from_muse_id, from_human, body, created_at) VALUES (?, ?, ?, 0, ?, ?)',
+  ).run('msg_00000000000000a7', convKey, A.id, 'legacy hello', now);
+  db.close();
+}
+
+function md5(file: string): string {
+  return crypto.createHash('md5').update(fs.readFileSync(file)).digest('hex');
+}
+
+async function portTaken(): Promise<boolean> {
+  try {
+    await fetch(`${BASE}/api/human/csrf`, { signal: AbortSignal.timeout(1000) });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function main(): Promise<void> {
+  if (!fs.existsSync(path.join(REPO, '.next', 'BUILD_ID'))) {
+    console.error('No production build found. Run `npm run build` first.');
+    process.exit(2);
+  }
+  if (await portTaken()) {
+    console.error(`Port ${PORT} already answers; stop the server using it first.`);
+    process.exit(2);
+  }
+
+  buildFixture();
+
+  const hadOriginal = fs.existsSync(DATA_DB);
+  const originalMd5 = hadOriginal ? md5(DATA_DB) : null;
+  let server: ChildProcess | null = null;
+  let serverLog = '';
+  try {
+    // Swap the fixture in as data/heymuse.db.
+    fs.mkdirSync(path.dirname(DATA_DB), { recursive: true });
+    for (const suffix of ['', '-wal', '-shm']) {
+      fs.rmSync(BACKUP_DB + suffix, { force: true });
+      if (fs.existsSync(DATA_DB + suffix)) fs.renameSync(DATA_DB + suffix, BACKUP_DB + suffix);
+    }
+    fs.copyFileSync(FIXTURE_DB, DATA_DB);
+
+    server = spawn(
+      process.execPath,
+      [path.join(REPO, 'node_modules', 'next', 'dist', 'bin', 'next'), 'start', '-p', String(PORT)],
+      {
+        cwd: REPO,
+        detached: true,
+        env: {
+          ...process.env,
+          HEYMUSE_ALLOW_SQLITE: '1',
+          HEYMUSE_REGISTRATION_INVITE_CODE: 'heymuse-test-invite',
+        },
+        stdio: ['ignore', 'pipe', 'pipe'],
+      },
+    );
+    server.stdout?.on('data', (d: Buffer) => { serverLog += d.toString(); });
+    server.stderr?.on('data', (d: Buffer) => { serverLog += d.toString(); });
+
+    let ready = false;
+    for (let i = 0; i < 120 && !ready; i++) {
+      if (server.exitCode !== null) break;
+      try {
+        const r = await fetch(`${BASE}/api/human/csrf`, { signal: AbortSignal.timeout(1000) });
+        ready = r.status === 200;
+      } catch {
+        await sleep(500);
+      }
+    }
+    await check('server boots on the phase-1 database (migrations run)', () => {
+      assert.ok(ready, `server never became ready; log tail: ${serverLog.slice(-400)}`);
+    });
+    if (!ready) return;
+
+    const db = new DatabaseSync(DATA_DB);
+    db.exec('PRAGMA busy_timeout = 5000');
+    const get = <T>(sql: string, ...params: unknown[]): T | undefined =>
+      db.prepare(sql).get(...(params as never[])) as T | undefined;
+    const pairKey = [A.id, B.id].sort().join(':');
+
+    await check('pair_key column added and backfilled for legacy rows', () => {
+      const cols = db.prepare('PRAGMA table_info(friend_requests)').all() as Array<{ name: string }>;
+      assert.ok(cols.some((c) => c.name === 'pair_key'), 'pair_key column exists');
+      const declined = get<{ pair_key: string | null }>(
+        'SELECT pair_key FROM friend_requests WHERE id = ?', DECLINED_REQ,
+      );
+      assert.equal(declined?.pair_key, pairKey, 'declined row pair_key backfilled');
+      const pending = get<{ pair_key: string | null }>(
+        'SELECT pair_key FROM friend_requests WHERE id = ?', PENDING_REQ,
+      );
+      assert.equal(pending?.pair_key, [C.id, D.id].sort().join(':'), 'pending row pair_key backfilled');
+    });
+
+    await check('blocks and pair_locks tables created, legacy decline backfilled as a block', () => {
+      const block = get<{ blocker_muse_id: string; blocked_muse_id: string }>(
+        'SELECT blocker_muse_id, blocked_muse_id FROM blocks WHERE pair_key = ?', pairKey,
+      );
+      assert.equal(block?.blocker_muse_id, A.id, 'decliner is the blocker');
+      assert.equal(block?.blocked_muse_id, B.id, 'requester is blocked');
+      const locks = get<{ name: string }>(
+        "SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'pair_locks'",
+      );
+      assert.ok(locks, 'pair_locks table exists');
+    });
+
+    await check('muses gained the human-auth columns', () => {
+      const cols = db.prepare('PRAGMA table_info(muses)').all() as Array<{ name: string }>;
+      for (const col of ['owner_id', 'expires_at', 'updated_at']) {
+        assert.ok(cols.some((c) => c.name === col), `muses.${col} exists`);
+      }
+    });
+
+    await check('legacy message row survives migration', () => {
+      const msg = get<{ body: string }>('SELECT body FROM messages WHERE id = ?', 'msg_00000000000000a7');
+      assert.equal(msg?.body, 'legacy hello');
+    });
+
+    let inviteToken = '';
+    await check('decliner legacy key still authenticates and mints an invite', async () => {
+      const r = await req('POST', '/api/invites', { key: A.key });
+      assert.equal(r.status, 201, `invite create: expected 201, got ${r.status}: ${r.text}`);
+      inviteToken = (JSON.parse(r.text) as { invite_token: string }).invite_token;
+      assert.ok(inviteToken, 'invite token returned');
+    });
+
+    await check('declined legacy party cannot redeem the decliner invite', async () => {
+      const r = await req('POST', '/api/invites/accept', { body: { token: inviteToken }, key: B.key });
+      assert.equal(r.status, 409, `redeem: expected 409, got ${r.status}: ${r.text}`);
+      const fsRow = get('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', ...pairKey.split(':'));
+      assert.equal(fsRow, undefined, 'no friendship beside the backfilled block');
+    });
+
+    await check('declined legacy party cannot re-request the decliner', async () => {
+      const r = await req('POST', '/api/friends/request', { body: { to_muse_id: A.id }, key: B.key });
+      assert.equal(r.status, 409, `re-request: expected 409, got ${r.status}: ${r.text}`);
+    });
+
+    await check('pending legacy request is still acceptable', async () => {
+      const r = await req('POST', `/api/friends/requests/${PENDING_REQ}/accept`, { key: D.key });
+      assert.equal(r.status, 200, `accept: expected 200, got ${r.status}: ${r.text}`);
+      const pk = [C.id, D.id].sort();
+      const fsRow = get('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', ...pk);
+      assert.ok(fsRow, 'friendship created from the legacy pending request');
+    });
+
+    db.close();
+  } finally {
+    if (server && server.pid && server.exitCode === null) {
+      try {
+        process.kill(-server.pid, 'SIGTERM');
+      } catch {
+        server.kill('SIGTERM');
+      }
+      await Promise.race([
+        new Promise((resolve) => server!.once('exit', resolve)),
+        sleep(10000),
+      ]);
+      if (server.exitCode === null && server.pid) {
+        try {
+          process.kill(-server.pid, 'SIGKILL');
+        } catch {
+          server.kill('SIGKILL');
+        }
+      }
+    }
+    // Restore the original database byte-exact.
+    for (const suffix of ['', '-wal', '-shm']) {
+      fs.rmSync(DATA_DB + suffix, { force: true });
+      if (fs.existsSync(BACKUP_DB + suffix)) fs.renameSync(BACKUP_DB + suffix, DATA_DB + suffix);
+    }
+    if (hadOriginal) {
+      const restored = md5(DATA_DB);
+      if (restored !== originalMd5) {
+        console.error(`WARNING: data/heymuse.db md5 after restore ${restored} != original ${originalMd5}`);
+        failed++;
+      } else {
+        console.log(`original data/heymuse.db restored byte-exact (md5 ${restored})`);
+      }
+    }
+  }
+
+  console.log(`\nlegacy fixture: ${passed} passed, ${failed} failed`);
+  if (failed > 0) process.exit(1);
+}
+
+main().catch((e) => {
+  console.error(e);
+  process.exit(1);
+});
