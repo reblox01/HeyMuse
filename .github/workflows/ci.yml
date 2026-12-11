@@ -62,6 +62,20 @@ jobs:
             sleep 1
           done
           node .test-out/tests/human-auth-abort.test.js
+      - name: Legacy database migration fixture (needs the production build)
+        # R15 cycle 6 (GPT cycle-5 Low R15-C5-04): the phase-1
+        # database fixture passed 9/9 manually but ran in no
+        # automated gate, so a later change could break
+        # old-database migration undetected. The harness swaps
+        # data/heymuse.db for a genuinely old database only
+        # after a md5-verified backup, boots the production
+        # server on its own scratch port (5105) with
+        # DATABASE_URL stripped, asserts the startup migrations,
+        # and restores the original byte-exact. In CI there is
+        # no original database to protect (the abort step above
+        # removed data/), and the harness removes the fixture
+        # afterwards; its local safety is unchanged.
+        run: npm run test:legacy
       - name: Every skill ships SKILL.md
         run: |
           python3 - <<'EOF'

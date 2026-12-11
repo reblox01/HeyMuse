@@ -22,8 +22,10 @@
 //
 // How to run (from the repo root, after `npm install` and
 // `npm run build`):
-//   ./node_modules/.bin/tsc -p tests/tsconfig.json
-//   node .test-out/tests/legacy-db-fixture.test.js
+//   npm run test:legacy
+// (which compiles the tests and runs
+// .test-out/tests/legacy-db-fixture.test.js). CI runs the same
+// script as its own step (R15 cycle 6, GPT R15-C5-04).
 // Env: HEYMUSE_TEST_LEGACY_PORT (default 5105).
 //
 // SQLite only, like the live probe: this pins the migration
