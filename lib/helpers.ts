@@ -4,15 +4,18 @@ import crypto from 'node:crypto';
 import { dbQuery, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from './rate-limit';
 
-/** Thrown by getAuthMuse when the per-IP authenticated-call budget is
+/** Thrown by getAuthMuse when the per-IP failed-auth budget is
  * exhausted. dbErrorResponse maps it to 429 with Retry-After, so every
  * route that funnels through dbErrorResponse answers the flood cheaply.
- * R15: the per-IP outer layer for authenticated calls. */
-export class AuthFloodError extends Error {
+ * R15: the per-IP outer layer for authenticated calls.
+ * R15 cycle 2 (Claude N3): only FAILED auth counts against the
+ * budget; a valid key is never blocked by other callers' failures
+ * from the same IP. */
+export class AuthFailLimitError extends Error {
   readonly retryAfterSec: number;
   constructor(retryAfterSec: number) {
-    super('too many authenticated requests from this IP');
-    this.name = 'AuthFloodError';
+    super('too many failed authentication attempts from this IP');
+    this.name = 'AuthFailLimitError';
     this.retryAfterSec = retryAfterSec;
   }
 }
@@ -102,12 +105,24 @@ export function isValidMuseId(id: unknown): id is string {
 
 /** Authenticate a request via `Authorization: Bearer <api_key>`.
  *
- * R15: per-IP outer layer. Before the key lookup, the caller's IP is
- * checked against AUTH_FLOOD_PER_IP (60/min across all authenticated
- * endpoints). An exhausted IP throws AuthFloodError, which
- * dbErrorResponse maps to 429, so a flood of bad keys gets a cheap
- * 429 without a DB query. A distributed flood (many IPs) still
- * needs the WAF layer; this is the second layer, not the only one.
+ * R15 cycle 2 (Claude N3): the per-IP outer layer counts FAILED
+ * auth only. Cycle 1 counted every authenticated call from an IP
+ * against one shared 60/min budget before the key lookup, so 60
+ * junk keys from one IP locked out every legitimate Muse behind
+ * that IP (shared hosting, NAT, or a proxy chain that puts its own
+ * address last in X-Forwarded-For). Now the key is looked up first;
+ * a valid key never touches the budget and is never blocked by
+ * other callers' failures. A failed lookup (unknown or expired
+ * key) records against AUTH_FAIL_PER_IP (60 failed attempts per
+ * minute per IP); once exhausted, further failures throw
+ * AuthFailLimitError, which dbErrorResponse maps to 429. Honest
+ * cost: a junk-key flood still costs one indexed lookup plus one
+ * bucket upsert per attempt (the cycle-1 comment claiming floods
+ * were rejected "without a DB query" was wrong: the check itself
+ * was a database write). Flood shedding is the WAF layer's job
+ * (README deployment checklist); this bucket caps failed-auth
+ * churn and signals abuse. A distributed flood (many IPs) still
+ * needs that WAF layer.
  */
 export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
   const header = (req.headers.get('authorization') || '').trim();
@@ -118,27 +133,27 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
     logAuthFailure(header ? 'malformed' : 'missing', null);
     return null;
   }
-  const flood = await checkRateLimit(
-    `auth-flood:${clientIp(req)}`,
-    RATE_LIMITS.AUTH_FLOOD_PER_IP.limit,
-    RATE_LIMITS.AUTH_FLOOD_PER_IP.windowMs,
-  );
-  if (!flood.allowed) throw new AuthFloodError(flood.retryAfterSec);
   const token = match[1];
   const rows = await dbQuery<AuthMuse>(
     'SELECT id, name, visibility, api_key_hash, created_at, expires_at FROM muses WHERE api_key_hash = ?',
     [hashApiKey(token)],
   );
   const muse = rows[0] ?? null;
-  if (!muse) {
-    logAuthFailure('unknown-key', token);
-    return null;
+  if (muse && (muse.expires_at === null || muse.expires_at > Date.now())) {
+    return muse;
   }
-  if (muse.expires_at !== null && muse.expires_at <= Date.now()) {
-    logAuthFailure('expired-key', token);
-    return null;
-  }
-  return muse;
+  // Failed auth (unknown or expired key): charge the per-IP
+  // failed-auth budget. An exhausted budget answers 429 instead of
+  // 401; a valid key above never reaches here, so legitimate
+  // Muses sharing the IP are unaffected.
+  const fail = await checkRateLimit(
+    `auth-fail:${clientIp(req)}`,
+    RATE_LIMITS.AUTH_FAIL_PER_IP.limit,
+    RATE_LIMITS.AUTH_FAIL_PER_IP.windowMs,
+  );
+  logAuthFailure(muse ? 'expired-key' : 'unknown-key', token);
+  if (!fail.allowed) throw new AuthFailLimitError(fail.retryAfterSec);
+  return null;
 }
 
 /**
@@ -182,7 +197,7 @@ export function err(message: string, status: number): Response {
 export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
-  if (e instanceof AuthFloodError) {
+  if (e instanceof AuthFailLimitError) {
     // Re-audit L3: the same JSON 429 shape as every other rate
     // limit (rateLimited), not a bare text/plain body. Status and
     // Retry-After are unchanged.

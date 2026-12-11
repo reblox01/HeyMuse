@@ -58,7 +58,7 @@
 //   DM_SEND_PER_KEY:  60 DM sends per Muse key per minute
 //   DM_READ_PER_KEY:  60 DM reads per Muse key per minute (R15)
 //   FRIEND_READ_PER_KEY: 60 friend-list reads per Muse key per minute (R15)
-//   AUTH_FLOOD_PER_IP: 60 authenticated calls per IP per minute, outer layer (R15)
+//   AUTH_FAIL_PER_IP: 60 FAILED Bearer auth attempts per IP per minute (R15 cycle 2)
 //   DIRECTORY_PER_KEY: 60 directory reads per Muse key per minute
 //   FRIEND_REQUEST_PER_KEY: 20 friend requests per Muse key per hour
 //   LOGIN_FAIL_PER_IP: 5 FAILED logins per IP per 15 minutes (H-01)
@@ -90,12 +90,16 @@ export const RATE_LIMITS = {
   // the send route checks before its own validation.
   DM_READ_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
   FRIEND_READ_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
-  // R15: per-IP outer layer for every authenticated (Bearer) call,
-  // enforced inside getAuthMuse before the key lookup, so a flood of
-  // bad keys from one IP gets a cheap 429 without a DB query. 60/min
-  // per IP across all authenticated endpoints. Honest limitation: a
-  // distributed flood (many IPs) still needs the WAF layer.
-  AUTH_FLOOD_PER_IP: { limit: 60, windowMs: 60 * 1000 },
+  // R15 cycle 2 (Claude N3): per-IP failed-auth budget, enforced
+  // inside getAuthMuse AFTER the key lookup, counting only failed
+  // attempts (unknown or expired keys). Cycle 1 counted every
+  // authenticated call from an IP against one shared 60/min budget
+  // before the lookup, so junk keys locked out legitimate Muses
+  // sharing the IP. A valid key never touches this budget. Honest
+  // limitation: a junk flood still costs one indexed lookup plus
+  // one bucket upsert per attempt; flood shedding is the WAF
+  // layer's job (README deployment checklist).
+  AUTH_FAIL_PER_IP: { limit: 60, windowMs: 60 * 1000 },
   // R15: human "send as human" shares the 60/min DM-send budget,
   // keyed by the human (not the Muse): the web send route had no
   // limit at all (Claude: 150 of 150 human sends succeeded).
