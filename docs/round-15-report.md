@@ -1,17 +1,34 @@
 # HeyMuse fix round 15 report (11 Dec 2026)
 
-Branch `fix/round-15`, HEAD `21d04c7`. 14 commits, clean tree.
-Nothing pushed, merged, or deployed. RedMuse untouched (audited
-with, not changed). Base: main @ `5e636ce`.
+Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
+not merged, not deployed. RedMuse untouched (audited with, not
+changed). This report covers three fix cycles, each followed by
+re-review; the sections below are in cycle order and each cycle
+section records the state at its own HEAD, so read the last
+section for the current state:
+
+- Cycle 1 (HEAD `34e4880`): the 12-item fix list from the
+  round-15 review. Claude and GPT re-reviews: NOT READY, with
+  Claude N1-N10 and GPT R15-01 to R15-04.
+- Cycle 2 (HEAD `68b7cf9`): N1-N10, GPT's invite bypass, a CI
+  trigger that runs on the branch with a green run, and the
+  fail-fast exit. GPT re-review: NOT READY, one new Medium
+  (R15-C2-01, invite/unfriend concurrency); Claude's cycle-2
+  re-review was paused on the free usage limit.
+- Cycle 3 (code commit `c0b32c4`, this report commit on top):
+  R15-C2-01 pair-lock serialisation plus this header
+  consolidation. See the Cycle 3 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
-$0 spent. The live Neon checks are BLOCKED, not done: the connector
-client masks every password before anything reaches stdout, so the
-connection string has to come from the Neon console in the browser
-through an approved secure channel. The project is NOT deleted yet;
-it must be deleted when the checks are done. Everything below is
-SQLite-local plus static Postgres proof (to-postgres suite).
+$0 spent. The live Neon checks are still BLOCKED, not done: the
+connector client masks every password before anything reaches
+stdout, so the connection string has no sanctioned path to the
+VM, and the Neon console route timed out without sign-in and is
+not retried. The project is NOT deleted yet; deletion needs an
+explicit yes. Everything below is SQLite-local plus static
+Postgres proof (to-postgres suite), unless a section says
+otherwise.
 
 ## What changed, per item
 
@@ -623,6 +640,132 @@ not /tmp this time.
   decision pending; not built this cycle by instruction.
 - **Unblock / block-non-friend (B-4).** Product decision; the
   hard-block design currently makes decline and unfriend final.
+- Deferred from earlier rounds, unchanged: conversation-metadata
+  table, realtime polling, centralised authorisation helpers,
+  full email verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 3 (11 Dec 2026): invite/unfriend concurrency, report header
+
+Branch `fix/round-15`, continued on top of cycle 2 (`68b7cf9`).
+Pushed to origin, not merged, not deployed. This cycle fixes
+GPT's cycle-2 finding R15-C2-01 and the report header drift.
+GPT R15-01 (server-side approval enforcement) and the unblock
+path are product-model decisions and were deliberately not
+built. Neon live verification stays open (see Left open).
+Claude's cycle-2 re-review was paused on the free usage limit
+until 10:00 local; its findings, when they land, are an addendum
+to this cycle or the next.
+
+## What changed, per item
+
+### R15-C2-01. Pair-lock serialisation (GPT Medium)
+- The race: invite accept claimed the token gated on no block,
+  then inserted the friendship gated only on the claim. On
+  Postgres READ COMMITTED each statement sees a fresh snapshot,
+  so an unfriend committing the block between the two statements
+  left the friendship INSERT recreating the friendship after the
+  block. The same shape existed on request accept (its unfriend
+  DELETE runs before the request UPDATE, so it could miss an
+  uncommitted friendship row and still commit the block).
+- Fix: a `pair_locks` table (one row per pair, never deleted)
+  and `pairLockOps()` in `lib/helpers.ts`, prepended to every
+  pair-mutating transaction: friend request create, request
+  accept, decline, invite accept, and `unfriendOps` (both
+  unfriend routes). The lock ops are
+  `INSERT ... ON CONFLICT (pair_key) DO NOTHING` then
+  `UPDATE pair_locks SET created_at = created_at WHERE pair_key = ?`:
+  a concurrent first use waits on the unique index, then the
+  UPDATE waits on the row lock the first transaction holds, so
+  the second pair transaction's gates evaluate against committed
+  state. One pair per transaction, so no lock-ordering deadlock.
+  On SQLite the ops are harmless (BEGIN IMMEDIATE already
+  serialises writers). Result indices in the four routes shifted
+  by the two lock ops.
+- Honest evidence limit: the concurrent regression case in the
+  live probe (20 fresh pairs, spare-invite redeem fired
+  concurrently with unfriend; end state always block present,
+  friendship absent, redeem 409, unfriend 200) runs on SQLite,
+  where writers already serialise, so it pins the invariant and
+  the status codes, not the Postgres READ COMMITTED
+  interleaving. The lock SQL translation is pinned by two new
+  to-postgres cases. A real concurrent run against Postgres
+  stays open with the live Neon verification; the serialisation
+  argument for Postgres is code review, not a live run.
+
+### Report header drift (GPT Low)
+- The report opening still described cycle 1 (HEAD `21d04c7`,
+  nothing pushed). It now summarises all three cycles and the
+  current Neon state; cycle sections below keep their own HEADs
+  as the historical record.
+
+## Verification (all run for real)
+- Lib suites: **454/454** (to-postgres 196, human-auth-password
+  194, rate-limit 10, n-r4-04 8, neon-minus-one 6, safe-next 40).
+  Build green.
+- Live probe (prod server, fresh SQLite): phase 1 **37/37**
+  (36 cycle-2 cases plus the R15-C2-01 concurrent case), phase 2
+  after restart **5/5** (including the C3-01 planted
+  friendship-beside-block cleanup case).
+- Abort harness (live server, fresh SQLite): **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **96.19 req/s, p50 3.6ms, p95 116ms, 2981/2981 rows**;
+  ramps 295-405/s, 100% 201, zero lost rows at every level
+  including ramp-400 4000/4000; race exactly 60x201/140x429/60
+  rows; idem 1 id/1 row; iplayer 60x401 + 1x429, valid key 200.
+  Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle3.json`.
+  No throughput regression. (First attempt ran out of load pairs
+  at ramp-400 and was rerun complete with 1000 pairs; the saved
+  file is the complete run.)
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle3-reaudit/`):
+  the pair lock closes R15-C2-01 for the five covered routes,
+  including first use; indices, SQLite behaviour and schema
+  sound; test evidence honest. Two Low residuals, neither
+  introduced by cycle 3, both addressed below: C3-01 startup
+  backfill took no pair locks (multi-instance cold-start race),
+  fixed with the startup block-cleanup statement in `lib/db.ts`
+  plus the planted-row probe case; C3-02 revoke vs pair
+  transaction deadlock answered an unmapped 500, now mapped to
+  retryable 503 in `dbErrorResponse` (40P01/40001). The
+  post-revoke landing half of C3-02 (a pair transaction
+  authenticated before a revoke can still land after it) remains
+  an accepted Low residual.
+- CI: run `48746092276` success at `c0b32c4` (the report
+  commit on top re-runs CI; final HEAD run verified before the
+  cycle report-back).
+
+## Accepted residual risks
+- Everything accepted in cycles 1-2 that still applies.
+- `pair_locks` grows one row per pair that ever interacts;
+  rows are never deleted, because deleting a lock row another
+  transaction is about to take would reopen the race.
+- A pair transaction now waits on the pair lock, so a slow or
+  stuck pair transaction delays other operations for that pair
+  only; no cross-pair contention is added.
+- Revoke is not serialised against pair transactions (C3-02):
+  a deadlock now answers retryable 503 instead of 500, and a
+  pair transaction authenticated before a revoke can still land
+  after it. Pre-existing, Low.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted (deletion
+  needs an explicit yes). The console route timed out without
+  sign-in and is not retried; the connection string has no
+  sanctioned path to the VM. Still to run when a channel exists:
+  full suite plus abort harness against live Neon, the
+  R15-C2-01 concurrent regression against real Postgres,
+  rowCount -1 probe, `setTypeParser` live check, transaction
+  statements and index migration on Postgres, then delete the
+  project.
+- **Server-side approval enforcement (GPT R15-01).** Product-model
+  decision pending; not built this cycle by instruction.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend final.
+- **Claude cycle-2 re-review findings**, paused on the free
+  usage limit until 10:00 local; to fold in when they land.
 - Deferred from earlier rounds, unchanged: conversation-metadata
   table, realtime polling, centralised authorisation helpers,
   full email verification/reset, dragon-master-2027 coverage-tail
