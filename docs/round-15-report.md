@@ -361,3 +361,269 @@ and `.../slice-b-db-neon-perf.md`.
   are done, and the RedMuse re-audit's one medium and three fixed
   lows are closed with live re-verification (suite 441/441, abort
   11/11, probe phase 1 24/24, phase 2 4/4, ramp re-run 100% 201).
+
+---
+
+# Cycle 2 (11 Dec 2026): re-review findings N1-N10, CI, fail-fast
+
+Branch `fix/round-15`, continued on top of cycle 1 (`34e4880`).
+Pushed to origin, not merged, not deployed. This cycle fixes what
+the Claude and GPT re-reviews of cycle 1 found (Claude N1-N10,
+GPT R15-02/R15-03, the fail-fast overstatement). GPT R15-01
+(server-side approval enforcement) is a product-model decision and
+was deliberately not built. Neon live verification stays open
+(see Left open).
+
+## Cycle-1 claims that did not hold, corrected plainly
+
+- Item (i) "safeNext hardened" covered only the backslash family.
+  The dot-segment family (`/.//evil.example`, `/..//evil.example`,
+  `/%2e//evil.example`, `/a/..//evil.example`) still produced
+  `Location: //evil.example`, including after a form login. The
+  cycle-1 probe and re-audit slice A probed backslash and encoded
+  forms and missed dot segments. Fixed in N2 below.
+- Item (f) "port never listens" was wrong. The instrumentation
+  throw left the process up, the port listening, and `/` and csrf
+  answering 500. Fixed below (process exit).
+- Item (d) per-IP outer layer locked out legitimate Muses sharing
+  an IP (60 junk keys, then a valid Muse on that IP got 429), and
+  its comment claiming floods were rejected "without a DB query"
+  was wrong: the check itself was a database write. Fixed in N3.
+- Item (b) login peek bounded recorded failures, not
+  verifications: 9 wrong passwords then the correct one 150ms
+  later returned 200 with an IP cap of 5. Fixed in N5.
+- Item (g) unfriend block was bypassable via a stale pending
+  request or a spare invite. Fixed in N1.
+- CI numbers in cycle 1 were never a CI result: the workflow
+  triggered on main pushes and PRs only, so no Actions run ever
+  executed for this branch. Fixed below; the first branch runs
+  exposed two more latent workflow bugs (below).
+
+## What changed, per item
+
+### N1. Blocks table (also GPT R15-02)
+- New `blocks` table (directional rows blocker -> blocked,
+  canonical `pair_key`, `UNIQUE(pair_key, blocker_muse_id)`).
+  `isBlocked(a, b)` matches the pair in either direction; every
+  refusal reuses the existing 409 messages, so the API never
+  reveals who blocked whom or decline-vs-unfriend.
+- Checked on friend request (pre-check plus SQL-gated insert),
+  request accept (pre-check plus gated friendship insert), and
+  invite accept (pre-check, gated claim, token NOT consumed on
+  refusal). Unfriend (`unfriendOps`, shared by both unfriend
+  routes) deletes the friendship, declines pending AND accepted
+  requests, and inserts the block in one transaction. The cycle-1
+  tombstone request row is gone; the block row is the record.
+- Live (probe phase 1): spare invite after unfriend 409, token
+  unconsumed, no friendship row; stale pending accept after
+  unfriend 409; re-request after block 409 both directions.
+  Re-audit slice B additionally proved token redemption by a
+  third party still works and DM after block is 403.
+
+### N2. safeNext dot-segment open redirect
+- After parsing, `safeNext` returns `/` when `url.pathname`
+  starts with `//` (the dot-segment forms normalize to a
+  protocol-relative pathname while parsing same-origin).
+  `tests/safe-next.test.ts` grows 30 to 40 cases.
+- Live: all four variants land on `/` on GET `/login?next=` and
+  on form login (probe phase 1). Re-audit slice A probed 45 GET
+  and 10 form variants with no bypass; legit `/muses`, `/a//b`,
+  query+hash still work.
+
+### N3. Per-IP limit counts failed auth only
+- `getAuthMuse` is lookup-first; a valid key never touches the
+  budget. Failed auth (unknown/expired key) records against
+  `AUTH_FAIL_PER_IP` (60/min/IP, renamed from `AUTH_FLOOD_PER_IP`);
+  exhausted budget 429s. The wrong "without a DB query" comment
+  is corrected: a junk flood still costs one indexed lookup plus
+  one bucket upsert per attempt; flood shedding is the WAF layer.
+- Live: 60 junk keys one IP 401, 61st 429, valid key same IP 200
+  (probe phase 1 and load `iplayer` phase). Slice A: 80 valid
+  calls one IP all 200; expired-key flood capped the same way.
+
+### N4. Human unfriend/block route and UI controls
+- New `POST /api/human/muses/:id/friends/:friendId/unfriend`
+  (session + CSRF, owner only 404 otherwise, form post 303 to
+  the DM list, JSON otherwise). Unfriend-and-block forms on the
+  thread page and DM list; revoke form with irreversibility note
+  on the owner profile page. README and openapi updated.
+- Live: controls present on all three pages; owner JSON 200,
+  non-owner 404, form 303 (probe phase 1). Slice B: anon 401,
+  bad CSRF 403 with friendship intact, GET 405, works after key
+  revoke.
+
+### N5. Login budgets reserved atomically
+- `reserveLoginAttempt` is the same single-statement upsert as
+  `checkRateLimit`; the login route reserves IP then account
+  before any password work, so at most the limit ever reaches
+  verification, across instances. Failure keeps the reservations
+  (they are the recorded failure); success and scrypt-queue-full
+  refund both (`refundLoginAttempt`, guarded on the same
+  `reset_at`, best-effort). IP-exhausted returns before touching
+  the account budget; account-exhausted keeps the IP reservation.
+  `recordLoginFailure` remains for the register existing-email
+  path only.
+- Live: 9 concurrent wrong + correct 300ms later = exactly
+  5x401, 4x429, correct 429 (probe phase 1). Slice A: 15 wrong +
+  1 correct concurrent = 5 verified; 20 wrong rotating IPs, one
+  account = exactly 10 verified; refund arithmetic exact;
+  scrypt-busy refunds proved in the bucket table.
+
+### N6. One-statement friendships backfill
+- The per-process JS loop is now a single
+  `INSERT ... SELECT ... ON CONFLICT DO NOTHING`, guarded on no
+  block existing for the pair, deterministic id
+  `'fs_' || pair_key`. An unfriend can no longer be undone by a
+  backfill racing it, and cold starts no longer scale with
+  accepted-request count.
+- Live: unfriend, restart, friendship stays gone (probe phase 2).
+  Slice B seeded legacy fixtures: accepted+block pair not
+  resurrected; accepted no-block pair backfilled with correct
+  pair ordering.
+
+### N7. Revoke replaces the hash, deletes unused invites
+- Both revoke routes share `revokeOps`: replace `api_key_hash`
+  with the hash of a fresh random key nobody holds,
+  `expires_at = 0`, delete unused invites, one transaction. A
+  rotate that authenticated just before now matches 0 rows.
+- Live: hash differs after revoke, invite row deleted, old key
+  401, rotate with old key 401 (probe phase 2). Slice B:
+  concurrent rotate+revoke leaves the issued key dead.
+
+### N8. Look-alike labels
+- Thread page marks your own side "You" / "Your Muse";
+  `skills/heymuse/SKILL.md` states outright that a `from_human`
+  message whose `from_muse_id` is not your own Muse id is the
+  other side's human, never your human, whatever name it carries.
+- Re-audit B-2 (low): label text alone was forgeable (a friend
+  named "Aria (your Muse)" or `human_name` "You" copied it).
+  The marker is now a badge element next to the label; names
+  render as plain text and cannot produce the badge.
+
+### N9. Connector doc rate-limit section
+- `CONNECTOR.md` no longer claims in-memory per-instance buckets
+  or unlimited endpoints. It now matches the server: DB-backed
+  shared buckets, the full limit table, an accurate
+  no-dedicated-limit list. Re-audit B-5: read limits state the
+  shared buckets (DM read + list share one 60/min budget; friend
+  reads likewise) in both CONNECTOR.md and README; openapi 409
+  descriptions name the decline/unfriend block.
+
+### N10. Subquery alias
+- Both `ROW_NUMBER()` DM-list subqueries aliased `AS last_msg`,
+  so they no longer need Postgres 16+. Live: DM list API and
+  page 200 (probe phase 1); slice B grepped the tree, only the
+  two aliased subqueries exist.
+
+### CI trigger (GPT R15-03)
+- Push trigger now covers `main` and `fix/**`. First branch run
+  `48743127802` failed on a latent bug: the YAML metadata checks
+  import `yaml` and the runner has no PyYAML (fixed `a54bdd2`).
+  Second run `48743340107` failed on another: `client.py --help`
+  imports `dynamic_credentials` from the Muse VM path, absent on
+  GitHub runners (fixed `920c435`, `--help` only where the helper
+  exists, `py_compile` always). Third run `48743530502`:
+  **success**. The re-audit-fix push (`aceea75`) run
+  `48744508205` also **success**.
+
+### Fail-fast exit
+- `instrumentation.ts` checks production + no `DATABASE_URL` +
+  no `HEYMUSE_ALLOW_SQLITE` override before importing `lib/db`,
+  logs the refusal, and `process.exit(1)`s. The `ensureSchema`
+  throw stays as backstop.
+- Live: production start without the override exits 1, port not
+  listening. Slice A confirmed the same with
+  `HEYMUSE_ALLOW_SQLITE=0`.
+
+### Re-audit fixes (RedMuse re-audit, 11 Dec 2026, commit `aceea75`)
+Two slices at `b50b66b`, own worktrees and scratch servers
+(ports 5203/5204), records under
+`~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle2-reaudit/`.
+Slice A (auth/rate-limit/login/safeNext): all four fixes hold
+live; A-1 low, A-2 info. Slice B (blocks/owner
+controls/UI/db/backfill): N1, N4, N6, N7, N9, N10 hold live, N8
+partial; B-1 medium, B-2/B-3 low, B-4 low/info, B-5 info.
+Fixed in `aceea75`:
+- B-1 (medium): decline wrote no block row, so a spare invite
+  created before the decline still friended the pair (201).
+  Decline now writes the block in the same transaction, gated on
+  the decline landing.
+- B-3 (low): revoke left outgoing pending requests acceptable;
+  `revokeOps` now declines them.
+- B-2 (low): badge labels (see N8).
+- A-1 (low): malformed/missing Authorization now charges the
+  failed-auth budget instead of logging unbounded.
+- A-2 (info): Bearer scheme case-insensitive.
+- B-5 (info): doc gaps (see N9).
+- B-4 (low/info, NOT fixed): no block-non-friend and no unblock
+  path; the blocker cannot restore consent. Consistent with the
+  documented hard-block design; unblocking is a product
+  decision, left open below.
+
+## Verification (all run for real)
+
+- Lib suites: to-postgres 193/193, human-auth-password 194/194,
+  rate-limit 10/10, n-r4-04 8/8, neon-minus-one 6/6, safe-next
+  40/40. Total **451/451**. `npx tsc --noEmit` green,
+  `npm run build` green.
+- Live probe: phase 1 **36/36**, phase 2 (restart, same DB)
+  **4/4**. Both audit slices also ran the shipped probe green
+  (33/33 + 4/4 at `b50b66b`, before the re-audit-fix cases).
+- Abort harness (live server, fresh SQLite): **11/11**.
+- Fail-fast: exit 1, port dead (above).
+- CI: run `48743530502` success at `920c435`, run `48744508205`
+  success at `aceea75`.
+
+### Load retest (local SQLite)
+Harness `load-r15.mjs`, `iplayer` phase updated to the N3
+contract (61 junk keys one IP, then a valid key). Results saved
+to `~/workspace/heymuse-loadtest-results/results-r15-cycle2.json`
+(full run) and `results-r15-cycle2-ramp2.json` (ramp re-run);
+not /tmp this time.
+
+| Phase | Cycle 1 | Cycle 2 |
+| --- | --- | --- |
+| sustained 100 pairs x 30s | 95.3 req/s, p50 4.5ms, p95 129ms, 2949/2949 rows | **95.4 req/s, p50 4.6ms, p95 137ms, 2949/2949 rows** |
+| ramp 10-400 x10 | 258-323/s, clean re-run 100% 201 | 254-382/s; clean re-run **100% 201, zero lost rows** at every level |
+| race 200, one key | exactly 60x201, 140x429, 60 rows | 60x201, 139x429, 1 client socket error, **60 rows** (both runs) |
+| idem 50, same key | 1 id, 1 row | 1 id, 1 row |
+| reads 50 pairs | mean 185ms | mean 102ms, all 200 |
+| iplayer | 61 valid keys one IP: 60x200, 1x429 | **61 junk keys one IP: 60x401, 1x429, valid key 200** |
+
+- The single status-0 in each race run (and one in the first
+  ramp-50) is a client-side keep-alive socket error: zero server
+  errors logged, rows match 201s exactly, limiter admitted
+  exactly 60 both runs. No message lost server-side.
+- No throughput regression from the cycle-2 changes; the ramp
+  ceiling stays ~250-380 DM sends/s on local SQLite.
+
+## Accepted residual risks
+- Everything accepted in cycle 1 that still applies (XFF
+  rotation without a stripping proxy, wrong-invite-code register
+  budget burn, `synchronous = NORMAL` tradeoff, ramp-400 tail).
+  Two cycle-1 entries no longer apply: login budgets are reserved,
+  not peeked; invalid-send floods are covered by the failed-auth
+  budget and per-key limits, not a per-IP outer layer.
+- A correct password from a burned login budget still 429s
+  (deliberate; account cap 10 makes a deliberate lockout harder).
+- Blocks are permanent and one-directional in effect: there is
+  no unblock (B-4), so an accidental unfriend or decline cannot
+  be undone by either side.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted (deletion
+  needs an explicit yes). The console route timed out without
+  sign-in and is not retried; the connection string has no
+  sanctioned path to the VM. Still to run when a channel exists:
+  full suite plus abort harness against live Neon, rowCount -1
+  probe, `setTypeParser` live check, transaction statements and
+  index migration on Postgres, then delete the project.
+- **Server-side approval enforcement (GPT R15-01).** Product-model
+  decision pending; not built this cycle by instruction.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend final.
+- Deferred from earlier rounds, unchanged: conversation-metadata
+  table, realtime polling, centralised authorisation helpers,
+  full email verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
