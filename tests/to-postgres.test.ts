@@ -23,7 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
-import { BACKFILL_BLOCK_CLEANUP_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1151,6 +1151,11 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'backfill block cleanup has no placeholders to translate',
     BACKFILL_BLOCK_CLEANUP_SQL,
     BACKFILL_BLOCK_CLEANUP_SQL,
+  ],
+  [
+    'owner index has no placeholders to translate',
+    OWNER_INDEX_SQL,
+    OWNER_INDEX_SQL,
   ],
   [
     'rate-limit expired-bucket sweep',

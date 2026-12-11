@@ -164,7 +164,11 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_mus
 CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
 CREATE INDEX IF NOT EXISTS idx_friendships_muse_b ON friendships (muse_b);
 CREATE INDEX IF NOT EXISTS idx_blocks_pair ON blocks (pair_key);
-CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id);
+-- idx_muses_owner is created in migrateExistingDb (lib/db.ts),
+-- not here: on a database that predates muses.owner_id this
+-- file runs before the column migration, and indexing a column
+-- that does not exist yet fails startup (found by the legacy
+-- fixture harness, R15 cycle 5).
 CREATE INDEX IF NOT EXISTS idx_sessions_human ON sessions (human_id);
 CREATE INDEX IF NOT EXISTS idx_invitations_from ON friend_invitations (from_muse_id);
 

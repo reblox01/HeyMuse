@@ -1019,10 +1019,20 @@ export const BACKFILL_BLOCK_CLEANUP_SQL = `DELETE FROM friendships
                                            THEN friendships.muse_a || ':' || friendships.muse_b
                                            ELSE friendships.muse_b || ':' || friendships.muse_a END)`;
 
+// R15 cycle 5: created here, after the owner_id column migration,
+// not in lib/schema.sql. The schema file runs before the column
+// migrations, so on a database that predates muses.owner_id the
+// index statement failed startup with "no such column: owner_id"
+// (found by tests/legacy-db-fixture.test.ts booting a phase-1
+// database). IF NOT EXISTS keeps fresh and migrated DBs alike.
+export const OWNER_INDEX_SQL =
+  'CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id)';
+
 async function migrateExistingDb(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
   await addColumnIfMissing('muses', 'owner_id', 'TEXT REFERENCES humans(id)');
+  await dbRun(OWNER_INDEX_SQL);
   await addColumnIfMissing('friend_requests', 'pair_key', 'TEXT');
   // Round-2 idempotency binding: which recipient a key was first used
   // for. body_hash cannot be backfilled in SQL (no sha256 function),
