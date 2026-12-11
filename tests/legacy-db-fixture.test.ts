@@ -199,9 +199,22 @@ async function main(): Promise<void> {
   // finally block restores from the verified backup and never
   // deletes the original without one.
   let backupVerified = false;
+  // Checksums of the verified backup files, recorded at backup
+  // time (null = the file was absent). Restore verifies every
+  // restored file against these, not just the main database:
+  // a torn or tampered WAL/SHM copy must not pass as a
+  // successful restore and get the verified backup deleted
+  // (GPT cycle-7 Low). Recording them at backup time, rather
+  // than re-reading the backup at restore time, also catches
+  // the backup itself being modified mid-run.
+  let backupChecksums: Record<string, string | null> | null = null;
   let restored = false;
   // Restore the original database byte-exact from the verified
-  // backup. Idempotent once it has succeeded; used by the
+  // backup, sidecars included: every restored file is checked
+  // against the checksum recorded at backup time, and
+  // originally-absent sidecars must stay absent, before the
+  // restore counts as successful and the backup is deleted
+  // (GPT cycle-7 Low). Idempotent once it has succeeded; used by the
   // finally block and by the signal handler, so an interrupt
   // cannot leave the fixture in place with the backup as the
   // only original copy (re-audit R15-C5-03). A restore problem
@@ -223,10 +236,36 @@ async function main(): Promise<void> {
           fs.rmSync(DATA_DB + suffix, { force: true });
           if (fs.existsSync(BACKUP_DB + suffix)) fs.copyFileSync(BACKUP_DB + suffix, DATA_DB + suffix);
         }
-        const restoredMd5 = md5(DATA_DB);
+        // Verify every restored file against the checksum
+        // recorded at backup time, and originally-absent
+        // sidecars against absence. Only a fully verified
+        // restore counts: on any mismatch the backup is kept
+        // and `restored` stays false (GPT cycle-7 Low).
+        const mismatches: string[] = [];
+        if (!backupChecksums) {
+          mismatches.push('no backup checksums were recorded');
+        } else {
+          for (const suffix of ['', '-wal', '-shm']) {
+            const expected = backupChecksums[suffix];
+            const restoredFile = DATA_DB + suffix;
+            if (expected === null) {
+              if (fs.existsSync(restoredFile)) {
+                mismatches.push(`heymuse.db${suffix} exists after restore but was absent originally`);
+              }
+            } else if (!fs.existsSync(restoredFile)) {
+              mismatches.push(`heymuse.db${suffix} missing after restore`);
+            } else if (md5(restoredFile) !== expected) {
+              mismatches.push(`heymuse.db${suffix} md5 after restore ${md5(restoredFile)} != backup ${expected}`);
+            }
+          }
+        }
+        const restoredMd5 = fs.existsSync(DATA_DB) ? md5(DATA_DB) : null;
         if (restoredMd5 !== originalMd5) {
+          mismatches.push(`data/heymuse.db md5 after restore ${restoredMd5} != original ${originalMd5}`);
+        }
+        if (mismatches.length > 0) {
           console.error(
-            `WARNING: data/heymuse.db md5 after restore ${restoredMd5} != original ${originalMd5}; ` +
+            `WARNING: restore of data/heymuse.db did not verify: ${mismatches.join('; ')}; ` +
               `verified backup kept at ${BACKUP_DB}`,
           );
           failed++;
@@ -343,6 +382,10 @@ async function main(): Promise<void> {
       });
       if (!backupOk || md5(BACKUP_DB) !== originalMd5) {
         throw new Error('backup of data/heymuse.db failed md5 verification; original left untouched');
+      }
+      backupChecksums = {};
+      for (const suffix of ['', '-wal', '-shm']) {
+        backupChecksums[suffix] = fs.existsSync(BACKUP_DB + suffix) ? md5(BACKUP_DB + suffix) : null;
       }
       backupVerified = true;
     }
