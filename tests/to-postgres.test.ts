@@ -33,7 +33,7 @@ import {
   RATE_LIMIT_PEEK_SQL,
   RATE_LIMIT_UPSERT_SQL,
 } from '../lib/rate-limit.js';
-import { PAIR_LOCK_INSERT_SQL, PAIR_LOCK_TAKE_SQL } from '../lib/helpers.js';
+import { MUSE_LOCK_SQL, PAIR_LOCK_INSERT_SQL, PAIR_LOCK_TAKE_SQL } from '../lib/helpers.js';
 
 const cases: Array<[name: string, input: string, expected: string]> = [
   // R4-02: E-strings. The `?` inside stays; the `?` after is $1.
@@ -1133,6 +1133,14 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'pair-lock take translates in order',
     PAIR_LOCK_TAKE_SQL,
     'UPDATE pair_locks SET created_at = created_at WHERE pair_key = $1',
+  ],
+  // R15 cycle 5 (GPT cycle-4 re-review, Low): the muse-row lock
+  // invite creation takes before its gated INSERT, serialising
+  // against rotate/revoke. One placeholder, no-op SET.
+  [
+    'muse-lock translates in order',
+    MUSE_LOCK_SQL,
+    'UPDATE muses SET updated_at = updated_at WHERE id = $1',
   ],
   [
     'legacy decline block backfill has no placeholders to translate',

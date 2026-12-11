@@ -326,6 +326,44 @@ export function pairLockOps(a: string, b: string): TxOp[] {
   ];
 }
 
+export const MUSE_LOCK_SQL =
+  'UPDATE muses SET updated_at = updated_at WHERE id = ?';
+
+/**
+ * R15 cycle 5 (GPT cycle-4 re-review, Low): take a write lock on
+ * the Muse's own row as the first op of a transaction, so the
+ * transaction serialises against key rotation and revocation,
+ * whose first op is also an UPDATE of the muses row.
+ *
+ * Why: invite creation (cycle 4, R15-C4-01) gated its INSERT on
+ * the authenticated key still being current, but the gate is a
+ * plain EXISTS read: it takes no lock. On Postgres READ
+ * COMMITTED a create that evaluated the gate while the old key
+ * was still current could commit its INSERT after a concurrent
+ * rotate/revoke had updated the key and deleted the unused
+ * invites that existed at that moment, so the new invite
+ * survived the rotation and stayed redeemable for 7 days. The
+ * cycle-4 comment claimed the invite either landed before the
+ * rotate/revoke (and was deleted) or matched no row after it;
+ * that guarantee was stronger than the SQL established.
+ *
+ * With this no-op UPDATE first, invite creation and
+ * rotate/revoke contend for the same row lock: whichever
+ * transaction takes it first runs to commit while the other
+ * waits, and the waiter's statements then evaluate against the
+ * committed state. Create-first: the invite row exists before
+ * the rotate/revoke DELETE runs, so it is deleted. Rotate/
+ * revoke-first: the EXISTS gate then sees the new hash and the
+ * INSERT matches no row. Lock order is consistent (muses row
+ * before friend_invitations writes, as in rotate/revokeOps),
+ * and invite creation touches no pair lock or friend_requests
+ * row, so no new deadlock cycle. On SQLite the op is harmless:
+ * BEGIN IMMEDIATE already serialises writers.
+ */
+export function museLockOp(museId: string): TxOp {
+  return { sql: MUSE_LOCK_SQL, params: [museId] };
+}
+
 /**
  * R15 cycle 2 (Claude N1): the unfriend transaction, shared by the
  * Muse-key route (POST /api/friends/:friendId/unfriend) and the
