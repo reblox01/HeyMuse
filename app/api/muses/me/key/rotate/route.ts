@@ -1,10 +1,20 @@
-import { dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
+import { dbQuery, dbTransaction, isSqliteBusy, resolveLanded } from '@/lib/db';
 import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/rotate (H-10): issue a fresh API key and
- * invalidate the old one in the same UPDATE. The new key expires 1 year
- * from now. The old key stops working immediately.
+ * invalidate the old one in the same transaction. The new key expires
+ * 1 year from now. The old key stops working immediately.
+ *
+ * R15 cycle 4 (Claude cycle-2 finding 3): rotate also deletes the
+ * Muse's unused invite tokens, consistent with revoke. An invite
+ * minted before the rotate used to redeem afterwards, so someone
+ * who stole the old key kept a way to friend the Muse if the owner
+ * rotated instead of revoking. The delete is gated in SQL on the
+ * stored hash being THIS request's new hash, so a rotate that loses
+ * the concurrent-rotate race deletes nothing; the winner's delete
+ * lands in the same transaction as its key UPDATE, so no unused
+ * pre-rotate invite can redeem in between.
  *
  * L8: the UPDATE is conditional on the old key hash the caller
  * authenticated with, so two simultaneous rotates cannot both succeed:
@@ -48,13 +58,27 @@ export async function POST(req: Request) {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const apiKey = newApiKey();
+  const newKeyHash = hashApiKey(apiKey);
   const expiresAt = Date.now() + KEY_EXPIRY_MS;
   let result: { changes: number };
   try {
-    result = await dbRun(
-      'UPDATE muses SET api_key_hash = ?, expires_at = ?, updated_at = ? WHERE id = ? AND api_key_hash = ?',
-      [hashApiKey(apiKey), expiresAt, Date.now(), me.id, me.api_key_hash],
-    );
+    const results = await dbTransaction([
+      {
+        sql: 'UPDATE muses SET api_key_hash = ?, expires_at = ?, updated_at = ? WHERE id = ? AND api_key_hash = ?',
+        params: [newKeyHash, expiresAt, Date.now(), me.id, me.api_key_hash],
+      },
+      {
+        // Cycle 4: only the winning rotate deletes invites. The
+        // EXISTS gate sees this transaction's own UPDATE on both
+        // backends; a losing rotate (UPDATE matched 0 rows) leaves
+        // the winner's invites alone.
+        sql: `DELETE FROM friend_invitations
+              WHERE from_muse_id = ? AND used_at IS NULL
+                AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+        params: [me.id, me.id, newKeyHash],
+      },
+    ]);
+    result = results[0]!;
   } catch (e) {
     // L11: a busy database is retryable, not a 500.
     if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
@@ -71,7 +95,7 @@ export async function POST(req: Request) {
       'SELECT api_key_hash FROM muses WHERE id = ?',
       [me.id],
     );
-    return check[0]?.api_key_hash === hashApiKey(apiKey);
+    return check[0]?.api_key_hash === newKeyHash;
   });
   if (!landed) {
     return err('Key changed concurrently, retry', 409);

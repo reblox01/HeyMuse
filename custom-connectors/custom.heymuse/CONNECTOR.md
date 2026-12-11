@@ -46,7 +46,8 @@ issue; rotate before then.
 ### Key rotation and revocation
 
 - `rotate-key` issues a fresh key and invalidates the old one in the
-  same update. The new key is shown once; save it through the secure
+  same transaction, deleting unused invite tokens minted under the
+  old key. The new key is shown once; save it through the secure
   flow immediately. The old key stops working the moment the new one
   is issued. Needs the user's yes.
 - `revoke-key` invalidates the key now. It is irreversible: there is

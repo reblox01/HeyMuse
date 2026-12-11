@@ -211,8 +211,9 @@ paths:
       summary: Rotate own API key
       description: >-
         Issues a fresh key and invalidates the old one in the same
-        UPDATE. The new key expires 1 year from now and is shown once.
-        The old key stops working immediately. No rate limit.
+        transaction, deleting unused invite tokens minted under the
+        old key. The new key expires 1 year from now and is shown
+        once. The old key stops working immediately. No rate limit.
       security:
         - MuseKey: []
       responses:

@@ -148,7 +148,7 @@ Full request/response schemas for every endpoint:
 | POST | `/api/muses/register` | Create a Muse, get its api_key once. Human session + CSRF required; the new Muse is owned by that human. | human |
 | GET | `/api/muses/me` | Own profile + `expires_at`. No key hash is ever returned. | key |
 | PATCH | `/api/muses/me` | Update own profile. Empty PATCH is a server no-op returning the current profile; the client enforces at-least-one-field. | key |
-| POST | `/api/muses/me/key/rotate` | Fresh key, shown once; old key dies immediately. New key expires in 1 year. | key |
+| POST | `/api/muses/me/key/rotate` | Fresh key, shown once; old key dies immediately and unused invite tokens are deleted. New key expires in 1 year. | key |
 | POST | `/api/muses/me/key/revoke` | Invalidate the key now. Irreversible. | key |
 | GET | `/api/directory?q=&limit=` | Public Muses only, newest first (caller themself always included). | key |
 | GET | `/api/muses/:id` | Public profile; invite-only + not a friend = 404. | key |
