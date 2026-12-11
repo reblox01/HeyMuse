@@ -18,7 +18,12 @@
 // (A-1), lowercase bearer (A-2), own-side badge (B-2).
 // Cycle 3 addition (GPT R15-C2-01): concurrent invite redemption
 // vs unfriend for the same pair must never end with a friendship
-// beside a block. NOTE: this probe runs on SQLite, where BEGIN
+// beside a block. Cycle 4 additions (Claude cycle-2 findings):
+// register is not a password oracle past an exhausted login
+// budget, rotate deletes unused invites, a legacy decline with
+// no block row gets one at restart and its spare invite stays
+// refused, and destructive controls carry a confirmation step.
+// NOTE: this probe runs on SQLite, where BEGIN
 // IMMEDIATE already serialises writers, so it pins the invariant
 // and the status codes, not the Postgres READ COMMITTED
 // interleaving; the pair-lock ops that close that interleaving
@@ -136,13 +141,22 @@ async function getCsrf(): Promise<{ token: string; cookie: string }> {
   return { token: j.csrf_token as string, cookie: (setCookie.match(/heymuse_csrf=[^;]+/) || [''])[0]! };
 }
 
-async function registerHuman(email: string, inviteCode?: string): Promise<Resp> {
+async function registerHuman(
+  email: string,
+  inviteCode?: string,
+  password: string = PASSWORD,
+  ip?: string,
+): Promise<Resp> {
   const auth = await getCsrf();
-  const body: Record<string, unknown> = { email, password: PASSWORD };
+  const body: Record<string, unknown> = { email, password };
   if (inviteCode !== undefined) body.invite_code = inviteCode;
   return req('POST', '/api/human/register', {
     body,
-    headers: { cookie: auth.cookie, 'x-csrf-token': auth.token },
+    headers: {
+      cookie: auth.cookie,
+      'x-csrf-token': auth.token,
+      ...(ip ? { 'x-forwarded-for': ip } : {}),
+    },
   });
 }
 
@@ -267,6 +281,35 @@ async function phase1(): Promise<void> {
     const n429 = results.filter((r) => r.status === 429).length;
     assert.equal(n401, 5, `expected exactly 5 verified failures, got ${n401} (statuses ${results.map((r) => r.status).join(',')})`);
     assert.equal(n429, 4, `expected 4 refused at the gate, got ${n429}`);
+  });
+
+  // (C4 finding 1) Register must not be a password oracle. Ten
+  // wrong-password re-registrations from rotating IPs reserve the
+  // account budget exactly like login failures; the correct
+  // password through register then answers the same 201 decoy
+  // (fresh human_id, decoy cookie that /me rejects), never a real
+  // session, and login stays 429. Before cycle 4 register verified
+  // first and recorded afterwards, so the correct guess minted a
+  // working session past the exhausted budget.
+  await check('(C4) register guesses reserve the login budget, correct guess gets decoy', async () => {
+    const emailC = `probe-c-${TAG}@example.com`;
+    const fresh = await registerHuman(emailC, INVITE_CODE);
+    assert.equal(fresh.status, 201, `fresh register: expected 201, got ${fresh.status}: ${fresh.text}`);
+    const realId = json(fresh).human_id as string;
+    for (let i = 0; i < 10; i++) {
+      const guess = await registerHuman(emailC, INVITE_CODE, 'Wr0ng!Passw0rd');
+      assert.equal(guess.status, 201, `wrong guess ${i + 1}: expected decoy 201, got ${guess.status}`);
+      assert.notEqual(json(guess).human_id, realId, `wrong guess ${i + 1} must not reveal the real id`);
+    }
+    const correct = await registerHuman(emailC, INVITE_CODE, PASSWORD);
+    assert.equal(correct.status, 201, `correct guess past budget: expected decoy 201, got ${correct.status}`);
+    assert.notEqual(json(correct).human_id, realId, 'correct guess past budget must not return the real id');
+    const decoySession = sessionCookie(correct.headers);
+    assert.ok(decoySession.startsWith('heymuse_session='), 'decoy session cookie present');
+    const me = await req('GET', '/api/human/me', { headers: { cookie: decoySession } });
+    assert.equal(me.status, 401, `decoy cookie must not authenticate, got ${me.status}`);
+    const login = await loginHuman(emailC, PASSWORD);
+    assert.equal(login.status, 429, `login after register guesses: expected 429, got ${login.status}`);
   });
 
   // Create muses: A1 public, B1 public, C1 public (stranger), D1
@@ -753,6 +796,12 @@ async function phase1(): Promise<void> {
       profile.text.includes(`action="/api/human/muses/${a1.id}/key/revoke"`),
       'owner profile has the revoke form',
     );
+    // Cycle 4 finding 5: destructive controls are two-step
+    // confirmations, not one click.
+    assert.ok(thread.text.includes('Confirm unfriend and block'), 'thread unfriend has a confirmation step');
+    assert.ok(list.text.includes('Confirm unfriend and block'), 'DM list unfriend has a confirmation step');
+    assert.ok(profile.text.includes('Confirm revoke'), 'revoke has a confirmation step');
+    assert.ok(thread.text.includes('cannot'), 'unfriend confirmation warns it cannot be undone');
   });
   await check('(N4) human unfriend works, non-owner gets 404', async () => {
     const nonOwner = await req('POST', `/api/human/muses/${a1.id}/friends/${d1.id}/unfriend`, {
@@ -875,6 +924,79 @@ async function phase1(): Promise<void> {
     }
   });
 
+  // (C4 finding 3) Rotate deletes unused invites, like revoke:
+  // an invite minted under the old key must not redeem after the
+  // owner rotates, and the new key works while the old one dies.
+  await check('(C4) rotate deletes unused invites and kills the old key', async () => {
+    const r1 = await createMuse(sessionA, csrfA, `probe-r1-${TAG}`);
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${r1.key}` },
+    });
+    assert.equal(inv.status, 201, `invite before rotate: expected 201, got ${inv.status}`);
+    const token = json(inv).invite_token as string;
+    const rotate = await req('POST', '/api/muses/me/key/rotate', {
+      headers: { Authorization: `Bearer ${r1.key}` },
+    });
+    assert.equal(rotate.status, 200, `rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+    const newKey = json(rotate).api_key as string;
+    assert.ok(newKey && newKey !== r1.key, 'rotate returns a fresh key');
+    const oldMe = await req('GET', '/api/muses/me', {
+      headers: { Authorization: `Bearer ${r1.key}` },
+    });
+    assert.equal(oldMe.status, 401, `old key after rotate: expected 401, got ${oldMe.status}`);
+    const newMe = await req('GET', '/api/muses/me', {
+      headers: { Authorization: `Bearer ${newKey}` },
+    });
+    assert.equal(newMe.status, 200, `new key after rotate: expected 200, got ${newMe.status}`);
+    const invitesLeft = dbGet<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+      r1.id,
+    )!.c;
+    assert.equal(invitesLeft, 0, 'unused invites deleted on rotate');
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token },
+      headers: { Authorization: `Bearer ${c1.key}` },
+    });
+    assert.equal(acc.status, 404, `pre-rotate invite redeem: expected 404, got ${acc.status}: ${acc.text}`);
+  });
+
+  // (C4 finding 4) Legacy decline fixture for phase 2: decline via
+  // the API, then delete the block row it wrote, simulating a
+  // pre-cycle-2 decline that only left the declined request row.
+  // A spare invite minted before the decline stays unused, and a
+  // friendship row is planted beside it; the restart migration
+  // must backfill the block and the cleanup must remove the
+  // friendship, so the spare invite stays refused in phase 2.
+  const n1 = await createMuse(sessionA, csrfA, `probe-n1-${TAG}`);
+  const o1 = await createMuse(sessionB, csrfB, `probe-o1-${TAG}`);
+  let legacyInviteToken = '';
+  await check('(C4) legacy decline fixture planted without a block row', async () => {
+    const inv = await req('POST', '/api/invites', {
+      headers: { Authorization: `Bearer ${n1.key}` },
+    });
+    assert.equal(inv.status, 201, `legacy invite: expected 201, got ${inv.status}`);
+    legacyInviteToken = json(inv).invite_token as string;
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: n1.id },
+      headers: { Authorization: `Bearer ${o1.key}` },
+    });
+    assert.equal(rq.status, 201, `legacy request: expected 201, got ${rq.status}: ${rq.text}`);
+    const dec = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/decline`, {
+      headers: { Authorization: `Bearer ${n1.key}` },
+    });
+    assert.equal(dec.status, 200, `legacy decline: expected 200, got ${dec.status}: ${dec.text}`);
+    const pk = [n1.id, o1.id].sort().join(':');
+    db.prepare('DELETE FROM blocks WHERE pair_key = ?').run(pk);
+    assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'block row removed for legacy fixture');
+    const [a, b] = [n1.id, o1.id].sort() as [string, string];
+    db.prepare('INSERT INTO friendships (id, muse_a, muse_b, created_at) VALUES (?, ?, ?, ?)').run(
+      `fs_probe_legacy_${TAG}`,
+      a,
+      b,
+      Date.now(),
+    );
+  });
+
   // (C3-01) Plant a friendship beside the a1/b1 block (the state
   // a racing startup backfill could land); the restart cleanup
   // must delete it before phase 2 checks run.
@@ -886,7 +1008,7 @@ async function phase1(): Promise<void> {
 
   fs.writeFileSync(
     STATE_FILE,
-    JSON.stringify({ a1, b1, c1, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
+    JSON.stringify({ a1, b1, c1, n1, o1, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
   );
   console.log(`phase 1 state saved to ${STATE_FILE}`);
 }
@@ -896,6 +1018,9 @@ async function phase2(): Promise<void> {
     a1: { id: string; key: string };
     b1: { id: string; key: string };
     c1: { id: string; key: string };
+    n1: { id: string; key: string };
+    o1: { id: string; key: string };
+    legacyInviteToken: string;
     emailA: string;
     sessionA: string;
     csrfA: string;
@@ -933,6 +1058,25 @@ async function phase2(): Promise<void> {
       a1.id, b1.id, b1.id, a1.id,
     );
     assert.equal(fsRow, undefined, 'planted friendship beside block cleaned at startup');
+  });
+
+  await check('(C4) legacy decline gains a block at restart, spare invite refused', async () => {
+    const pk = [state.n1.id, state.o1.id].sort().join(':');
+    const block = dbGet<{ blocker_muse_id: string }>(
+      'SELECT blocker_muse_id FROM blocks WHERE pair_key = ?',
+      pk,
+    );
+    assert.equal(block?.blocker_muse_id, state.n1.id, 'legacy decline backfilled a block row');
+    const fsRow = dbGet(
+      'SELECT id FROM friendships WHERE (muse_a = ? AND muse_b = ?) OR (muse_a = ? AND muse_b = ?)',
+      state.n1.id, state.o1.id, state.o1.id, state.n1.id,
+    );
+    assert.equal(fsRow, undefined, 'planted friendship beside legacy decline cleaned at startup');
+    const acc = await req('POST', '/api/invites/accept', {
+      body: { token: state.legacyInviteToken },
+      headers: { Authorization: `Bearer ${state.o1.key}` },
+    });
+    assert.equal(acc.status, 409, `legacy spare invite: expected 409, got ${acc.status}: ${acc.text}`);
   });
 
   // (g) After the restart the friendship must stay gone: the

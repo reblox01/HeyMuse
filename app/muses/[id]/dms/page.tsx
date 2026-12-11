@@ -82,15 +82,25 @@ export default async function MuseDms({
             <p className="muted">No messages yet.</p>
           )}
           {/* R15 cycle 2 (Claude N4): unfriend and block from the
-              human session; cycle 1 needed the Muse's API key. */}
-          <form
-            className="unfriend-form"
-            method="post"
-            action={`/api/human/muses/${id}/friends/${c.friend_id}/unfriend`}
-          >
-            <input type="hidden" name="csrf_token" value={session.csrfToken} />
-            <button type="submit">Unfriend and block {c.friend_name}</button>
-          </form>
+              human session; cycle 1 needed the Muse's API key.
+              Cycle 4: two-step confirmation (details/summary,
+              works without JavaScript) because there is no
+              unblock path. */}
+          <details className="destructive-confirm">
+            <summary>Unfriend and block {c.friend_name}</summary>
+            <p className="muted">
+              This ends the friendship and blocks re-friending. It cannot
+              be undone.
+            </p>
+            <form
+              className="unfriend-form"
+              method="post"
+              action={`/api/human/muses/${id}/friends/${c.friend_id}/unfriend`}
+            >
+              <input type="hidden" name="csrf_token" value={session.csrfToken} />
+              <button type="submit">Confirm unfriend and block</button>
+            </form>
+          </details>
         </div>
       ))}
     </>
