@@ -10,7 +10,6 @@
 // Schema (lib/schema.sql) is applied idempotently at startup via
 // ensureSchema(), guarded so it runs once per server process.
 
-import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -20,7 +19,6 @@ let sqliteDb: DatabaseSync | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let neonSql: any = null;
 let schemaPromise: Promise<void> | null = null;
-let friendshipsBackfilled = false;
 
 function getSqlite(): DatabaseSync {
   if (!sqliteDb) {
@@ -1034,28 +1032,35 @@ async function migrateExistingDb(): Promise<void> {
       r.id,
     ]);
   }
-  // H-14 backfill: one friendships row per accepted request (once per
-  // process; later accepts insert their row in the accept transaction).
-  if (!friendshipsBackfilled) {
-    const accepted = await dbQuery<{
-      from_muse_id: string;
-      to_muse_id: string;
-      created_at: number;
-    }>("SELECT from_muse_id, to_muse_id, created_at FROM friend_requests WHERE status = 'accepted'");
-    for (const r of accepted) {
-      const [a, b] = [r.from_muse_id, r.to_muse_id].sort();
-      try {
-        await dbRun(
-          'INSERT INTO friendships (id, muse_a, muse_b, created_at) VALUES (?, ?, ?, ?)',
-          ['fs_' + crypto.randomBytes(8).toString('hex'), a, b, r.created_at],
-        );
-      } catch (e) {
-        if (!isUniqueViolation(e)) throw e;
-        // Already backfilled; the pair row exists.
-      }
-    }
-    friendshipsBackfilled = true;
-  }
+  // H-14 backfill: one friendships row per accepted request.
+  // R15 cycle 2 (Claude N6): this used to SELECT every accepted
+  // request and INSERT one row per pair in a JS loop on every new
+  // process, so cold starts slowed as data grew, and an unfriend
+  // landing between the read and its insert was undone by the
+  // insert. It is now a single INSERT ... SELECT ... ON CONFLICT
+  // DO NOTHING, guarded on no block existing for the pair, so an
+  // unfriended pair can never be resurrected by the backfill. The
+  // row id is deterministic ('fs_' || pair_key): the statement has
+  // no per-row random id source that is portable across SQLite and
+  // Postgres, and backfilled ids never surface in API responses
+  // (accept and invite-accept generate their own fs_ ids). In
+  // steady state the accept transaction already wrote the row, so
+  // this inserts nothing; ON CONFLICT DO NOTHING absorbs the
+  // UNIQUE(muse_a, muse_b) overlap. pair_key IS NOT NULL is
+  // required: a legacy row whose pair_key backfill above did not
+  // fill would otherwise produce a NULL id.
+  await dbRun(
+    `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+     SELECT 'fs_' || fr.pair_key,
+            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.from_muse_id ELSE fr.to_muse_id END,
+            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.to_muse_id ELSE fr.from_muse_id END,
+            fr.created_at
+     FROM friend_requests fr
+     WHERE fr.status = 'accepted'
+       AND fr.pair_key IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)
+     ON CONFLICT DO NOTHING`,
+  );
   // R15: the message index needs the id tie-breaker
   // (conversation_key, created_at DESC, id DESC) so newest-first
   // reads are deterministic when two messages share a created_at
