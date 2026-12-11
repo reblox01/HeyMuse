@@ -108,7 +108,12 @@ async function check(name: string, fn: () => Promise<void> | void): Promise<void
   } catch (e) {
     failed++;
     console.log(`FAIL ${name}`);
-    console.log(`  ${(e as Error).message.split('\n')[0]}`);
+    // Full message, not just the first line: the boot check
+    // embeds the server log tail, and first-line-only printing
+    // defeated that (re-audit R15-C6-03).
+    for (const line of (e as Error).message.split('\n')) {
+      console.log(`  ${line}`);
+    }
   }
 }
 

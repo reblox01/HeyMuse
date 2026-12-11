@@ -68,12 +68,15 @@ jobs:
           done
           node .test-out/tests/human-auth-abort.test.js
           kill -TERM -$SERVER_PID 2>/dev/null || true
+          # R15-C6-01 (re-audit Low): curl failing also happens
+          # for a wedged-but-alive server, so check the process
+          # group itself, not just the port.
           for i in $(seq 1 15); do
-            if ! curl -sf --max-time 1 http://127.0.0.1:5102/api/human/csrf > /dev/null; then break; fi
+            if ! kill -0 -$SERVER_PID 2>/dev/null && ! curl -sf --max-time 1 http://127.0.0.1:5102/api/human/csrf > /dev/null; then break; fi
             sleep 1
           done
-          if curl -sf --max-time 1 http://127.0.0.1:5102/api/human/csrf > /dev/null; then
-            echo "abort-test server still answering on 5102 after group kill"
+          if kill -0 -$SERVER_PID 2>/dev/null || curl -sf --max-time 1 http://127.0.0.1:5102/api/human/csrf > /dev/null; then
+            echo "abort-test server still alive after group kill"
             exit 1
           fi
       - name: Legacy database migration fixture (needs the production build)
