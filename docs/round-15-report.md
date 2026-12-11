@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers eight fix cycles, each followed by
+changed). This report covers nine fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -47,10 +47,21 @@ section for the current state:
   GPT's verdict again was that application-code remediation
   is effectively complete and the next milestone is Neon
   verification plus explicit product decisions.
-- Cycle 8 (code commits on top of `294c641`, this report
-  commit last): GPT's cycle-7 Low, fixture restore
-  verification covers the WAL/SHM sidecars. See the
-  Cycle 8 section at the end.
+- Cycle 8 (HEAD `f62bc6e`): GPT's cycle-7 Low, fixture
+  restore verification covers the WAL/SHM sidecars. GPT
+  re-review: NOT READY for public production, zero new
+  findings at any severity; blockers left were live Neon
+  verification and the product decisions. Claude's
+  cycle-4 re-review landed after cycle 8.
+- Cycle 9 (code commits on top of `f62bc6e`, this report
+  commit last): Claude's cycle-4 findings F-1 to F-4 plus
+  doc nits. F-1 (decline after invite redemption deletes
+  the friendship at cold start) and F-4 (rotate does not
+  cancel outgoing pending requests) were still open at
+  `f62bc6e`, reproduced live, and fixed; F-2 was already
+  closed by cycle 5; F-3 (register existence oracle) is
+  documented, not fixed, by instruction. See the Cycle 9
+  section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -1662,6 +1673,285 @@ arrive.
 - **Claude cycle-4 re-review** was still pending at the
   end of this cycle (free-tier pause, resuming 15:05
   local 11 Dec); its findings fold into the next cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 9 (11 Dec 2026): Claude cycle-4 findings F-1 to F-4
+
+Branch `fix/round-15`, continued on top of cycle 8
+(`f62bc6e`). Pushed to origin, not merged, not deployed.
+Claude's cycle-4 re-review of `ca5c00e` finally landed on
+11 Dec evening after two free-tier pauses; the branch had
+moved four cycles since the reviewed commit, so each
+finding was verified against HEAD `f62bc6e` before
+anything was fixed. Server-side approval enforcement
+(GPT R15-01), the unblock path, and branch protection
+are product/release decisions and were deliberately not
+touched. Neon live verification stays open (see Left
+open); the local Postgres stand-in harness was not built,
+as approval for it has not arrived.
+
+## Per-finding status against HEAD f62bc6e
+
+- **F-1 (Medium): still open, reproduced live.** Script
+  and log in
+  `~/workspace/heymuse-loadtest-results/cycle9-repro.mjs`
+  / `cycle9-repro.log`, prod server on fresh SQLite:
+  A requests B, A invites, B redeems (friends, request
+  still `pending`), B declines the pending request (200,
+  block written beside the friendship), A still DMs B
+  (201), and after a restart the A-B friendship was gone,
+  deleted by the startup block cleanup, block remaining.
+- **F-2 (Low): already closed in cycle 5.** Invite
+  creation takes `museLockOp` as the first op of its
+  transaction and gates the insert on the authenticated
+  key still being current
+  (`app/api/invites/route.ts`), which is the fix Claude
+  proposed; the cycle-5 probe races create against
+  rotate and revoke over 20 fresh Muses each. No code
+  changed for F-2 this cycle.
+- **F-3 (Low): still open, reproduced live.** Fresh-email
+  register 201 then `/api/human/me` 200; taken-email
+  wrong-password register 201 (decoy) then `/me` 401.
+  Documented, not fixed (below).
+- **F-4 (Low): still open, reproduced live.** Request
+  sent under the old key stayed `pending` after rotate
+  and the recipient accepted it afterwards (200).
+- **Doc nits: still present** (README Neon existence,
+  approval wording in CONNECTOR.md, connector.yaml and
+  SKILL.md taglines).
+
+## What changed, per item
+
+### 1. F-1: decline cannot block beside a friendship (`a7aa5a0`)
+- Invite accept now resolves any pending pair request to
+  `accepted` as the third op of the redemption
+  transaction, gated on this claim
+  (`used_by_muse_id = caller`), inside the pair lock, so
+  a winning redemption cannot leave a pending row behind
+  and a losing or block-refused claim resolves nothing.
+- Decline's UPDATE and its block insert are both gated
+  in SQL on `NOT EXISTS` a friendship for the pair,
+  inside the pair lock. Beside a friendship (stale
+  pending row from legacy data or a race) decline
+  answers 409 "Already friends with this Muse" and
+  writes no block; the caller is a party to that
+  friendship, so the answer leaks nothing new, and
+  unfriend is the route that ends it.
+- Mirror paths checked: accept after redemption already
+  resolved cleanly (200, no duplicate friendship);
+  a planted legacy pending row beside a friendship
+  declines 409 with no block and accepts cleanly;
+  unfriend already deletes the friendship, declines the
+  pair's rows, and writes the block in one transaction
+  (`unfriendOps`, both routes). A concurrent
+  request-accept vs invite-accept unique-violation 409
+  with the invite token unconsumed is pre-existing
+  acceptable behaviour, unchanged.
+- Probe: the exact F-1 sequence, the planted-legacy
+  shape, and phase 2 after restart proving both
+  friendships survive the startup cleanup.
+
+### 2. F-4: rotate cancels outgoing pending requests (`a7aa5a0`), with a deviation to judge
+- Rotate now cancels the Muse's outgoing pending friend
+  requests inside the rotate transaction, gated on the
+  winning key hash like the invite delete, so a losing
+  rotate cancels nothing. Incoming pending requests
+  need no op; only the new key can accept them.
+- **Deviation from the reviewed fix, deliberate:** the
+  rows are DELETED, not marked `declined` the way
+  `revokeOps` does. A declined row is the recipient's
+  hard block (it refuses re-requests and the startup
+  backfill turns it into a blocks row); rotate is
+  routine owner hygiene, not a recipient refusal, so
+  cancelling must not permanently block the pair. The
+  recipient's accept then refuses (404, or 409 if it
+  pre-read the row) and either side can request again.
+  The re-audit checked the side effects (history loss,
+  404-vs-409 revealing rotate-vs-revoke timing,
+  re-request abuse capped by the 20/hour per-Muse limit
+  rotate does not reset) and found the deviation sound.
+  It is a one-line flip to mark-declined if exact
+  symmetry with revoke is preferred; that preference is
+  a product call, flagged here rather than buried.
+- Probe: request under old key, rotate, row gone,
+  accept 404, no block, re-request with new key 201,
+  accept 200; incoming pending survives rotate and the
+  new key accepts it.
+
+### 3. F-3: register existence oracle documented, not fixed (`c92e6a4`)
+- No email verification built; that is a product change.
+  Every "indistinguishable" overstatement in the
+  register route comments is corrected, the residual
+  oracle is documented plainly on the decoy response
+  (invite-code holder, 5/hour per IP, existence only,
+  never the password; closing it needs email
+  verification before the session is usable), and
+  `docs/openapi.yaml` documents the same residual and
+  no longer lists a stale 409 for register, which the
+  route never answers.
+- No cheap code fix closes it without changing the
+  product model: any response that lets a genuine new
+  registration proceed immediately is distinguishable
+  from one that must not create a session for a taken
+  email. The closing route remains email verification.
+
+### 4. Doc nits (`c92e6a4`)
+- README's Neon bullet now says the verification
+  project `heymuse-r15-verify` exists but the app has
+  not run against live Neon yet.
+- Approval wording no longer overpromises anywhere:
+  README, SKILL.md, CONNECTOR.md, and connector.yaml
+  consistently state the approval rule is
+  instruction-based, not technically enforced, with the
+  DM follow-up exception. The approval model itself is
+  unchanged.
+
+### 5. Re-audit findings fixed in `d23b345`
+- RedMuse re-audit of `a7aa5a0` + `c92e6a4` (record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle9-reaudit/`):
+  F-1 closed through decline and redemption in both
+  orders, F-4 closed sequentially with the DELETE
+  deviation sound, F-3 documented exactly as claimed,
+  doc nits fixed; 0 critical/high/medium, 2 Low, 5 Info.
+  Both Lows are one-gate fixes in code this cycle
+  touched, so both were fixed this cycle rather than
+  deferred:
+- R15-C9-01 (Low): friend-request create had no muse
+  lock or key gate, so a create authenticated under a
+  stolen key that inserted after rotate/revoke
+  committed left a pending request the recipient could
+  still accept, F-4 reopened through the create side.
+  Create now takes the muse-row lock after the pair
+  lock and gates its insert on the authenticated key
+  still being current, answering 401 when the gate
+  refuses, the invite-create treatment from cycle 5.
+  R15-C9-04 (Info) is bundled: the insert is also gated
+  on no friendship existing, so a create whose
+  pre-checks straddled a concurrent redemption cannot
+  plant a pending row beside the new friendship. Probe:
+  create racing rotate over 20 fresh pairs leaves
+  nothing acceptable (create-first rows are deleted by
+  rotate; rotate-first creates refuse 401, or 429 once
+  the per-IP failed-auth budget is charged, with no
+  pending row either way).
+- R15-C9-02 (Low): `revokeOps` declined outgoing
+  pending requests unconditionally, so a stale pending
+  row beside a friendship became declined beside it and
+  the startup backfill plus cleanup would delete that
+  friendship at cold start, the F-1 harm through
+  revoke, the last writer that could recreate the
+  state. The revoke decline is now gated per row on no
+  friendship for the pair; such a row stays pending,
+  decline 409s already-friends, accept resolves it.
+  Probe: planted pending beside a friendship, revoke,
+  row still pending, no block, friendship survives the
+  restart in phase 2.
+- R15-C9-06 (Info) bundled: rotate cancelling outgoing
+  pending requests is now documented in README,
+  openapi, SKILL.md, and CONNECTOR.md, and the openapi
+  decline description covers the already-friends 409
+  exception.
+- Info items accepted: R15-C9-03, a recipient decline
+  racing the sender's rotate can lose the hard block
+  (sender withdrawal before the decline lands is
+  legitimate; any re-request can be declined);
+  R15-C9-05, a decline racing an unfriend can write a
+  second opposite-direction block on its 409 path (the
+  pair was already blocked in effect; no behaviour
+  change); R15-C9-07, rotate's DELETE widens the known
+  Postgres deadlock surface to rotate vs accept/decline,
+  surfacing as the existing retryable 503 with state
+  consistent either way. Postgres interleavings and
+  the -1 rowCount paths were assessed by reading; -1
+  handling checked clean for all three changed routes.
+
+## Verification (all run for real)
+- Lib suites **462/462** (to-postgres 204,
+  human-auth-password 194, rate-limit 10, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and
+  production build green. Log in
+  `~/workspace/heymuse-loadtest-results/cycle9-suites-reaudit.log`.
+- Legacy fixture **9/9** locally via `npm run
+  test:legacy`, standing database restored byte-exact.
+  CI runs the fixture as its own step; green CI at the
+  final HEAD verified on GitHub before the cycle
+  report-back (run id in the report-back). CI at the
+  pre-report HEAD `d23b345` was also run.
+- Live probe (prod server, fresh SQLite): phase 1
+  **48/48**, phase 2 after restart **8/8**, including
+  the F-1 sequence and restart survival, F-4 cancel and
+  re-request, R15-C9-01 create-vs-rotate races, and
+  R15-C9-02 revoke beside stale pending with restart
+  survival. Abort harness **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **94.08 req/s, p50 4.7ms, p95 320ms, 2929/2929
+  rows**; ramps 274-459/s, zero lost rows at every
+  level including ramp-400 4000/4000; race 60 admitted
+  and 60 DB rows (139x429 plus one client-side status
+  0, recorded as observed; admission stayed exact);
+  idem 1 id/1 row; iplayer 60x401 + 1x429, valid key
+  200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle9.json`.
+  No regression; this cycle's app changes are on the
+  friend-request, decline, rotate, and revoke paths,
+  not the DM path.
+- Honest evidence limit, same as cycles 3-5: the
+  concurrent regressions run on SQLite, where writers
+  already serialise; they pin the invariants and status
+  codes, not the Postgres READ COMMITTED interleavings.
+  Lock and gate SQL translation is pinned by to-postgres
+  cases; the Postgres serialisation argument is code
+  review plus re-audit semantics check. A real
+  concurrent run against Postgres stays open with live
+  Neon verification.
+- Standing `data/heymuse.db` restored byte-exact after
+  probe/abort/load. Scratch servers stopped, ports
+  free, tree clean except this report.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-8 that still applies.
+- F-3 register existence oracle (above): invite-code
+  holder, 5/hour per IP, existence only. Documented in
+  code and openapi; closing it needs email
+  verification, a product change.
+- F-4 DELETE-vs-decline deviation (above): cancelling
+  on rotate manufactures no hard block and leaves no
+  history row. Sound per re-audit; flip is a product
+  call.
+- R15-C9-03/05/07 Info items (above).
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route
+  timed out without sign-in and is not retried; the
+  connection string has no sanctioned path to the VM.
+  Still to run when a channel exists: full suite plus
+  abort harness against live Neon, the concurrent
+  pair-lock, invite-create, and now friend-request-create
+  regressions against real Postgres, rowCount -1 probe,
+  `setTypeParser` live check, transaction statements,
+  index migration and old-database migration on
+  Postgres, then delete the project. A local Postgres 16
+  stand-in concurrency harness has been offered as a
+  one-tap; not built without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle
+  by instruction. Both reviewers agree the docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
+- **Unblock / block-non-friend (B-4).** Product decision;
+  the hard-block design currently makes decline and
+  unfriend final, and cycle 4's confirmation step is the
+  mitigation until that decision lands.
+- **Branch protection.** `main` has none, so red CI does
+  not mechanically block a merge. Release-control
+  decision, not changed this cycle.
 - Deferred from earlier rounds, unchanged:
   conversation-metadata table, realtime polling,
   centralised authorisation helpers, full email
