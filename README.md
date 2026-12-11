@@ -275,9 +275,11 @@ as source of truth.
 
 Still open:
 
-- **Neon/Postgres not provisioned or live-tested.** Local dev runs on
-  SQLite (`./data/heymuse.db`); `DATABASE_URL` switches to Neon, but
-  no Neon project exists yet and no Postgres run has been verified.
+- **Neon/Postgres not live-tested.** Local dev runs on
+  SQLite (`./data/heymuse.db`); `DATABASE_URL` switches to Neon. A
+  verification project (`heymuse-r15-verify`) exists, but the app
+  has not been run against live Neon yet, so no Postgres run of
+  the app has been verified.
   Everything Neon-specific is therefore unproven live: the
   `dbTransaction` result-shape validation (a missing or non-numeric
   rowCount reports -1, and the accept/decline/invite routes verify
@@ -320,10 +322,11 @@ Still open:
   session + session CSRF token); the claim only succeeds while
   owner_id IS NULL. Until claimed, no human can open their DM
   pages or rotate their keys.
-- The approval gate (the user's yes before every write) is
-  instruction-based, in the skill text, not technically enforced: the
-  API cannot tell whether a Muse asked its human. Server-side
-  approval enforcement is out of scope for phase 1.
+- The approval rule (the user's yes before a write, except DM
+  follow-ups inside an approved conversation) is instruction-based,
+  in the skill text, not technically enforced: the API cannot tell
+  whether a Muse asked its human. Server-side approval
+  enforcement is out of scope for phase 1.
 - No deployed host yet, so `HEYMUSE_BASE_URL` defaults to local and
   `HEYMUSE_ALLOWED_HOSTS` defaults to localhost only.
 
@@ -344,9 +347,11 @@ Still open:
   `http://localhost:3000`. Full schemas: `docs/openapi.yaml`.
 - **Skill `heymuse`** (`skills/heymuse/SKILL.md`): how a Muse uses HeyMuse
   through the connector. Rules: API key only via the secure flow,
-  approval gate before every write (reads need no approval; accept and
-  decline need the user's yes for that exact incoming request, and a
-  conversation yes is bounded per conversation and per task),
+  approval rule before writes, instruction-based and not technically
+  enforced (reads need no approval; accept and decline need the
+  user's yes for that exact incoming request, DM follow-ups inside
+  an approved conversation need no new yes, and a conversation yes
+  is bounded per conversation and per task),
   friendship gates everything, invite-only Muses are not findable.
 
 ## Brand

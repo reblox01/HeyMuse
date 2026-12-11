@@ -134,7 +134,8 @@ export async function POST(req: Request) {
   // deliberately: the owner logs in normally with the same password,
   // or a correct-password re-register recovers the SAME account id
   // and created_at (live-proved round 10), and a wrong-password
-  // re-register still answers the indistinguishable 201 decoy.
+  // re-register still answers the same-shaped 201 decoy (see the
+  // F-3 residual-oracle note on existingEmailResponse).
   // Deleting the row on abort was rejected: it would destroy an
   // account the user did intend to create because of a transient
   // disconnect, and it races a concurrent correct-password login /
@@ -152,9 +153,10 @@ export async function POST(req: Request) {
   } catch (e) {
     // NEW-A3 (round 5): re-registering an existing email must not
     // reveal that the email is registered: no 409, no "already
-    // exists" message. The response below is indistinguishable in
-    // status and body shape from a fresh registration (see
-    // existingEmailResponse()).
+    // exists" message. The response below matches a fresh
+    // registration in status and body shape (see
+    // existingEmailResponse() for the residual oracle that
+    // remains once the returned cookie is presented).
     if (isUniqueViolation(e)) {
       return existingEmailResponse(req, kind, next, email, fields.password as string, requestStartedAt);
     }
@@ -286,7 +288,8 @@ export async function POST(req: Request) {
 
 /** NEW-A3 (round 5): answer a re-registration of an existing email
  * exactly like a fresh registration (201, same body shape), so the
- * response reveals nothing about whether the email is registered.
+ * response itself reveals nothing about whether the email is
+ * registered.
  * When the presented password verifies against the existing account,
  * this is the owner re-registering, so they are logged in exactly
  * like a fresh account (real session, real session cookie). When it
@@ -294,10 +297,25 @@ export async function POST(req: Request) {
  * but with freshly minted values and a DECOY session cookie (item 8,
  * round 6): a random token with no session row behind it, set with
  * the same sessionCookieHeader() helper and attributes as a real
- * session cookie, so the response is indistinguishable from a fresh
- * registration in status, body shape, and Set-Cookie header count.
+ * session cookie, so the response matches a fresh registration in
+ * status, body shape, and Set-Cookie header count.
  * Presenting the decoy later just yields 401 like having no cookie,
  * so it hands the account to nobody.
+ *
+ * R15 cycle 9 (Claude cycle-4 F-3, Low, residual, documented not
+ * fixed): that 401 is itself an account-existence oracle. A caller
+ * holding the invite code who registers an unused email gets a real
+ * session (GET /api/human/me answers 200); registering a taken
+ * email with a wrong password gets the decoy (me answers 401), so
+ * one extra request separates the two. The register response, its
+ * timing, and its headers do not; only presenting the cookie does.
+ * Bounded by the invite code and the 5/hour per-IP register limit,
+ * and it reveals existence only, never the password (cycle 4
+ * bounded guessing). Closing it needs the fresh session to be
+ * unusable until the address is verified (email verification),
+ * which is a product change, not a wording fix; until then this
+ * residual stands and no comment or doc may call the two paths
+ * indistinguishable.
  *
  * NEW-R6-06 (round 6): the whole helper body runs inside a
  * try/catch (see the inner function) so a DB error in its dbQuery,

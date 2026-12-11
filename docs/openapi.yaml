@@ -928,7 +928,15 @@ paths:
         is created and its cookie set, so a fresh account is logged in
         immediately. JSON callers get 201 with the session CSRF token;
         form callers get a 303 redirect to `next` (default /). Rate
-        limit: 5 per hour per IP.
+        limit: 5 per hour per IP. Re-registering an existing email
+        answers the same-shaped 201 (a real session only when the
+        presented password verifies; otherwise a decoy cookie with
+        no session behind it), never a 409. Residual oracle, known
+        and accepted until email verification exists: presenting
+        the returned cookie to GET /api/human/me separates the two
+        (200 fresh, 401 decoy), so a caller holding the invite
+        code can test whether an email is registered, bounded by
+        the 5/hour per-IP register limit.
       security: []
       requestBody:
         required: true
@@ -982,12 +990,6 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '403':
           $ref: '#/components/responses/ForbiddenCsrf'
-        '409':
-          description: An account with this email already exists.
-          content:
-            application/json:
-              schema:
-                $ref: '#/components/schemas/Error'
   /api/human/login:
     post:
       tags: [Humans]
