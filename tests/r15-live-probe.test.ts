@@ -805,17 +805,20 @@ async function phase1(): Promise<void> {
     // The confirm submit must sit inside the details element,
     // after the summary: a one-click form beside it would pass
     // the string checks above but not this ordering.
-    for (const [label, text, action] of [
-      ['thread', thread.text, `/api/human/muses/${a1.id}/friends/${b1.id}/unfriend`],
-      ['profile', profile.text, `/api/human/muses/${a1.id}/key/revoke`],
+    for (const [label, text, confirm] of [
+      ['thread', thread.text, 'Confirm unfriend and block'],
+      ['profile', profile.text, 'Confirm revoke'],
     ] as const) {
       const detailsAt = text.indexOf('<details');
       const summaryAt = text.indexOf('<summary');
-      // Search after the summary: the RSC flight payload can
-      // repeat the action string earlier in the document.
-      const formAt = text.indexOf(`action="${action}"`, summaryAt);
-      assert.ok(detailsAt >= 0 && detailsAt < summaryAt && summaryAt < formAt,
-        `${label} confirm form is nested after summary inside details`);
+      const formAt = text.indexOf('<form', summaryAt);
+      const confirmAt = text.indexOf(confirm, summaryAt);
+      const closeAt = text.indexOf('</details>', confirmAt);
+      assert.ok(
+        detailsAt >= 0 && detailsAt < summaryAt && summaryAt < formAt &&
+          formAt < confirmAt && confirmAt < closeAt,
+        `${label} confirm form nested: details=${detailsAt} summary=${summaryAt} form=${formAt} confirm=${confirmAt} close=${closeAt}`,
+      );
     }
   });
   await check('(N4) human unfriend works, non-owner gets 404', async () => {
