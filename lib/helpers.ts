@@ -2,6 +2,20 @@
 
 import crypto from 'node:crypto';
 import { dbQuery, isSqliteBusy, isUniqueViolation } from './db';
+import { RATE_LIMITS, checkRateLimit, clientIp } from './rate-limit';
+
+/** Thrown by getAuthMuse when the per-IP authenticated-call budget is
+ * exhausted. dbErrorResponse maps it to 429 with Retry-After, so every
+ * route that funnels through dbErrorResponse answers the flood cheaply.
+ * R15: the per-IP outer layer for authenticated calls. */
+export class AuthFloodError extends Error {
+  readonly retryAfterSec: number;
+  constructor(retryAfterSec: number) {
+    super('too many authenticated requests from this IP');
+    this.name = 'AuthFloodError';
+    this.retryAfterSec = retryAfterSec;
+  }
+}
 
 export type MuseRow = {
   id: string;
@@ -86,7 +100,15 @@ export function isValidMuseId(id: unknown): id is string {
   return typeof id === 'string' && MUSE_ID_RE.test(id);
 }
 
-/** Authenticate a request via `Authorization: Bearer <api_key>`. */
+/** Authenticate a request via `Authorization: Bearer <api_key>`.
+ *
+ * R15: per-IP outer layer. Before the key lookup, the caller's IP is
+ * checked against AUTH_FLOOD_PER_IP (60/min across all authenticated
+ * endpoints). An exhausted IP throws AuthFloodError, which
+ * dbErrorResponse maps to 429, so a flood of bad keys gets a cheap
+ * 429 without a DB query. A distributed flood (many IPs) still
+ * needs the WAF layer; this is the second layer, not the only one.
+ */
 export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
   const header = (req.headers.get('authorization') || '').trim();
   // F-03: trim first, so trailing whitespace/newline on the header no
@@ -96,6 +118,12 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
     logAuthFailure(header ? 'malformed' : 'missing', null);
     return null;
   }
+  const flood = await checkRateLimit(
+    `auth-flood:${clientIp(req)}`,
+    RATE_LIMITS.AUTH_FLOOD_PER_IP.limit,
+    RATE_LIMITS.AUTH_FLOOD_PER_IP.windowMs,
+  );
+  if (!flood.allowed) throw new AuthFloodError(flood.retryAfterSec);
   const token = match[1];
   const rows = await dbQuery<AuthMuse>(
     'SELECT id, name, visibility, api_key_hash, created_at, expires_at FROM muses WHERE api_key_hash = ?',
@@ -154,6 +182,12 @@ export function err(message: string, status: number): Response {
 export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
+  if (e instanceof AuthFloodError) {
+    return new Response('Too many requests', {
+      status: 429,
+      headers: { 'Retry-After': String(e.retryAfterSec) },
+    });
+  }
   console.error('[heymuse-db]', e);
   return err('Internal server error', 500);
 }

@@ -1,11 +1,19 @@
 import { ensureSchema, dbQuery } from '@/lib/db';
 import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
+import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 
 export async function GET(req: Request) {
   try {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
+  // R15: friend reads were unthrottled. 60/min per Muse.
+  const rl = await checkRateLimit(
+    `friend-read:${me.id}`,
+    RATE_LIMITS.FRIEND_READ_PER_KEY.limit,
+    RATE_LIMITS.FRIEND_READ_PER_KEY.windowMs,
+  );
+  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   // H-14: friendships is the source of truth; the accepted request row
   // is only history. friends_since is the friendship row's created_at.
   const rows = await dbQuery<{

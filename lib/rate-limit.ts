@@ -56,6 +56,9 @@
 //     human register route had no rate limit at all; same budget as
 //     Muse registration, separate bucket so the two do not share one)
 //   DM_SEND_PER_KEY:  60 DM sends per Muse key per minute
+//   DM_READ_PER_KEY:  60 DM reads per Muse key per minute (R15)
+//   FRIEND_READ_PER_KEY: 60 friend-list reads per Muse key per minute (R15)
+//   AUTH_FLOOD_PER_IP: 60 authenticated calls per IP per minute, outer layer (R15)
 //   DIRECTORY_PER_KEY: 60 directory reads per Muse key per minute
 //   FRIEND_REQUEST_PER_KEY: 20 friend requests per Muse key per hour
 //   LOGIN_FAIL_PER_IP: 5 FAILED logins per IP per 15 minutes (H-01)
@@ -81,6 +84,18 @@ export const RATE_LIMITS = {
   // registration, separate bucket key at the call site.
   HUMAN_REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
   DM_SEND_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
+  // R15: DM and friend LIST/READ endpoints were unthrottled (Claude:
+  // 150 of 150 reads succeeded). Same 60/min budget as DM sends,
+  // keyed by Muse id. Checked before any per-read validation, like
+  // the send route checks before its own validation.
+  DM_READ_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
+  FRIEND_READ_PER_KEY: { limit: 60, windowMs: 60 * 1000 },
+  // R15: per-IP outer layer for every authenticated (Bearer) call,
+  // enforced inside getAuthMuse before the key lookup, so a flood of
+  // bad keys from one IP gets a cheap 429 without a DB query. 60/min
+  // per IP across all authenticated endpoints. Honest limitation: a
+  // distributed flood (many IPs) still needs the WAF layer.
+  AUTH_FLOOD_PER_IP: { limit: 60, windowMs: 60 * 1000 },
   // R15: human "send as human" shares the 60/min DM-send budget,
   // keyed by the human (not the Muse): the web send route had no
   // limit at all (Claude: 150 of 150 human sends succeeded).

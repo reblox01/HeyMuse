@@ -98,6 +98,15 @@ export async function GET(req: Request, { params }: Ctx) {
   await ensureSchema();
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
+  // R15: DM reads were unthrottled (Claude: 150 of 150 reads
+  // succeeded). 60/min per Muse, checked before any validation,
+  // like the send route checks before its own validation.
+  const rl = await checkRateLimit(
+    `dm-read:${me.id}`,
+    RATE_LIMITS.DM_READ_PER_KEY.limit,
+    RATE_LIMITS.DM_READ_PER_KEY.windowMs,
+  );
+  if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const { friendId } = await params;
   const gate = await loadFriendOrError(me.id, friendId);
   if (gate) return gate;
