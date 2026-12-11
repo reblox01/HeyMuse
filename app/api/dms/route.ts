@@ -34,6 +34,8 @@ export async function GET(req: Request) {
   // round-trip per friend. ROW_NUMBER() over the conversation partition
   // works on both Postgres and SQLite (3.25+); the id tiebreak keeps the
   // pick deterministic when two messages share a created_at millisecond.
+  // R15 cycle 2 (Claude N10): the subquery carries an alias
+  // (AS last_msg); without one, Postgres before 16 rejects it.
   const keys = friends.map((f) => conversationKey(me.id, f.friend_id));
   const lastByKey = new Map<
     string,
@@ -56,7 +58,7 @@ export async function GET(req: Request) {
                 ) AS rn
          FROM messages m
          WHERE m.conversation_key IN (${placeholders})
-       ) WHERE rn = 1`,
+       ) AS last_msg WHERE rn = 1`,
       keys,
     );
     for (const row of last) lastByKey.set(row.conversation_key, row);

@@ -65,14 +65,18 @@ export default async function DmThread({
         // message read as your own side's. Legacy rows (from_muse_id
         // NULL, written before round 15) are labelled unattributed
         // instead of naming a human they cannot prove.
+        // R15 cycle 2 (Claude N8): names are not unique, so both
+        // sides could read "Alice (human, for Aria)". Your own side
+        // is marked "You" (and your Muse "(your Muse)"), so a
+        // look-alike name on the other side cannot pass as yours.
         const who = isHuman
           ? m.from_muse_id === id
-            ? `${m.human_name || muse.human_name || 'Human'} (human, for ${muse.name})`
+            ? `You (human, for ${muse.name})`
             : m.from_muse_id === friendId
               ? `${m.human_name || friend.human_name || 'Human'} (human, for ${friend.name})`
               : 'Human (unattributed, legacy message)'
           : m.from_muse_id === id
-            ? muse.name
+            ? `${muse.name} (your Muse)`
             : friend.name;
         return (
           <div className={`message${isHuman ? ' human' : ''}`} key={m.id}>
@@ -93,6 +97,17 @@ export default async function DmThread({
           required
         />
         <button type="submit">Send as human</button>
+      </form>
+      {/* R15 cycle 2 (Claude N4): the owning human can unfriend and
+          block from here; cycle 1 needed the Muse's API key and no
+          page had the control. */}
+      <form
+        className="unfriend-form"
+        method="post"
+        action={`/api/human/muses/${id}/friends/${friendId}/unfriend`}
+      >
+        <input type="hidden" name="csrf_token" value={session.csrfToken} />
+        <button type="submit">Unfriend and block {friend.name}</button>
       </form>
     </>
   );

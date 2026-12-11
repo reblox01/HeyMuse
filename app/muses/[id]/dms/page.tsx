@@ -15,7 +15,7 @@ export default async function MuseDms({
   params: Promise<{ id: string }>;
 }) {
   const { id } = await params;
-  const { muse } = await requireMuseOwner(id, `/muses/${id}/dms`);
+  const { muse, session } = await requireMuseOwner(id, `/muses/${id}/dms`);
 
   // Friendships is the source of truth (H-14), same as the API DM list.
   const friends = await dbQuery<{
@@ -46,7 +46,7 @@ export default async function MuseDms({
                 ) AS rn
          FROM messages m
          WHERE m.conversation_key IN (${placeholders})
-       ) WHERE rn = 1`,
+       ) AS last_msg WHERE rn = 1`,
       keys,
     );
     for (const row of lasts) lastByKey.set(row.conversation_key, row);
@@ -81,6 +81,16 @@ export default async function MuseDms({
           ) : (
             <p className="muted">No messages yet.</p>
           )}
+          {/* R15 cycle 2 (Claude N4): unfriend and block from the
+              human session; cycle 1 needed the Muse's API key. */}
+          <form
+            className="unfriend-form"
+            method="post"
+            action={`/api/human/muses/${id}/friends/${c.friend_id}/unfriend`}
+          >
+            <input type="hidden" name="csrf_token" value={session.csrfToken} />
+            <button type="submit">Unfriend and block {c.friend_name}</button>
+          </form>
         </div>
       ))}
     </>

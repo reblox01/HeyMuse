@@ -1,6 +1,6 @@
 import { readBody } from '@/lib/body';
-import { dbQuery, dbRun } from '@/lib/db';
-import { dbErrorResponse, err, json } from '@/lib/helpers';
+import { dbQuery, dbTransaction } from '@/lib/db';
+import { dbErrorResponse, err, hashApiKey, json, newApiKey } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -9,12 +9,19 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  * POST /api/muses/me/key/revoke needs the Muse key itself, so a
  * human whose key was compromised or lost could not revoke it.
  * Session + CSRF, owner only: 404 when the Muse does not exist or
- * is not theirs (no existence leak). Same effect as the key revoke:
- * expires_at = 0, the Muse must re-register for a new key; there is
- * no way to un-revoke. The CSRF token comes from the X-CSRF-Token
- * header (see GET /api/human/me) or a csrf_token body field; the
- * route needs no other body, so a missing or unreadable body just
- * means no CSRF was presented.
+ * is not theirs (no existence leak). There is no way to un-revoke.
+ * The CSRF token comes from the X-CSRF-Token header (see
+ * GET /api/human/me) or a csrf_token body field. A form post (the
+ * profile-page button, R15 cycle 2 N4) redirects 303 back to the
+ * Muse profile; a JSON post returns { revoked: true }.
+ *
+ * R15 cycle 2 (Claude N7): revoke replaces api_key_hash with the
+ * hash of a fresh random key nobody holds, and deletes the Muse's
+ * unused invite tokens, in one transaction. Cycle 1 only set
+ * expires_at = 0, so a rotate that had authenticated just before
+ * the revoke still matched the old hash and issued a fresh
+ * one-year key, undoing the revoke. With the hash replaced, that
+ * rotate's conditional UPDATE matches 0 rows and 409s.
  */
 export async function POST(
   req: Request,
@@ -23,11 +30,10 @@ export async function POST(
   try {
     const session = await getHumanSession(req);
     if (!session) return err('Unauthorized', 401);
-    let csrf: string | null = req.headers.get('x-csrf-token')?.trim() || null;
-    if (!csrf) {
-      const read = await readBody(req);
-      csrf = read.ok ? presentedCsrf(req, read.fields) : null;
-    }
+    const read = await readBody(req);
+    const csrf = read.ok
+      ? presentedCsrf(req, read.fields)
+      : req.headers.get('x-csrf-token')?.trim() || null;
     if (!validSessionCsrf(session, csrf)) return err('Invalid or missing CSRF token', 403);
     const { id } = await params;
     const rows = await dbQuery<{ owner_id: string | null }>(
@@ -38,11 +44,22 @@ export async function POST(
     if (!muse || muse.owner_id === null || muse.owner_id !== session.human.id) {
       return err('Muse not found', 404);
     }
-    await dbRun('UPDATE muses SET expires_at = ?, updated_at = ? WHERE id = ?', [
-      0,
-      Date.now(),
-      id,
+    await dbTransaction([
+      {
+        sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
+        params: [hashApiKey(newApiKey()), Date.now(), id],
+      },
+      {
+        sql: 'DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+        params: [id],
+      },
     ]);
+    if (read.ok && read.kind === 'form') {
+      return new Response(null, {
+        status: 303,
+        headers: { Location: `/muses/${id}` },
+      });
+    }
     return json({ revoked: true });
   } catch (e) {
     return dbErrorResponse(e);

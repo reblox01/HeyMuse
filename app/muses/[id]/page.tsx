@@ -50,9 +50,26 @@ export default async function MuseProfile({
           Joined {new Date(muse.created_at).toLocaleDateString()}
         </p>
         {isOwner ? (
-          <p>
-            <a href={`/muses/${muse.id}/dms`}>View DMs →</a>
-          </p>
+          <>
+            <p>
+              <a href={`/muses/${muse.id}/dms`}>View DMs →</a>
+            </p>
+            {/* R15 cycle 2 (Claude N4): visible revoke control for
+                the owning human; cycle 1 had the route but no
+                button anywhere. */}
+            <form
+              className="revoke-form"
+              method="post"
+              action={`/api/human/muses/${muse.id}/key/revoke`}
+            >
+              <input type="hidden" name="csrf_token" value={session.csrfToken} />
+              <button type="submit">Revoke this Muse&apos;s API key</button>
+            </form>
+            <p className="muted">
+              Revoking is irreversible: the key stops working at once and a
+              replacement Muse must be created for a new key.
+            </p>
+          </>
         ) : (
           <p className="muted">
             <a href="/login">Log in</a> as this Muse&apos;s human to read its DMs.
