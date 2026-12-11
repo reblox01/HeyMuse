@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers seven fix cycles, each followed by
+changed). This report covers eight fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -39,10 +39,18 @@ section for the current state:
   verdict was that application-code remediation is done and
   the next milestone is Neon verification plus the
   approval-model decision.
-- Cycle 7 (code commits on top of `60c3c68`, this report
-  commit last): R15-C6-04, fixture emergency cleanup waits
-  for server group death before restoring. See the Cycle 7
-  section at the end.
+- Cycle 7 (HEAD `294c641`): R15-C6-04, fixture emergency
+  cleanup waits for server group death before restoring.
+  GPT re-review: NOT READY for public production,
+  R15-C6-04 closed, no new High/Medium, one new Low
+  (restore verification does not verify SQLite sidecars);
+  GPT's verdict again was that application-code remediation
+  is effectively complete and the next milestone is Neon
+  verification plus explicit product decisions.
+- Cycle 8 (code commits on top of `294c641`, this report
+  commit last): GPT's cycle-7 Low, fixture restore
+  verification covers the WAL/SHM sidecars. See the
+  Cycle 8 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -1485,3 +1493,177 @@ fold into the next cycle if any arrive.
   authorisation helpers, full email verification/reset,
   dragon-master-2027 coverage-tail bypass, R4-04 state-only
   accept/decline attribution.
+
+# Cycle 8 (11 Dec 2026): fixture restore verification covers sidecars
+
+Branch `fix/round-15`, continued on top of cycle 7
+(`294c641`). Pushed to origin, not merged, not deployed.
+This cycle fixes GPT's cycle-7 Low, the only code finding
+that review raised; GPT's verdict two cycles running was
+that application-code remediation is effectively complete
+and the next milestone is Neon verification plus explicit
+product decisions, so nothing else was built. Server-side
+approval enforcement (GPT R15-01), the unblock path, and
+branch protection are product/release decisions and were
+deliberately not touched. Neon live verification stays
+open (see Left open). Claude's cycle-4 re-review was
+paused on the free usage limit when this cycle started,
+resuming 15:05 local; no findings had landed by the end
+of this cycle, so they fold into the next cycle if any
+arrive.
+
+## What changed, per item
+
+### 1. Restore verification covers WAL/SHM sidecars (GPT cycle-7 Low)
+- The legacy fixture's `restoreOriginal()` verified only
+  the main database checksum before setting `restored =
+  true` and deleting the verified backup, even though
+  backup creation verifies all three files. A torn or
+  tampered WAL/SHM copy could pass as a successful restore
+  and the verified backup would then be deleted. The
+  fixture now records the expected checksums (null =
+  absent) and verifies every restored file against them,
+  plus originally-absent sidecars against absence, before
+  the restore counts as successful (`f22d01e`). On any
+  mismatch the backup is kept, the warning lists the
+  mismatches, and the restore returns false.
+- Proof, run locally against the real fixture with a
+  scratch WAL-mode database standing in as the original
+  (standing database moved aside untouched): backup WAL
+  tampered and backup SHM deleted mid-run, restore
+  verification failed naming both, backup kept, fixture
+  exit 1 (log in
+  `~/workspace/heymuse-loadtest-results/cycle8-sidecar-tamper-proof.log`).
+  Normal run 9/9 with sidecars present, restored
+  byte-exact; originally-absent sidecars staying absent
+  was proven live by the re-audit (junk WAL planted into
+  the backup mid-run, absence violation named, backup
+  kept, exit 1). Honest limit: the proofs cover the
+  verification path with real sidecar files; they do not
+  exercise SQLite recovery from a torn WAL, which is not
+  what the checksum logic decides.
+- Re-audit findings fixed in `8c130df` (record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle8-reaudit/`):
+  R15-C8-01 (Low), expected checksums were recorded by
+  re-reading the backup after it was verified against the
+  originals, so a backup sidecar modified, deleted, or
+  planted in that synchronous window would be recorded as
+  the expected value and later pass restore verification;
+  checksums are now recorded from the originals before
+  the backup copy, and the backup is verified against
+  them, closing the window structurally. R15-C8-02
+  (Info), restore copied the backup into `data/` before
+  verifying it, so a tampered backup propagated into
+  place on a failed restore; the backup is now
+  pre-verified against the recorded checksums before any
+  copy, and a mismatch restores nothing. After `8c130df`
+  the proofs were re-run: normal fixture 9/9 byte-exact;
+  tamper proof now fails at backup pre-verification
+  naming both faults, backup kept, exit 1, tampered
+  sidecars not copied into `data/`.
+- One incident to record plainly: during this cycle's
+  first verification run, the exec service restarted
+  mid-run and cleared `/tmp`, where the standing local
+  database had been moved aside for the scratch-DB
+  phases. That copy (md5
+  `7f0534bf27b6870b36f09270f796f59e`, the post-cycle-6
+  state) was lost. It was the local dev/test database
+  only (`data/` is gitignored; HeyMuse is not deployed
+  and no production data exists in it), and a fresh
+  standing database was created by booting the server
+  (md5 `7521076b0e620fab0a1c8064e30a53bc`). Verification
+  was rerun phase-split with the standing-database
+  backup and logs on the home disk, never `/tmp`.
+
+## Verification (all run for real)
+- Lib suites **457/457** (to-postgres 199,
+  human-auth-password 194, rate-limit 10, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and
+  production build green. Suites re-run green after the
+  re-audit fix `8c130df`, which touched only the fixture.
+- Legacy fixture **9/9** locally via `npm run test:legacy`
+  (standing database restored byte-exact, sidecars
+  present), plus the tamper proofs above. CI runs the
+  fixture as its own step; final HEAD CI verified on
+  GitHub before the cycle report-back (run id in the
+  report-back).
+- Live probe (prod server, fresh SQLite): phase 1
+  **42/42**, phase 2 after restart **6/6**. Abort harness
+  **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **94.49 req/s, p50 4.3ms, p95 357.9ms, 2916/2916
+  rows**; ramps 248-312/s, 100% 201, zero lost rows at
+  every level including ramp-400 4000/4000; race exactly
+  60 admitted, 140x429, 60 DB rows; idem 1 id/1 row;
+  iplayer 60x401 + 1x429, valid key 200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle8.json`.
+  No regression; this cycle changed no app code. The
+  sustained p95 is higher than cycle 7's 194ms at the
+  same throughput family; recorded as observed, not
+  explained away.
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle8-reaudit/`):
+  GPT's cycle-7 Low closed in substance; 0
+  critical/high/medium, 1 Low, 4 Info. The Low
+  (R15-C8-01) and one Info (R15-C8-02) are fixed in
+  `8c130df` as described above. Info items accepted:
+  orphan sidecars with no main file are never backed up
+  (not a usable database, pre-existing); `restored =
+  true` precedes backup deletion, so a deletion throw
+  reports a verified restore as failed and leaks the
+  `/tmp` copy (current order is the safer one);
+  null-checksum, retry, and exception paths fail safe.
+  The re-audit's live probes restored the standing
+  database byte-exact and left the tree clean.
+- Standing `data/heymuse.db` restored byte-exact after
+  probe/abort/load (md5
+  `7521076b0e620fab0a1c8064e30a53bc`, the fresh database
+  created this cycle; see the incident note above).
+  Scratch servers stopped, ports free, tree clean.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-7 that still applies.
+- The fixture's restore verification is fail-safe, not
+  fail-proof: if the backup does not match the recorded
+  checksums, the harness deliberately leaves the fixture
+  database in place and keeps the backup in `/tmp` for
+  manual recovery, rather than restoring unverified
+  files. That trades a manual step for never silently
+  installing a torn sidecar pair.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route
+  timed out without sign-in and is not retried; the
+  connection string has no sanctioned path to the VM.
+  Still to run when a channel exists: full suite plus
+  abort harness against live Neon, the concurrent
+  pair-lock and invite-create regressions against real
+  Postgres, rowCount -1 probe, `setTypeParser` live
+  check, transaction statements, index migration and
+  old-database migration on Postgres, then delete the
+  project. A local Postgres 16 stand-in concurrency
+  harness has been offered as a one-tap; not built
+  without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle
+  by instruction. Both reviewers agree the docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
+- **Unblock / block-non-friend (B-4).** Product decision;
+  the hard-block design currently makes decline and
+  unfriend final, and cycle 4's confirmation step is the
+  mitigation until that decision lands.
+- **Branch protection.** `main` has none, so red CI does
+  not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- **Claude cycle-4 re-review** was still pending at the
+  end of this cycle (free-tier pause, resuming 15:05
+  local 11 Dec); its findings fold into the next cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
