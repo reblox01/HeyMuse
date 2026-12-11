@@ -1005,6 +1005,14 @@ async function addColumnIfMissing(
  * For full constraint coverage, recreate the database (delete
  * data/heymuse.db); see README "Known gaps".
  */
+export const LEGACY_DECLINE_BLOCK_BACKFILL_SQL = `INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at)
+     SELECT 'blk_legacy_' || fr.id, fr.to_muse_id, fr.from_muse_id, fr.pair_key, fr.created_at
+     FROM friend_requests fr
+     WHERE fr.status = 'declined'
+       AND fr.pair_key IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)
+     ON CONFLICT DO NOTHING`;
+
 export const BACKFILL_BLOCK_CLEANUP_SQL = `DELETE FROM friendships
      WHERE EXISTS (SELECT 1 FROM blocks b
                    WHERE b.pair_key = CASE WHEN friendships.muse_a < friendships.muse_b
@@ -1038,6 +1046,21 @@ async function migrateExistingDb(): Promise<void> {
       r.id,
     ]);
   }
+  // R15 cycle 4 (Claude cycle-2 finding 4): declines recorded
+  // before cycle 2 have no blocks row, because decline only wrote
+  // the declined friend_requests row then. A spare invite could
+  // still get past such a decline (invite accept checks blocks,
+  // and there was none). Backfill one block per declined pair
+  // before the friendship backfill below: the recipient who
+  // declined is the blocker, the requester is blocked. Direction
+  // does not affect enforcement (checks match pair_key alone), so
+  // legacy unfriend-declined rows are covered too. NOT EXISTS on
+  // pair_key makes reruns no-ops and never adds a second direction
+  // beside an existing block. If a spare invite already redeemed
+  // beside a legacy decline, the block cleanup after the
+  // friendship backfill removes that friendship: blocked means
+  // not friends.
+  await dbRun(LEGACY_DECLINE_BLOCK_BACKFILL_SQL);
   // H-14 backfill: one friendships row per accepted request.
   // R15 cycle 2 (Claude N6): this used to SELECT every accepted
   // request and INSERT one row per pair in a JS loop on every new
