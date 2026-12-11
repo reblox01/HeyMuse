@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers five fix cycles, each followed by
+changed). This report covers six fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -25,10 +25,16 @@ section for the current state:
   READY for public production, register oracle closed, one new
   Low (invite creation racing rotation/revocation); Claude's
   cycle-4 re-review still running when cycle 5 started.
-- Cycle 5 (code commits on top of `ca5c00e`, this report
-  commit last): GPT's cycle-4 Low plus a genuine phase-1
-  database fixture, which found and fixed a migration-order
-  bug. See the Cycle 5 section at the end.
+- Cycle 5 (HEAD `7f6260e`): GPT's cycle-4 Low plus a genuine
+  phase-1 database fixture, which found and fixed a
+  migration-order bug. GPT re-review: NOT READY for public
+  production, invite race and fixture criticism closed, one
+  new Low (R15-C5-04, fixture not in CI); blockers left were
+  live Neon verification and the approval-model decision.
+- Cycle 6 (code commits on top of `7f6260e`, this report
+  commit last): R15-C5-04, the legacy fixture wired into CI,
+  which exposed a stray-server race in the abort step. See
+  the Cycle 6 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -1162,6 +1168,151 @@ any arrive.
   hard-block design currently makes decline and unfriend
   final, and cycle 4's confirmation step is the mitigation
   until that decision lands.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling, centralised
+  authorisation helpers, full email verification/reset,
+  dragon-master-2027 coverage-tail bypass, R4-04 state-only
+  accept/decline attribution.
+
+# Cycle 6 (11 Dec 2026): legacy fixture in CI
+
+Branch `fix/round-15`, continued on top of cycle 5 (`7f6260e`).
+Pushed to origin, not merged, not deployed. This cycle fixes
+GPT's cycle-5 Low R15-C5-04: the legacy migration fixture
+passed 9/9 manually but ran in no automated gate. GPT R15-01
+(server-side approval enforcement) and the unblock path are
+product-model decisions and were deliberately not built. Neon
+live verification stays open (see Left open). Claude's cycle-4
+re-review was paused on the free usage limit when this cycle
+started, resuming 15:05 local; no findings had landed by the
+end of this cycle, so they fold into the next cycle if any
+arrive.
+
+## What changed, per item
+
+### 1. Legacy fixture wired into CI (GPT Low R15-C5-04)
+- `test:legacy` script in `package.json` (compile the tests,
+  run `.test-out/tests/legacy-db-fixture.test.js`), so the
+  documented local path is the one CI runs, and a dedicated
+  CI step, "Legacy database migration fixture (needs the
+  production build)", after the abort test, running
+  `npm run test:legacy` (`f9c892a`). The harness needed no
+  headless changes: it already spawns its own server on a
+  scratch port, strips DATABASE_URL, sets the SQLite override
+  itself, and handles both the existing-database case
+  (md5-verified backup, byte-exact restore) and the
+  no-original case. In CI the "original" is the abort step's
+  scratch database, so the backup/restore path runs there
+  too. `npm test` stays lib-level only, since the fixture
+  needs a production build.
+- The first CI run of the new step failed (run
+  `48766359114`): the fixture server never became ready. Root
+  cause was in the step before it: the abort step's trap
+  killed npm only, leaving next-server alive holding
+  `data/heymuse.db`; the fixture's database swap raced that
+  stray server and its own server died at startup.
+  Reproduced locally with the identical log tail (kill npm,
+  next-server still answering on 5102, fixture FAILs the boot
+  check; the failure is a lock race at swap time, so a rerun
+  with the stray still up can also pass, which is why the
+  stray has to go rather than be tolerated). Fix (`015be39`):
+  the abort server starts under `setsid`, the step
+  group-kills it and waits for port 5102 to stop answering,
+  failing the step if it does not. The fixture's failure log
+  tail was widened from 400 to 4000 chars in the same commit.
+- Re-audit Lows fixed in `850d09d`: R15-C6-01, the wait loop
+  checked only the port with `curl -sf`, which also fails
+  for a wedged-but-alive server holding the database; it now
+  also checks the process group with `kill -0` and fails if
+  either survives. R15-C6-03, the fixture's `check()` printed
+  only the first line of the assertion message, defeating
+  the widened log tail; it now prints the full message.
+- Proof it gates, both directions: run `48766359114` went
+  red in the fixture step; run `48766791249` at `015be39` is
+  green with the step logging `legacy fixture: 9 passed, 0
+  failed` and the byte-exact restore of the abort step's
+  scratch database. Final HEAD CI verified on GitHub before
+  the cycle report-back (run id in the report-back).
+
+## Verification (all run for real)
+- Lib suites **457/457** (to-postgres 199,
+  human-auth-password 194, rate-limit 10, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and production
+  build green.
+- Legacy fixture **9/9** locally via `npm run test:legacy`
+  (original database restored byte-exact in the harness's
+  own runs) and **9/9 in CI** as above.
+- Live probe (prod server, fresh SQLite): phase 1 **42/42**,
+  phase 2 after restart **6/6**. Abort harness **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **95.93 req/s, p50 3.8ms, p95 141.2ms, 2974/2974 rows**;
+  ramps 313-443/s, 100% 201, zero lost rows at every level
+  including ramp-400 4000/4000; race exactly 60x201/140x429
+  and 60 DB rows; idem 1 id/1 row; iplayer 60x401 + 1x429,
+  valid key 200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle6.json`.
+  No regression; this cycle changed no app code.
+- RedMuse re-audit (changed code only, record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle6-reaudit/`):
+  R15-C5-04 closed; 0 critical/high/medium, 2 Low, 3 Info.
+  Every fixture failure mode exits nonzero (assertion fail,
+  server never ready, restore failure on all three paths,
+  setup refusal, tsc failure), no vacuous pass, group-kill
+  correct under Actions bash. The 2 Lows (R15-C6-01,
+  R15-C6-03) are fixed in `850d09d` as described above. Info
+  items accepted: no SIGKILL escalation (a survivor fails
+  the step closed and dies with the runner), main has no
+  branch protection so red CI does not mechanically block
+  merge (pre-existing, applies to every step), test:legacy
+  recompiles the tests (harmless, keeps local and CI
+  commands identical).
+- Original `data/heymuse.db`: the fixture restored it
+  byte-exact in its own runs (md5
+  `ab1e770b7127a83ba5dba2310460db5b`); a local lib-suite run
+  then rewrote the file (md5 `7f0534bf27b6870b36f09270f796f59e`)
+  before the scratch-verification backup was taken, and the
+  database was restored to that backup byte-exact after
+  probe/abort/load. Scratch servers stopped, ports free,
+  tree clean.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-5 that still applies.
+- The fixture in CI proves old-shape migration on SQLite on
+  every push to main/fix branches and every PR. A genuinely
+  old Neon database migration remains unverified live, with
+  live Neon verification.
+- CI gating is only as strong as branch protection, which
+  main does not have; a red run is visible but does not
+  mechanically block a merge. Pre-existing, not changed
+  this cycle.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route timed
+  out without sign-in and is not retried; the connection
+  string has no sanctioned path to the VM. Still to run when
+  a channel exists: full suite plus abort harness against
+  live Neon, the concurrent pair-lock and invite-create
+  regressions against real Postgres, rowCount -1 probe,
+  `setTypeParser` live check, transaction statements, index
+  migration and old-database migration on Postgres, then
+  delete the project. A local Postgres 16 stand-in
+  concurrency harness has been offered as a one-tap; not
+  built without approval.
+- **Server-side approval enforcement (GPT R15-01).**
+  Product-model decision pending; not built this cycle by
+  instruction. Both reviewers agree the docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
+- **Unblock / block-non-friend (B-4).** Product decision; the
+  hard-block design currently makes decline and unfriend
+  final, and cycle 4's confirmation step is the mitigation
+  until that decision lands.
+- **Claude cycle-4 re-review** was still pending at the end
+  of this cycle (free-tier pause, resuming 15:05 local
+  11 Dec); its findings fold into the next cycle.
 - Deferred from earlier rounds, unchanged:
   conversation-metadata table, realtime polling, centralised
   authorisation helpers, full email verification/reset,
