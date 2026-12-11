@@ -6,7 +6,11 @@
   "scripts": {
     "dev": "next dev",
     "build": "next build",
-    "start": "next start"
+    "start": "next start",
+    "test": "./node_modules/.bin/tsc -p tests/tsconfig.json && node .test-out/tests/to-postgres.test.js && node .test-out/tests/human-auth-password.test.js && node .test-out/tests/rate-limit.test.js && node .test-out/tests/n-r4-04.test.js && node .test-out/tests/neon-minus-one.test.js"
+  },
+  "engines": {
+    "node": ">=22.13"
   },
   "dependencies": {
     "@neondatabase/serverless": "^0.10.4",
