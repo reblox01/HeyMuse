@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers thirteen fix cycles, each followed by
+changed). This report covers fourteen fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -108,7 +108,24 @@ section for the current state:
   on the authenticated key in SQL; duplicate invite
   redemption can no longer recreate a friendship beside
   a block; the SQL gates are executed directly in tests.
-  See the Cycle 13 section at the end.
+  See the Cycle 13 section below. Claude cycle-13
+  re-review: not ready to open to users, sole blocker
+  real Neon unverified, no code change required before
+  a first deploy on a fresh database; C13-1 to C13-3
+  plus the NF-4 test gap. GPT cycle-13 re-review: not
+  ready for public production, ready for authorised
+  private staging verification, no new
+  Critical/High/Medium.
+- Cycle 14 (code commit `32558ac` on top of `ec1f2c7`,
+  this report commit last): Claude's cycle-13 findings
+  C13-1 to C13-3 plus the NF-4 test gap. The backfill
+  advisory-lock wait gets 15s with a 500ms reset after
+  the lock; every previously uncaught gate is exported
+  and executed directly in tests and the live probe runs
+  in CI; revoke verifies an unknown row count against
+  its replacement hash; an invite claim beside an
+  existing friendship answers 409 with the token
+  unconsumed. See the Cycle 14 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -3117,6 +3134,264 @@ harness was not built, as approval has not arrived.
   propagation); that needs an explicit go and was not
   done this cycle. The local Postgres 16 stand-in
   harness remains offered, not built without approval.
+- **Server-side approval enforcement.** Product-model
+  decision pending; not built this cycle by instruction.
+  Docs do not overpromise, so it can be an accepted
+  phase-1 risk if decided explicitly.
+- **Unblock / block-non-friend (B-4).** Product
+  decision; decline and unfriend remain final hard
+  blocks.
+- **Branch protection.** `main` has none, so red CI
+  does not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 14 (12 Dec 2026): Claude cycle-13 findings C13-1 to C13-3, NF-4 test gap
+
+Branch `fix/round-15`, continued on top of cycle 13
+(`ec1f2c7`), code commit `32558ac`. Pushed to origin, not
+merged, not deployed. Claude's cycle-13 final verdict:
+not ready to open to users, sole blocker real Neon
+unverified, no code change required before a first deploy
+on a fresh database; it would fix C13-1 and the NF-4 test
+gap before public launch. GPT's cycle-13 re-review: not
+ready for public production, ready for authorised private
+staging verification, no new Critical/High/Medium, its
+remaining lows accepted residuals or product decisions.
+Approval enforcement, unblock, and branch protection
+untouched. Neon live verification stays open; the local
+Postgres stand-in harness was not built, as approval has
+not arrived.
+
+## Per-finding status against HEAD ec1f2c7
+
+- **C13-1 Low at launch, Medium as data grows, concurrent
+  ordinary cold starts exit once the backfill slows: held
+  by reading; reproduced by Claude on Postgres 16.** The
+  500ms `lock_timeout` also bounded waiting for the
+  backfill advisory lock, and every start runs that pass,
+  so simultaneous starts queued and gave up after the
+  bounded retries (Claude seeded roughly 0.9s per start:
+  33 of 48 starts failed at 16 concurrent; its candidate
+  fix failed 0 of 48).
+- **NF-4 test gap, partly closed: held.** Mutation checks
+  did not catch removal of the PATCH key gate, claim key
+  gate, human DM friendship gate, revoke hash gate, or
+  the DM sender muse-row lock, and CI did not run the
+  live probe.
+- **C13-2 Low, revoke false success on an unknown row
+  count: held by reading, simulation only.** Refusal was
+  `changes === 0` only, so a forced `changes -1` after a
+  rotate had replaced the key reported `{revoked: true}`
+  while the fresh key stayed live.
+- **C13-3 Informational, invite consumed on an existing
+  friendship: held by reading.** A friend request
+  accepted while a redemption was parked after its
+  already-friends pre-check let the claim consume the
+  token, contrary to the route header.
+
+## What changed, per item
+
+### 1. Backfill advisory-lock wait (C13-1)
+- Claude's candidate shape, implemented as proven in its
+  probes: the backfill transaction sets
+  `SET LOCAL lock_timeout = '15s'`
+  (`STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL`) before
+  taking the advisory lock, then resets to 500ms
+  immediately after, before any row-locking backfill
+  statement. Waiting for that lock holds no other lock,
+  so queueing there cannot form the deadlock cycle NF-1
+  addressed; the reset preserves NF-1 behaviour where it
+  matters. The DDL transaction is unchanged at 500ms for
+  every wait, advisory lock included, so a migrating
+  start still fails over instead of queueing ACCESS
+  EXCLUSIVE locks ahead of live traffic.
+- Deadline interaction, explicit in code, README, and
+  `instrumentation.ts`: the 15s wait plus the start's own
+  backfill must fit inside `HEYMUSE_STARTUP_TIMEOUT_MS`
+  (default 30s), and a timed-out wait or a post-queue
+  500ms abort re-queues through the bounded retry,
+  crossing the deadline even when one queue-plus-pass
+  fitted. The default stands (Claude's slowest fixed
+  start was about 14s at 16 concurrent); past it the
+  process exits 1 before serving and the platform restart
+  retries, so operators with a large database or many
+  simultaneous starts raise the deadline well above
+  queue-plus-pass. The deadline remains a hung-database
+  guard, not a backfill budget.
+- Re-audit M-1, documented not coded: the wait runs
+  inside one Neon HTTP `transaction()` request holding a
+  pooled connection, so any driver, proxy, or
+  `statement_timeout` cap below 15s plus one pass would
+  cut it off, possibly with an error the bounded retry
+  does not engage on. The staging Neon checks must read
+  `statement_timeout` beside `deadlock_timeout` and run
+  16+ concurrent cold starts against a slow-backfill
+  database. Local proof is op order and timeout values
+  only; SQLite has no advisory-lock path, so the actual
+  queueing behaviour stays Postgres-only and unproven
+  here.
+
+### 2. Gate tests completed; live probe in CI (NF-4)
+- The gated statements and transaction builders moved to
+  `lib/helpers.ts` and the routes call them, so tests
+  execute the exact production SQL:
+  `profilePatchUpdateSql`, `CLAIM_MUSE_SQL`,
+  `HUMAN_DM_SEND_SQL` with `buildHumanDmSendOps`,
+  `buildDmSendOps` over the `DM_SEND_*_SQL` statements,
+  `INVITE_CLAIM_SQL` with `buildInviteClaimOp`, and the
+  existing `revokeOps`.
+- `tests/to-postgres.test.ts` executes each gate directly
+  against in-memory SQLite in the post-auth states:
+  PATCH and claim stale hash write 0 rows (claim also
+  already-owned 0), human DM friendship gone 0 and
+  present 1, revoke stale hash writes no hash, invite,
+  or request rows while the current hash revokes and
+  cleans up, human-session revoke unconditional, invite
+  claim stale hash, existing friendship, and block each
+  0 with the token unused and the legitimate claim 1.
+  Builder checks assert the sender muse-row lock is first
+  and the full parameter arrays in statement order, so a
+  parameter swap fails too (re-audit L-2). Translation
+  cases use the exported constants, not copies.
+- The re-audit mutation-tested in a scratch copy:
+  removing the PATCH, claim hash, claim owner, human DM,
+  invite claim friendship/hash/block, or revoke hash
+  gate, the DM or human DM sender lock, reverting the
+  revoke landed decision, reverting the backfill wait to
+  500ms, or removing the 500ms reset each fail the
+  suite. Every NF-4 gate removal now fails a test.
+- CI wiring judged sound and not excessive, so the live
+  probe now runs in CI: it reuses the production build
+  and the abort step's scratch-server shape (fresh
+  SQLite database, phase 1, group-kill with dead-port
+  check, restart on the same database, phase 2), with a
+  step timeout, `DATABASE_URL` stripped, own-process
+  readiness, and the server log tailed on failure
+  (re-audit L-3). Both phases together ran under a
+  minute locally. It pins route wiring and statuses; the
+  direct gate execution remains the gate proof, and the
+  stalled-body shapes still cannot isolate the SQL gates
+  (re-audit L-4, labelled in the probe header).
+
+### 3. Revoke unknown row count (C13-2)
+- `revokeMuseKey` generates one replacement hash per
+  operation and reuses it across rounds (`revokeOps`
+  takes it as an optional argument). When the first gated
+  round does not report `changes === 1`, the stored hash
+  is re-read and `revokeReplacementLanded` decides: the
+  revoke landed only if the row carries this operation's
+  replacement. A rotated hash refuses with 401 and the
+  child ops, gated on the replacement, delete and decline
+  nothing. The same check covers a round that committed
+  but whose result was lost: the next round matches 0
+  rows, yet the stored replacement proves landing and
+  cleanup proceeds. Human-session revoke stays
+  unconditional; a concurrent rotate cannot prevent its
+  update landing.
+- Tests pin the decision (`1` lands; `-1` or `0` land
+  only beside the replacement) and execute the gated
+  revoke transaction stale and current.
+
+### 4. Invite claim beside an existing friendship (C13-3)
+- `INVITE_CLAIM_SQL` adds `NOT EXISTS` a friendship for
+  the pair; the pair and muse locks the route takes first
+  serialise it against request accept. A refused claim
+  answers 409 already-friends (after the stale-key 401
+  and block 409, before the spent-token 410) with the
+  token unconsumed, so a different Muse can still redeem
+  it. The cycle-13 claim gates are undisturbed.
+- Live probe case: redemption stalled while the pair's
+  friend request is accepted answers 409, the token stays
+  unused in SQLite, and a third Muse redeems it for 201.
+  Status pinning here; the claim gate is executed
+  directly in the lib suite. A legacy-claim end-to-end
+  case was added beside it (re-audit L-2).
+
+## Verification (final code, 32558ac)
+- Lib suites 531/531 (to-postgres 272, human-auth-password
+  194, rate-limit 11, n-r4-04 8, neon-minus-one 6,
+  safe-next 40), typecheck and production build green.
+- Legacy fixture 9/9 locally and in CI; CI green run
+  49030027469 at `32558ac`, including the new live-probe
+  step (phase 1, restart, phase 2).
+- Live probe phase 1 58/58, phase 2 after restart 10/10;
+  abort harness 11/11; startup guards re-proven (proxy
+  declaration refusal, legacy `=1` refusal, explicit
+  `none` serves, hung-database deadline exit).
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle14.json`:
+  sustained 96.08 req/s, p50 4.0ms, p95 121.6ms,
+  2979/2979 rows; ramps rows equal 201s at every level
+  including ramp-400 4000/4000; race exactly 60
+  admitted/60 rows; idem 1/1; iplayer 60x401 + 1x429,
+  valid key 200.
+- RedMuse re-audit of the changed code (verification
+  only, record at
+  `~/workspace/heymuse-loadtest-results/cycle14-reaudit-summary.md`):
+  0 Critical, 0 High, 1 Medium, 4 Low, 5 Info. M-1 (15s
+  wait inside one Neon HTTP transaction; timeout caps
+  unproven) documented into the staging checks; L-1
+  (deadline guidance omits the retry multiplier) fixed
+  in code and README; L-2 (builder params, claim route
+  coverage) fixed with full parameter assertions, the
+  invite-claim op builder, and the legacy-claim probe
+  case; L-3 (CI probe hardening) fixed; L-4 (probe case
+  does not isolate the claim gate) accepted and labelled.
+  All verification above was rerun on the final code
+  after these fixes.
+
+## Accepted risks
+- C13-1 residual: ordinary starts queue up to 15s per
+  attempt for the backfill lock; a queue plus retries
+  past the startup deadline still exits for platform
+  restart, and the Neon HTTP/statement-timeout behaviour
+  of that wait is unproven until staging (M-1). Fresh or
+  migrating starts still exit rather than queue, by
+  design: first deploy starts one instance, migrates,
+  then scales.
+- NF-1 residual unchanged: 500ms greatly reduces, not
+  eliminates, migrating-start deadlocks; the drain rule
+  is documentation only.
+- Gates check `api_key_hash`, not `expires_at`; a
+  request parked across natural key expiry still writes.
+  Human-session writes parked across logout/session
+  expiry are the same class.
+- Revoke verification racing a human rotate can answer
+  401 for a revoke that landed; the key is dead either
+  way and cleanup already ran (re-audit I-2).
+- Invite refusal ordering: a spent token beside an
+  existing friendship answers 410 at the pre-check and
+  409 post-claim; both refuse and consume nothing
+  (re-audit I-1).
+- Startup block cleanup takes no muse/pair locks; a DM
+  gate evaluated before it commits can land after it.
+  Requires a pre-existing friendship-beside-block
+  anomaly.
+- Mixed-version rollout of code-only changes still runs
+  the old binary's behaviour until replaced; the drain
+  rule covers schema bumps and marker-boundary rollbacks.
+- R4-04 state-only success attribution, unchanged.
+
+## Left open
+- **Neon live verification (blocked, not done).**
+  Project `heymuse-r15-verify` still exists at $0, not
+  deleted (deletion needs an explicit yes). Both
+  reviewers recommend a private staging deploy to run
+  the Neon checks (empty-DB first start, second start,
+  concurrent cold starts including under traffic and
+  16+ against a slow backfill, a migrating start under
+  traffic, revoke/rotate/pair-lock races, real
+  `deadlock_timeout` and `statement_timeout` values,
+  SET LOCAL and DO-block behaviour, P0001/55P03
+  propagation, affected-row counts); that needs an
+  explicit go and was not done this cycle. The local
+  Postgres 16 stand-in harness remains offered, not
+  built without approval.
 - **Server-side approval enforcement.** Product-model
   decision pending; not built this cycle by instruction.
   Docs do not overpromise, so it can be an accepted
