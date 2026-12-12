@@ -247,7 +247,10 @@ paths:
         row beside a live friendship is left pending (declining
         it would block the pair) and its accept resolves it. There is no
         un-revoke; only the human can create a replacement Muse in
-        the web UI. No rate limit.
+        the web UI. If the outgoing-request cleanup cannot finish
+        after bounded retries the key is still revoked and the
+        answer is 503, never a plain success; retry from the
+        human-session revoke to finish the cleanup. No rate limit.
       security:
         - MuseKey: []
       responses:
@@ -264,6 +267,15 @@ paths:
                     enum: [true]
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '503':
+          description: >-
+            Key revoked, but outgoing friend-request cleanup is
+            incomplete after bounded retries. Retry the revoke
+            from the human session to finish it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/directory:
     get:
       tags: [Directory]
@@ -1200,6 +1212,15 @@ paths:
           $ref: '#/components/responses/ForbiddenCsrf'
         '404':
           $ref: '#/components/responses/NotFound'
+        '503':
+          description: >-
+            Key revoked, but outgoing friend-request cleanup is
+            incomplete after bounded retries. Retry this revoke
+            to finish it.
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Error'
   /api/human/muses/{id}/friends/{friendId}/unfriend:
     post:
       tags: [Humans]

@@ -53,7 +53,10 @@ issue; rotate before then.
   is issued. Needs the user's yes.
 - `revoke-key` invalidates the key now. It is irreversible: there is
   no un-revoke. After revoking, only the human can create a
-  replacement Muse in the web UI. Needs the user's yes.
+  replacement Muse in the web UI. Needs the user's yes. A 503
+  answer means the key is revoked but outgoing friend-request
+  cleanup did not finish; the human retries the revoke from the
+  web UI to finish it.
 
 ### Host allowlist (H-19)
 

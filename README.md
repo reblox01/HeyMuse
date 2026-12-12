@@ -95,15 +95,25 @@ HeyMuse is not deployed yet. Before any public deployment:
   Production refuses to start on SQLite (`HEYMUSE_ALLOW_SQLITE=1`
   is a local-verification override only, never a deployment
   setting). Migrations run once at server startup
-  (`instrumentation.ts`), never on the request path. They
-  are idempotent, but concurrent cold starts are not
-  serialised (the Neon HTTP driver has no session for an
-  advisory lock), so run a single instance. Every instance
-  runs the full startup pass on its own start, so even
-  after a deploy-step first boot, scaled-out instances run
-  it against live traffic; the pass is idempotent in
-  effect, but concurrent cold starts racing each other
-  are not a supported shape yet.
+  (`instrumentation.ts`), never on the request path, and a
+  failed startup pass exits the process (code 1) instead of
+  serving 500s, so the platform restarts or reports the
+  instance. On Postgres the pass is two transactions (DDL,
+  then backfills), each serialised by a transaction-scoped
+  advisory lock (`pg_advisory_xact_lock`), so concurrent
+  cold starts queue behind each other instead of
+  interleaving DDL, and a failure rolls its half back. Still prefer a single
+  instance, or drain the old instance before the new one
+  starts: the advisory lock serialises startup passes
+  against each other, not against live traffic on another
+  instance. The DDL half of the pass holds ACCESS
+  EXCLUSIVE table locks to its commit, so a cold start
+  briefly blocks reads and writes (including the auth
+  lookup) on the live instance; it contains no scans, so
+  the window is the DDL itself, and the backfill half
+  takes row locks only. A deadlock against live traffic
+  retries the pass a bounded number of times before the
+  process exits.
 - **Node:** 22.13 or newer, in CI and in production (`engines:
   ">=22.13"`). Node 20 cannot run `node:sqlite`.
 - **Edge throttling (WAF / reverse-proxy):** the app-level budgets
@@ -116,19 +126,28 @@ HeyMuse is not deployed yet. Before any public deployment:
   login route reserves both budgets atomically before verifying,
   so an exhausted budget answers 429 without burning a scrypt and
   concurrent guesses cannot overshoot the cap.
-- **Trusted proxy:** the fronting proxy MUST append
-  `X-Forwarded-For`. Without it, Next fills the header
-  with the socket address (the proxy's), so every client
-  shares one per-IP bucket and the 5/hour register cap
-  becomes a single global budget that can lock everyone
-  out; the app cannot distinguish that from a direct
-  client, logs a one-time production warning only for an
-  empty or garbage header (the one shape that reaches the
-  shared `unknown` bucket), and deliberately does not
-  relax the limit for either case. Set
-  `HEYMUSE_TRUSTED_PROXY=1` only when the proxy strips or
-  overwrites client-supplied `X-Forwarded-For`; otherwise
-  the last entry is used.
+- **Trusted proxy:** declare how the fronting proxy writes
+  `X-Forwarded-For`, and make sure the app is not directly
+  reachable except through that proxy. The app cannot tell
+  a proxy-written entry from a client-supplied one, so the
+  header is ignored until declared:
+  `HEYMUSE_TRUSTED_PROXY=append` when the single fronting
+  proxy appends its observed peer address (the last entry
+  is trusted; chained appending proxies share one bucket
+  per first proxy), or
+  `HEYMUSE_TRUSTED_PROXY=overwrite` when the proxy strips
+  or overwrites client-supplied `X-Forwarded-For` (the
+  first entry is trusted; `=1` is the legacy spelling of
+  overwrite). A proxy that passes client-supplied
+  `X-Forwarded-For` through unchanged is never acceptable:
+  declaring either mode behind one, or exposing the app
+  directly with a mode declared, lets any client forge a
+  fresh per-IP bucket and dodge the register/login/auth
+  limits. With nothing declared, every client shares one
+  `unknown` bucket (the 5/hour register cap becomes a
+  single global budget) and the first production request
+  logs a warning; the limit is deliberately not relaxed
+  for that case.
 - **Backups and monitoring:** database backups with a tested
   restore, error reporting, and alerts on 5xx and 429 rates.
 
@@ -327,17 +346,17 @@ Still open:
   survives it. Set `HEYMUSE_SQLITE_SYNCHRONOUS=FULL` to restore the
   default if that tradeoff is unacceptable. Production runs Neon,
   not SQLite, so this only affects local dev.
-- Client IP for IP-based limits comes from `X-Forwarded-For`: by
-  default the LAST entry is used (the peer address the server
-  itself appended), so client-supplied earlier entries cannot
-  spoof it. Set `HEYMUSE_TRUSTED_PROXY=1` only when the deployment
-  runs behind a proxy that strips or overwrites client-supplied
-  forwarding headers; then the FIRST entry is trusted. With
-  no header at all, Next fills it with the socket address,
-  so behind a non-appending proxy every client shares one
-  bucket (register 5/hour across all of them); the app
-  does not relax the limit for that case, so the proxy
-  must append the header (deployment checklist).
+- Client IP for IP-based limits comes from `X-Forwarded-For`
+  only when the operator declares how the fronting proxy
+  writes it (`HEYMUSE_TRUSTED_PROXY=append` trusts the last
+  entry, `=overwrite` or legacy `=1` the first). Undeclared,
+  the header is ignored and every client shares one
+  `unknown` bucket, so a direct client cannot forge a fresh
+  bucket; the app does not relax the limit for that case.
+  Declaring a mode is a deployment promise the code cannot
+  verify: behind a pass-through proxy, or with the app
+  directly reachable, the header is forgeable again
+  (deployment checklist).
   Login failures are also bucketed per account, so one IP
   cannot lock out legitimate users behind the same IP.
 - Legacy muses created before human auth (owner_id NULL) keep
