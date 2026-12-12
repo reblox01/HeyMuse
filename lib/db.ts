@@ -1078,7 +1078,7 @@ export const OWNER_INDEX_SQL =
   'CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id)';
 
 // H-14 friendship backfill, shared by the SQLite startup path and
-// the Postgres startup transaction below. See migrateExistingDb for
+// the Postgres startup transaction below. See runSqliteBackfills for
 // the full reasoning.
 export const FRIENDSHIP_BACKFILL_SQL = `INSERT INTO friendships (id, muse_a, muse_b, created_at)
      SELECT 'fs_' || fr.pair_key,
@@ -1155,7 +1155,7 @@ function logCleanupVictims(rows: CleanupVictim[], changes: number): void {
 // 9 of 12 multi-instance empty-DB starts die). The lock releases
 // at commit or rollback, including a crashed instance, so no
 // stale lock can wedge later starts. SQLite is single-file and
-// keeps the sequential path in migrateExistingDb; it has no
+// keeps the sequential path below; it has no
 // advisory locks and its writer lock already serialises.
 //
 // Two transactions, split by the cycle-11 re-audit (M1/M2):
@@ -1189,6 +1189,77 @@ export const STARTUP_ADVISORY_LOCK_SQL =
 // other app sharing the database would need the same key to
 // collide, and only HeyMuse takes it.
 export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
+
+// R15 cycle 12 (Claude cycle-11 N-1, Medium, introduced in
+// cycle 11): every Postgres cold start reran the full DDL in
+// the advisory-locked transaction, holding ACCESS EXCLUSIVE
+// table locks against live traffic on the running instance;
+// Claude reproduced deadlocks and failed cold starts under
+// load on Postgres 16 (62-99 live deadlocks as 503 at 60
+// workers / 40 cold starts; none on the pre-cycle-11 code).
+// Two changes:
+//   1. A schema version marker (heymuse_schema_meta, in
+//      lib/schema.sql). ensureSchema reads it first; a
+//      database at SCHEMA_VERSION or newer skips the DDL
+//      transaction entirely, so an ordinary cold start takes
+//      no ACCESS EXCLUSIVE table locks. The backfill/audit transaction
+//      still runs every start, deliberately: revoke declines
+//      are promoted to blocks there and the block cleanup is
+//      the safety backstop, so skipping it on a current
+//      database could leave a revoke-declined row unpromoted
+//      indefinitely and reopen re-friending through a spare
+//      invite. Backfills take row locks only.
+//   2. SET LOCAL lock_timeout on both startup transactions,
+//      so a contended start (a genuine migration against live
+//      traffic, or two cold starts racing) fails fast with
+//      55P03 and retries the pass instead of queueing ACCESS
+//      EXCLUSIVE locks ahead of live requests and deadlocking
+//      them. 55P03 joins 40P01/40001 in the bounded retry.
+// Any change to lib/schema.sql or the startup DDL below MUST
+// bump SCHEMA_VERSION, or current databases skip the new DDL.
+// A marker newer than this code (a rollback) also skips DDL
+// and is logged; the backfill pass still runs, so a rollback
+// is only safe while the backfills stay compatible.
+export const SCHEMA_VERSION = 1;
+export const SCHEMA_VERSION_READ_SQL =
+  'SELECT version FROM heymuse_schema_meta WHERE id = 1';
+// The write is conditional on the stored version being
+// behind, so a mixed-version deploy can never downgrade the
+// marker (cycle-12 re-audit M-1).
+export const SCHEMA_VERSION_WRITE_SQL = `INSERT INTO heymuse_schema_meta (id, version, updated_at)
+     VALUES (1, ?, ?)
+     ON CONFLICT (id) DO UPDATE SET
+       version = excluded.version,
+       updated_at = excluded.updated_at
+     WHERE heymuse_schema_meta.version < excluded.version`;
+// Cycle-12 re-audit M-1: the marker read in ensureSchema is
+// outside the advisory lock, so two cold starts against a
+// pre-marker database could both read 0, and the second
+// would rerun the full DDL (ACCESS EXCLUSIVE against live
+// traffic) after the first committed, if it acquired the
+// lock within its lock_timeout. This guard runs inside the
+// DDL transaction, after the advisory lock and before any
+// schema statement: if the marker is already current it
+// raises, the transaction rolls back having taken no table
+// locks, and ensureSchema treats that specific error as
+// "DDL already applied by a concurrent start" and proceeds
+// to the backfill pass. The version read is dynamic
+// (EXECUTE) so a database without the marker table yet does
+// not fail planning the block. SCHEMA_VERSION is an integer
+// constant in this file, interpolated directly.
+export const SCHEMA_VERSION_GUARD_SQL = `DO $$
+DECLARE v BIGINT;
+BEGIN
+  IF to_regclass('heymuse_schema_meta') IS NOT NULL THEN
+    EXECUTE 'SELECT version FROM heymuse_schema_meta WHERE id = 1' INTO v;
+    IF v IS NOT NULL AND v >= ${SCHEMA_VERSION} THEN
+      RAISE EXCEPTION 'heymuse_schema_already_current' USING ERRCODE = 'P0001';
+    END IF;
+  END IF;
+END $$`;
+export const SCHEMA_ALREADY_CURRENT_MESSAGE =
+  'heymuse_schema_already_current';
+export const STARTUP_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '2000ms'";
 
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
@@ -1239,13 +1310,28 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
     sql: STARTUP_ADVISORY_LOCK_SQL,
     params: [STARTUP_ADVISORY_LOCK_KEY],
   };
+  // Cycle 12 N-1: lock_timeout first, so even the advisory
+  // lock wait is bounded; the marker write is last in the DDL
+  // transaction, so a failed DDL pass never marks the
+  // database current.
+  const lockTimeout: TxOp = { sql: STARTUP_LOCK_TIMEOUT_SQL };
   const ddlOps: TxOp[] = [
+    lockTimeout,
     lock,
+    { sql: SCHEMA_VERSION_GUARD_SQL },
     ...schemaStatements.map((sql) => ({ sql })),
     ...POSTGRES_STARTUP_DDL_OPS,
     { sql: POSTGRES_MESSAGE_INDEX_REBUILD_SQL },
+    {
+      sql: SCHEMA_VERSION_WRITE_SQL,
+      params: [SCHEMA_VERSION, Date.now()],
+    },
   ];
-  const backfillOps: TxOp[] = [lock, ...POSTGRES_STARTUP_BACKFILL_OPS];
+  const backfillOps: TxOp[] = [
+    lockTimeout,
+    lock,
+    ...POSTGRES_STARTUP_BACKFILL_OPS,
+  ];
   const legacyCandidatesIndex = backfillOps.length;
   backfillOps.push({ sql: LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL });
   backfillOps.push({ sql: LEGACY_DECLINE_BLOCK_BACKFILL_SQL });
@@ -1263,7 +1349,15 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
   };
 }
 
-async function migrateExistingDb(): Promise<void> {
+// R15 cycle 12 (Claude cycle-11 N-1): the SQLite startup pass
+// is split the same way as Postgres. migrateSqliteDdl runs
+// only when the schema version marker is behind (or absent);
+// runSqliteBackfills runs every start, because revoke declines
+// are promoted to blocks there. SQLite has no live-traffic
+// table-lock problem (single file, writer lock), but keeping
+// the split identical means the probe can prove the
+// second-start DDL skip locally.
+async function migrateSqliteDdl(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
   await addColumnIfMissing('muses', 'owner_id', 'TEXT REFERENCES humans(id)');
@@ -1274,6 +1368,29 @@ async function migrateExistingDb(): Promise<void> {
   // so legacy rows keep NULL there and are treated as unbound.
   await addColumnIfMissing('idempotency_keys', 'conversation_key', 'TEXT');
   await addColumnIfMissing('idempotency_keys', 'body_hash', 'TEXT');
+  // R15: the message index needs the id tie-breaker
+  // (conversation_key, created_at DESC, id DESC) so newest-first
+  // reads are deterministic when two messages share a created_at
+  // millisecond. CREATE INDEX IF NOT EXISTS never replaces an
+  // existing index, so the changed definition in schema.sql alone
+  // would leave old DBs on the old index: rebuild it here when its
+  // definition lacks the tie-breaker. The definition text is read
+  // from sqlite_master here; the Postgres path does the same check
+  // inside its startup DDL transaction
+  // (POSTGRES_MESSAGE_INDEX_REBUILD_SQL).
+  const idxDef = await dbQuery<{ def: string }>(
+    "SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = ?",
+    ['idx_messages_conversation'],
+  );
+  if (!(idxDef[0]?.def ?? '').includes('id DESC')) {
+    await dbRun('DROP INDEX IF EXISTS idx_messages_conversation');
+    await dbRun(
+      'CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at DESC, id DESC)',
+    );
+  }
+}
+
+async function runSqliteBackfills(): Promise<void> {
   await dbRun(
     `UPDATE idempotency_keys SET conversation_key = (
        SELECT conversation_key FROM messages
@@ -1359,24 +1476,36 @@ async function migrateExistingDb(): Promise<void> {
   );
   const cleanup = await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
   logCleanupVictims(cleanupVictims, cleanup.changes);
-  // R15: the message index needs the id tie-breaker
-  // (conversation_key, created_at DESC, id DESC) so newest-first
-  // reads are deterministic when two messages share a created_at
-  // millisecond. CREATE INDEX IF NOT EXISTS never replaces an
-  // existing index, so the changed definition in schema.sql alone
-  // would leave old DBs on the old index: rebuild it here when its
-  // definition lacks the tie-breaker. The definition text is read
-  // from sqlite_master here; the Postgres path does the same check
-  // inside its startup transaction (POSTGRES_MESSAGE_INDEX_REBUILD_SQL).
-  const idxDef = await dbQuery<{ def: string }>(
-    "SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = ?",
-    ['idx_messages_conversation'],
-  );
-  if (!(idxDef[0]?.def ?? '').includes('id DESC')) {
-    await dbRun('DROP INDEX IF EXISTS idx_messages_conversation');
-    await dbRun(
-      'CREATE INDEX IF NOT EXISTS idx_messages_conversation ON messages (conversation_key, created_at DESC, id DESC)',
-    );
+}
+
+/**
+ * R15 cycle 12 (Claude cycle-11 N-1): the stored schema
+ * version, or 0 when the marker table or row does not exist
+ * yet (a fresh database, or one created before the marker).
+ * Only the missing-table errors map to 0; anything else
+ * propagates and fails startup, because guessing here could
+ * skip a needed migration.
+ */
+async function readSchemaVersion(): Promise<number> {
+  try {
+    const rows = await dbQuery<{ version: number }>(SCHEMA_VERSION_READ_SQL);
+    const version = Number(rows[0]?.version);
+    return Number.isFinite(version) ? version : 0;
+  } catch (e) {
+    const code = (e as { code?: unknown } | null)?.code;
+    const msg = String((e as { message?: unknown } | null)?.message ?? '');
+    // Postgres 42P01 undefined_table; SQLite "no such table".
+    // The message fallback covers a driver that wraps the
+    // error without its code, scoped to the marker table so
+    // a different missing table still fails startup.
+    if (
+      code === '42P01' ||
+      /no such table/i.test(msg) ||
+      (msg.includes('heymuse_schema_meta') && /does not exist/i.test(msg))
+    ) {
+      return 0;
+    }
+    throw e;
   }
 }
 
@@ -1419,10 +1548,52 @@ export function ensureSchema(): Promise<void> {
         // deadlock/serialisation victim against live traffic
         // retries the whole pass (bounded) instead of exiting
         // on the first collision (re-audit M1).
+        // R15 cycle 12 (Claude cycle-11 N-1): the version
+        // marker is re-read on every attempt, so a start that
+        // lost the lock race to a concurrent migration sees
+        // the new version on retry and skips the DDL instead
+        // of rerunning it against live traffic. A current (or
+        // newer, i.e. rollback) database skips the DDL
+        // transaction entirely; the backfill transaction
+        // still runs every start. lock_timeout failures
+        // (55P03) retry like deadlocks.
         const built = buildPostgresStartupOps(statements);
         for (let attempt = 1; ; attempt++) {
           try {
-            await dbTransaction(built.ddlOps);
+            const storedVersion = await readSchemaVersion();
+            if (storedVersion < SCHEMA_VERSION) {
+              try {
+                await dbTransaction(built.ddlOps);
+              } catch (e) {
+                // Re-audit M-1: the in-transaction guard
+                // found the marker already current (a
+                // concurrent start migrated first). The
+                // DDL transaction rolled back before any
+                // schema statement; proceed to backfills.
+                const code = (e as { code?: unknown } | null)?.code;
+                const msg = String(
+                  (e as { message?: unknown } | null)?.message ?? '',
+                );
+                if (
+                  code !== 'P0001' ||
+                  !msg.includes(SCHEMA_ALREADY_CURRENT_MESSAGE)
+                ) {
+                  throw e;
+                }
+                console.warn(
+                  '[heymuse-startup] schema already current ' +
+                    '(concurrent start applied the DDL); ' +
+                    'skipping DDL',
+                );
+              }
+            } else if (storedVersion > SCHEMA_VERSION) {
+              console.warn(
+                `[heymuse-startup] database schema version ` +
+                  `${storedVersion} is newer than this code ` +
+                  `(${SCHEMA_VERSION}); skipping DDL (rollback). ` +
+                  'The backfill pass still runs.',
+              );
+            }
             const results = await dbTransaction(built.backfillOps);
             logLegacyDeclineCandidates(
               results[built.legacyCandidatesIndex].rows as unknown as LegacyDeclineCandidate[],
@@ -1434,7 +1605,12 @@ export function ensureSchema(): Promise<void> {
             return;
           } catch (e) {
             const code = (e as { code?: unknown } | null)?.code;
-            if ((code !== '40P01' && code !== '40001') || attempt >= 5) throw e;
+            if (
+              (code !== '40P01' && code !== '40001' && code !== '55P03') ||
+              attempt >= 5
+            ) {
+              throw e;
+            }
             console.warn(
               `[heymuse-startup] startup pass attempt ${attempt} ` +
                 `lost a lock race (${code}); retrying`,
@@ -1445,10 +1621,28 @@ export function ensureSchema(): Promise<void> {
           }
         }
       }
-      for (const stmt of statements) {
-        await dbRun(stmt);
+      // SQLite, same split as Postgres (cycle 12 N-1): DDL
+      // only when the marker is behind, backfills every
+      // start. The marker is written after the DDL and
+      // before the backfills, so a backfill failure retries
+      // the backfills next start without rerunning DDL, and a
+      // DDL failure never marks the database current.
+      const storedVersion = await readSchemaVersion();
+      if (storedVersion < SCHEMA_VERSION) {
+        for (const stmt of statements) {
+          await dbRun(stmt);
+        }
+        await migrateSqliteDdl();
+        await dbRun(SCHEMA_VERSION_WRITE_SQL, [SCHEMA_VERSION, Date.now()]);
+      } else if (storedVersion > SCHEMA_VERSION) {
+        console.warn(
+          `[heymuse-startup] database schema version ` +
+            `${storedVersion} is newer than this code ` +
+            `(${SCHEMA_VERSION}); skipping DDL (rollback). ` +
+            'The backfill pass still runs.',
+        );
       }
-      await migrateExistingDb();
+      await runSqliteBackfills();
     })().catch((err) => {
       // Let a later call retry instead of caching a failure forever.
       schemaPromise = null;

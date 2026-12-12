@@ -265,7 +265,7 @@ const tests: Array<[string, () => Promise<void>]> = [
     },
   ],
   [
-    'clientIp: XFF ignored unless proxy mode declared; append=last, overwrite=first (cycle 11)',
+    'clientIp: XFF ignored unless proxy mode declared; append=last, overwrite=first, legacy 1 invalid (cycles 11-12)',
     async () => {
       const withXff = new Request('http://localhost/', {
         headers: { 'x-forwarded-for': '203.0.113.9, 198.51.100.7' },
@@ -288,10 +288,22 @@ const tests: Array<[string, () => Promise<void>]> = [
         assert.equal(clientIp(withXff), '198.51.100.7');
         env.HEYMUSE_TRUSTED_PROXY = 'overwrite';
         assert.equal(clientIp(withXff), '203.0.113.9');
+        // Cycle 12 (Claude cycle-11 N-3): the legacy '1'
+        // spelling is gone. Behind an appending proxy it
+        // trusted the client-supplied first entry, so it is
+        // now invalid and the header is ignored.
         env.HEYMUSE_TRUSTED_PROXY = '1';
-        assert.equal(clientIp(withXff), '203.0.113.9', "legacy '1' means overwrite");
-        // Declared mode but no header: shared bucket, warns once.
+        assert.equal(clientIp(withXff), 'unknown', "legacy '1' is invalid, header ignored");
+        // Explicit none: header ignored, shared bucket, and no
+        // warning (the operator accepted it; startup logs it).
+        env.HEYMUSE_TRUSTED_PROXY = 'none';
+        assert.equal(clientIp(withXff), 'unknown', 'declared none ignores XFF');
         env.NODE_ENV = 'production';
+        assert.equal(clientIp(bare), 'unknown');
+        assert.equal(warnings.length, 0, 'declared none does not warn per request');
+        // Declared proxy mode but no header: shared bucket,
+        // warns once.
+        env.HEYMUSE_TRUSTED_PROXY = 'append';
         assert.equal(clientIp(bare), 'unknown');
         assert.equal(clientIp(bare), 'unknown');
       } finally {

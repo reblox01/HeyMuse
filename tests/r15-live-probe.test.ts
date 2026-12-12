@@ -31,6 +31,15 @@
 // (exact sequence, planted legacy pending row, restart survival
 // in phase 2), and rotate cancels outgoing pending requests
 // without manufacturing a hard block.
+// Cycle 12 additions (Claude cycle-11 N-1/N-2): stalled
+// invite redemption completing after revoke/rotate answers
+// 401 and leaves the token unconsumed; accept/decline/
+// unfriend racing the actor's own rotate end coherent (the
+// action lands before the rotate, or answers 401 with no
+// writes); phase 2 proves the second start skipped DDL (a
+// dropped index stays dropped, marker at current version)
+// while the backfill pass still ran (the C4 legacy-decline
+// check across the same restart).
 // Cycle 10 additions (Claude cycle-9 N-1/N-2/N-4): accept
 // beside a planted block refuses and leaves the request
 // pending; revoke racing invite redemption never leaves a
@@ -75,6 +84,7 @@
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
+import http from 'node:http';
 
 const BASE = process.env.HEYMUSE_TEST_BASE_URL || 'http://127.0.0.1:5104';
 const DB = process.env.HEYMUSE_TEST_DB || './data/heymuse.db';
@@ -1505,6 +1515,175 @@ async function phase1(): Promise<void> {
     }
   });
 
+  // (N-2, cycle 12) Stalled invite redemption: auth runs
+  // before the body read, so send headers plus a partial
+  // body, let auth complete, revoke (then, second case,
+  // rotate) the acceptor's key, then finish the body. The
+  // claim's stale-key gate must refuse with 401, the token
+  // must stay unconsumed, and a third Muse can still redeem
+  // it. Before cycle 12 this completed after the revoke
+  // returned 200 and could leave a friendship beside the
+  // declined request the revoke wrote.
+  await check('(C12 N-2) stalled invite accept after revoke/rotate is 401, token unconsumed', async () => {
+    const stalledAccept = async (
+      key: string,
+      token: string,
+      duringStall: () => Promise<void>,
+    ): Promise<number> => {
+      const url = new URL(BASE);
+      const body = JSON.stringify({ token });
+      const half = Math.floor(body.length / 2);
+      return await new Promise<number>((resolve, reject) => {
+        const request = http.request(
+          {
+            host: url.hostname,
+            port: Number(url.port),
+            path: '/api/invites/accept',
+            method: 'POST',
+            headers: {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(body),
+              'x-forwarded-for': nextIp(),
+              Authorization: `Bearer ${key}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        request.on('error', reject);
+        request.write(body.slice(0, half));
+        // Give the server time to authenticate and block on
+        // the rest of the body before the key dies.
+        setTimeout(() => {
+          duringStall()
+            .then(() => request.end(body.slice(half)))
+            .catch(reject);
+        }, 500);
+      });
+    };
+    for (const mode of ['revoke', 'rotate'] as const) {
+      const inviter = await createMuse(sessionA, csrfA, `probe-c12si-${mode}-${TAG}`);
+      const acceptor = await createMuse(sessionB, csrfB, `probe-c12sa-${mode}-${TAG}`);
+      const third = await createMuse(sessionA, csrfA, `probe-c12st-${mode}-${TAG}`);
+      const inv = await req('POST', '/api/invites', {
+        headers: { Authorization: `Bearer ${inviter.key}` },
+      });
+      assert.equal(inv.status, 201, `${mode} invite: ${inv.status}`);
+      const token = json(inv).invite_token as string;
+      const status = await stalledAccept(acceptor.key, token, async () => {
+        const keyOp = await req('POST', `/api/muses/me/key/${mode}`, {
+          headers: { Authorization: `Bearer ${acceptor.key}` },
+        });
+        assert.equal(keyOp.status, 200, `${mode} during stall: ${keyOp.status}: ${keyOp.text}`);
+      });
+      assert.equal(status, 401, `stalled accept after ${mode}: expected 401, got ${status}`);
+      const row = dbGet<{ used_at: number | null }>(
+        'SELECT used_at FROM friend_invitations WHERE from_muse_id = ?',
+        inviter.id,
+      );
+      assert.equal(row?.used_at, null, `${mode}: token not consumed by the refused claim`);
+      const [x, y] = [inviter.id, acceptor.id].sort() as [string, string];
+      assert.equal(
+        dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y),
+        undefined,
+        `${mode}: no friendship from the refused claim`,
+      );
+      const redeem = await req('POST', '/api/invites/accept', {
+        body: { token },
+        headers: { Authorization: `Bearer ${third.key}` },
+      });
+      assert.equal(redeem.status, 201, `${mode}: third Muse redeems the same token, got ${redeem.status}: ${redeem.text}`);
+    }
+  });
+
+  // (N-2, cycle 12) Accept / decline / unfriend racing the
+  // actor's own rotate: either the action lands first (200,
+  // coherent end state) or the rotate lands first and the
+  // action answers 401 with no writes. Never a write under
+  // the dead key. SQLite serialises writers, so this pins
+  // statuses and invariants; the gate itself is the same
+  // EXISTS shape the stalled case above proves directly.
+  await check('(C12 N-2) accept/decline/unfriend racing own rotate: 200 coherent or 401 no writes', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const friendship = (x: string, y: string) => {
+      const [a, b] = [x, y].sort() as [string, string];
+      return dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', a, b);
+    };
+    for (let i = 0; i < 10; i++) {
+      // Accept vs recipient rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c12aa${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c12ab${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        assert.equal(rq.status, 201, `accept-rotate ${i} request: ${rq.status}`);
+        const reqId = json(rq).request_id as string;
+        const [accept, rotate] = await Promise.all([
+          req('POST', `/api/friends/requests/${reqId}/accept`, { headers: bearer(b.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(b.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `accept-rotate ${i} rotate: ${rotate.status}: ${rotate.text}`);
+        assert.ok(accept.status === 200 || accept.status === 401,
+          `accept-rotate ${i} accept: expected 200 or 401, got ${accept.status}: ${accept.text}`);
+        assert.equal(Boolean(friendship(a.id, b.id)), accept.status === 200,
+          `accept-rotate ${i}: friendship iff accept won`);
+        const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+        assert.equal(st?.status, accept.status === 200 ? 'accepted' : 'pending',
+          `accept-rotate ${i}: request status matches outcome`);
+      }
+      // Decline vs recipient rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c12da${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c12db${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        assert.equal(rq.status, 201, `decline-rotate ${i} request: ${rq.status}`);
+        const reqId = json(rq).request_id as string;
+        const [decline, rotate] = await Promise.all([
+          req('POST', `/api/friends/requests/${reqId}/decline`, { headers: bearer(b.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(b.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `decline-rotate ${i} rotate: ${rotate.status}: ${rotate.text}`);
+        assert.ok(decline.status === 200 || decline.status === 401,
+          `decline-rotate ${i} decline: expected 200 or 401, got ${decline.status}: ${decline.text}`);
+        const pk = [a.id, b.id].sort().join(':');
+        assert.equal(Boolean(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)),
+          decline.status === 200, `decline-rotate ${i}: block iff decline won`);
+        const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+        assert.equal(st?.status, decline.status === 200 ? 'declined' : 'pending',
+          `decline-rotate ${i}: request status matches outcome`);
+      }
+      // Unfriend vs actor rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c12ua${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c12ub${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        const acc = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/accept`, {
+          headers: bearer(b.key),
+        });
+        assert.equal(acc.status, 200, `unfriend-rotate ${i} accept: ${acc.status}`);
+        const [unfriend, rotate] = await Promise.all([
+          req('POST', `/api/friends/${b.id}/unfriend`, { headers: bearer(a.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(a.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `unfriend-rotate ${i} rotate: ${rotate.status}: ${rotate.text}`);
+        assert.ok(unfriend.status === 200 || unfriend.status === 401,
+          `unfriend-rotate ${i} unfriend: expected 200 or 401, got ${unfriend.status}: ${unfriend.text}`);
+        assert.equal(Boolean(friendship(a.id, b.id)), unfriend.status === 401,
+          `unfriend-rotate ${i}: friendship intact iff unfriend refused`);
+        const pk = [a.id, b.id].sort().join(':');
+        assert.equal(Boolean(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)),
+          unfriend.status === 200, `unfriend-rotate ${i}: block iff unfriend won`);
+      }
+    }
+  });
+
   // (N-4, cycle 10) Headerless registrations share one
   // per-IP bucket: five fresh registrations with no
   // X-Forwarded-For succeed, the sixth is 429. Next fills
@@ -1585,6 +1764,25 @@ async function phase1(): Promise<void> {
     Date.now(),
   );
 
+  // (N-1, cycle 12) Plant DDL-skip evidence for phase 2:
+  // drop an index the schema DDL would recreate, and confirm
+  // the version marker is at the current version. After the
+  // restart the index must still be gone (DDL skipped) while
+  // the C4 legacy-decline backfill above still landed
+  // (backfills run every start).
+  await check('(C12 N-1) schema version marker written, index dropped for restart check', async () => {
+    const marker = dbGet<{ version: number }>(
+      'SELECT version FROM heymuse_schema_meta WHERE id = 1',
+    );
+    assert.ok(marker && marker.version >= 1, `marker present, got ${JSON.stringify(marker)}`);
+    db.prepare('DROP INDEX IF EXISTS idx_sessions_human').run();
+    assert.equal(
+      dbGet("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_human'"),
+      undefined,
+      'index dropped before restart',
+    );
+  });
+
   fs.writeFileSync(
     STATE_FILE,
     JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, r9a, r9b, plantedReqId, legacyInviteToken, n2pairs, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
@@ -1637,6 +1835,18 @@ async function phase2(): Promise<void> {
     assert.equal(dbGet('SELECT id FROM sessions WHERE id = ?', `sess_expired${state.tag}`), undefined, 'expired session swept');
     assert.equal(dbGet('SELECT id FROM friend_invitations WHERE id = ?', `inv_expired${state.tag}`), undefined, 'expired invitation swept');
     assert.equal(dbGet('SELECT key FROM idempotency_keys WHERE key = ?', `key_old${state.tag}`), undefined, 'stale idempotency key swept');
+  });
+
+  await check('(C12 N-1) second start skipped DDL: dropped index stays dropped, marker current', async () => {
+    assert.equal(
+      dbGet("SELECT name FROM sqlite_master WHERE type = 'index' AND name = 'idx_sessions_human'"),
+      undefined,
+      'DDL was skipped on the second start (index not recreated)',
+    );
+    const marker = dbGet<{ version: number }>(
+      'SELECT version FROM heymuse_schema_meta WHERE id = 1',
+    );
+    assert.ok(marker && marker.version >= 1, `marker still current, got ${JSON.stringify(marker)}`);
   });
 
   await check('(C3-01) startup cleanup deletes friendship beside a block', async () => {

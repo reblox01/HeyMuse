@@ -77,12 +77,19 @@
 //              proxy's peer, so clients share a bucket per
 //              first proxy: fail-closed, not spoofable.
 //   overwrite  the proxy strips or overwrites client-supplied
-//              XFF; the FIRST entry is the client. ('1' is the
-//              pre-cycle-11 spelling of this mode.)
-//   unset      no declaration: every client shares the 'unknown'
-//              bucket. Per-IP limits still bind (globally), they
-//              just cannot tell clients apart, and no client can
-//              spoof its way into a fresh bucket.
+//              XFF; the FIRST entry is the client.
+//   none       no proxy, declared explicitly: every client
+//              shares the 'unknown' bucket. Per-IP limits still
+//              bind (globally), they just cannot tell clients
+//              apart, and no client can spoof its way into a
+//              fresh bucket. The cost is documented in the
+//              README: five failed logins lock out every human
+//              for 15 minutes.
+//   unset or   invalid (including the pre-cycle-12 legacy '1',
+//   invalid    which meant overwrite and was spoofable behind
+//              an appending proxy): production refuses to
+//              start (instrumentation.ts); outside production
+//              the header is ignored, as in 'none' mode.
 // Before cycle 11 the default trusted the last entry, which is
 // only sound behind an appending proxy: reached directly, or
 // behind a pass-through proxy, a client forged the last entry
@@ -95,6 +102,10 @@
 
 import crypto from 'node:crypto';
 import { cleanupExpiredRows, dbQuery, dbRun } from './db';
+import { trustedProxyDeclaration } from './trusted-proxy';
+
+export type { TrustedProxyMode } from './trusted-proxy';
+export { trustedProxyMode } from './trusted-proxy';
 
 export const RATE_LIMITS = {
   REGISTER_PER_IP: { limit: 5, windowMs: 60 * 60 * 1000 },
@@ -411,19 +422,6 @@ export function loginFailAccountKey(email: string): string {
   return `login-fail-acct:${crypto.createHash('sha256').update(email).digest('hex')}`;
 }
 
-export type TrustedProxyMode = 'append' | 'overwrite' | 'none';
-
-/** How the deployment declares its fronting proxy writes
- * X-Forwarded-For (HEYMUSE_TRUSTED_PROXY). '1' is the legacy
- * spelling of 'overwrite'. Anything else, including unset, is
- * 'none': the header is not trusted at all. */
-export function trustedProxyMode(): TrustedProxyMode {
-  const v = process.env.HEYMUSE_TRUSTED_PROXY?.trim().toLowerCase();
-  if (v === 'append') return 'append';
-  if (v === 'overwrite' || v === '1') return 'overwrite';
-  return 'none';
-}
-
 /** Best-effort client IP (H1, R15 cycle 11). The X-Forwarded-For
  * entry trusted depends on the declared proxy mode (see the
  * header comment): append trusts the last entry, overwrite the
@@ -432,13 +430,18 @@ export function trustedProxyMode(): TrustedProxyMode {
  * pass-through-proxied client cannot forge a fresh per-IP
  * bucket. The limit is deliberately NOT relaxed for the shared
  * bucket: removing it would trade a shared cap for unlimited
- * registration exactly when the proxy is misconfigured. The
- * first production request that lands in the shared bucket logs
- * a loud warning naming the fix; the README deployment
- * checklist makes the declaration a requirement. */
+ * registration exactly when the proxy is misconfigured.
+ * Production refuses to start without a declaration
+ * (instrumentation.ts, cycle 12); an explicit 'none' is the
+ * operator accepting the shared bucket, logged once at
+ * startup, so it does not warn here. The first production
+ * request that lands in the shared bucket for any other
+ * reason (a declared proxy sending an empty/garbage header)
+ * logs a loud warning naming the fix. */
 let warnedUnknownIp = false;
 export function clientIp(req: Request): string {
-  const mode = trustedProxyMode();
+  const declaration = trustedProxyDeclaration();
+  const mode = declaration === 'invalid' ? 'none' : declaration;
   if (mode !== 'none') {
     const forwarded = req.headers.get('x-forwarded-for');
     if (forwarded) {
@@ -451,19 +454,24 @@ export function clientIp(req: Request): string {
       }
     }
   }
-  if (!warnedUnknownIp && process.env.NODE_ENV === 'production') {
+  if (
+    !warnedUnknownIp &&
+    process.env.NODE_ENV === 'production' &&
+    declaration !== 'none'
+  ) {
     warnedUnknownIp = true;
     console.warn(
       '[heymuse-rate-limit] per-IP budgets are using one shared ' +
         "'unknown' bucket for every client (register is 5/hour across " +
-        'all of them): either HEYMUSE_TRUSTED_PROXY is unset, so ' +
-        'X-Forwarded-For is not trusted, or the declared proxy sent ' +
-        'an empty/garbage header. Set HEYMUSE_TRUSTED_PROXY=append ' +
-        'when the fronting proxy appends its observed peer, or ' +
-        '=overwrite when it strips/overwrites client-supplied ' +
-        'X-Forwarded-For, and make sure the app is not directly ' +
-        'reachable except through that proxy. See the README ' +
-        'deployment checklist.',
+        'all of them): either HEYMUSE_TRUSTED_PROXY is unset or ' +
+        'invalid, so X-Forwarded-For is not trusted, or the ' +
+        'declared proxy sent an empty/garbage header. Set ' +
+        'HEYMUSE_TRUSTED_PROXY=append when the fronting proxy ' +
+        'appends its observed peer, =overwrite when it ' +
+        'strips/overwrites client-supplied X-Forwarded-For, or ' +
+        '=none to accept the shared bucket with no proxy, and ' +
+        'make sure the app is not directly reachable except ' +
+        'through that proxy. See the README deployment checklist.',
     );
   }
   return 'unknown';

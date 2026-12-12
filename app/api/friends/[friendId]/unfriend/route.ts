@@ -1,6 +1,7 @@
 import { dbTransaction } from '@/lib/db';
 import {
   areFriends,
+  authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
   getAuthMuse,
@@ -39,7 +40,31 @@ export async function POST(
     const { friendId } = await params;
     if (!isValidMuseId(friendId) || friendId === me.id) return err('Friend not found', 404);
     if (!(await areFriends(me.id, friendId))) return err('Friend not found', 404);
-    await dbTransaction(unfriendOps(me.id, friendId));
+    // R15 cycle 12 (Claude cycle-11 N-2): gate every child
+    // write on the authenticated key still being current, so
+    // an unfriend that waited on the muse-row locks cannot
+    // land after a rotate/revoke returned 200. The
+    // human-session route passes no gate (the human's
+    // authority survives revoking the key).
+    const results = await dbTransaction(
+      unfriendOps(me.id, friendId, {
+        museId: me.id,
+        apiKeyHash: me.api_key_hash,
+      }),
+    );
+    // results[4] is the friendship DELETE (four lock ops
+    // first). Anything but a definite 1 is resolved by state:
+    // friendship gone is the idempotent 200 this route always
+    // gave (a concurrent unfriend won, or the count was the
+    // unknown Neon -1 for a delete that landed); friendship
+    // still there means the key gate refused, so 401 on a
+    // stale key.
+    if (results[4].changes !== 1 && (await areFriends(me.id, friendId))) {
+      if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+        return err('Unauthorized', 401);
+      }
+      return err('Friend not found', 404);
+    }
     return json({ unfriended: true, friend_id: friendId });
   } catch (e) {
     return dbErrorResponse(e);

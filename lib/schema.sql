@@ -164,7 +164,7 @@ CREATE INDEX IF NOT EXISTS idx_friend_requests_from ON friend_requests (from_mus
 CREATE INDEX IF NOT EXISTS idx_muses_visibility ON muses (visibility, created_at);
 CREATE INDEX IF NOT EXISTS idx_friendships_muse_b ON friendships (muse_b);
 CREATE INDEX IF NOT EXISTS idx_blocks_pair ON blocks (pair_key);
--- idx_muses_owner is created in migrateExistingDb (lib/db.ts),
+-- idx_muses_owner is created in migrateSqliteDdl (lib/db.ts),
 -- not here: on a database that predates muses.owner_id this
 -- file runs before the column migration, and indexing a column
 -- that does not exist yet fails startup (found by the legacy
@@ -189,3 +189,19 @@ CREATE TABLE IF NOT EXISTS rate_limit_buckets (
 );
 
 CREATE INDEX IF NOT EXISTS idx_rate_limit_buckets_reset_at ON rate_limit_buckets (reset_at);
+
+-- R15 cycle 12 (Claude cycle-11 N-1): schema version marker.
+-- ensureSchema reads this before the DDL pass: a database
+-- already at SCHEMA_VERSION (lib/db.ts) skips the DDL
+-- transaction entirely on ordinary starts, so a cold start no
+-- longer takes ACCESS EXCLUSIVE table locks against live
+-- traffic on another instance. The backfill/audit pass still
+-- runs every start (revoke declines are promoted to blocks
+-- there). Any change to this file or to the startup DDL in
+-- lib/db.ts MUST bump SCHEMA_VERSION, or current databases
+-- will skip the new DDL. One row, id = 1.
+CREATE TABLE IF NOT EXISTS heymuse_schema_meta (
+  id INTEGER PRIMARY KEY,
+  version BIGINT NOT NULL,
+  updated_at BIGINT NOT NULL
+);

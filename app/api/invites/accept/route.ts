@@ -38,6 +38,7 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   areFriends,
+  authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
   getAuthMuse,
@@ -132,16 +133,36 @@ export async function POST(req: Request) {
       // Results shift by the four lock ops.
       ...pairMuseLockOps(me.id, invite.from_muse_id),
       {
+        // R15 cycle 12 (Claude cycle-11 N-2): gated on the
+        // authenticated key still being current. Auth runs
+        // before the body read, so a stalled redemption could
+        // complete after the acceptor's revoke/rotate returned
+        // 200 and leave a friendship beside the declined
+        // request the revoke wrote, which the next cold start
+        // then deleted. A refused claim does not consume the
+        // token; the friendship INSERT and request resolution
+        // below only fire on this claim.
         sql: `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
               WHERE id = ? AND used_at IS NULL AND expires_at > ?
-              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
-        params: [now, me.id, invite.id, now, pairKey(me.id, invite.from_muse_id)],
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+        params: [
+          now, me.id, invite.id, now,
+          pairKey(me.id, invite.from_muse_id), me.id, me.api_key_hash,
+        ],
       },
       {
+        // Cycle-12 re-audit L-2: also gated on no friendship
+        // existing, so a concurrent redemption by the same
+        // Muse (new key wins, stale-key request loses) does
+        // not unique-violate into a generic 409 instead of
+        // the 401 the stale-key gate promises.
         sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
               SELECT ?, ?, ?, ? WHERE EXISTS
-                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ?)`,
-        params: [friendshipId, museA, museB, now, invite.id, me.id],
+                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+        params: [friendshipId, museA, museB, now, invite.id, me.id, museA, museB],
       },
       {
         // R15 cycle 9 (Claude cycle-4 F-1, Medium): resolve any
@@ -185,6 +206,11 @@ export async function POST(req: Request) {
     }
   }
   if (!claimed) {
+    // Cycle 12 N-2: stale key first, before the block 409 and
+    // the spent-token 410; the token stays unconsumed.
+    if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+      return err('Unauthorized', 401);
+    }
     // R15 cycle 2: a claim refused by the block gate (block written
     // after the pre-check) answers the same 409 as the pre-check,
     // not 410: the token is still valid, just not for this pair.

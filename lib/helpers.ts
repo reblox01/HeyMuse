@@ -160,6 +160,34 @@ export async function getAuthMuse(req: Request): Promise<AuthMuse | null> {
   return null;
 }
 
+/**
+ * R15 cycle 12 (Claude cycle-11 N-2, Low, fix before deploy):
+ * is the key this request authenticated with still the Muse's
+ * current key? Pair transactions take the muse-row locks
+ * (pairMuseLockOps), so a request that authenticated, then
+ * waited while a rotate/revoke committed, evaluates its write
+ * gates against the new hash. Accept, decline, invite-accept
+ * and Muse-key unfriend gate their first child write on
+ * EXISTS (muse id + authenticated api_key_hash), mirroring
+ * friend-request create and invite-create; when that write
+ * does not land, the route re-reads through here and answers
+ * 401 on mismatch, exactly as if the request had authenticated
+ * after the rotate/revoke. Before this, the in-flight request
+ * completed after revoke/rotate returned 200, and an invite
+ * redemption straddling a revoke could leave a friendship
+ * beside a declined request that the next cold start deleted.
+ */
+export async function authenticatedKeyStillCurrent(
+  museId: string,
+  apiKeyHash: string,
+): Promise<boolean> {
+  const rows = await dbQuery<{ api_key_hash: string }>(
+    'SELECT api_key_hash FROM muses WHERE id = ?',
+    [museId],
+  );
+  return rows[0]?.api_key_hash === apiKeyHash;
+}
+
 /** Charge one failed auth attempt to the per-IP budget; throws
  * AuthFailLimitError (429) once the budget is exhausted. */
 async function chargeAuthFailure(req: Request): Promise<void> {
@@ -475,25 +503,42 @@ export function pairMuseLockOps(a: string, b: string): TxOp[] {
  * The block insert is gated in SQL, not read-then-write, so two
  * concurrent unfriends cannot race it. Callers check areFriends
  * first and 404 otherwise.
+ *
+ * R15 cycle 12 (Claude cycle-11 N-2): the Muse-key route passes
+ * keyGate, and then ALL THREE child writes carry the
+ * authenticated-key EXISTS gate. Gating only the DELETE would
+ * still let a stale-key request decline the pair's requests and
+ * write the block after a revoke/rotate returned 200. The
+ * human-session route passes no gate: the human's authority
+ * does not depend on the Muse key, and unfriending after
+ * revoking a compromised key is exactly its job.
  */
-export function unfriendOps(blockerId: string, friendId: string): TxOp[] {
+export function unfriendOps(
+  blockerId: string,
+  friendId: string,
+  keyGate?: { museId: string; apiKeyHash: string },
+): TxOp[] {
   const [a, b] = [blockerId, friendId].sort();
   const pk = pairKey(blockerId, friendId);
+  const gateSql = keyGate
+    ? ' AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)'
+    : '';
+  const gateParams = keyGate ? [keyGate.museId, keyGate.apiKeyHash] : [];
   return [
     // R15 cycle 3 (GPT R15-C2-01): serialise against invite
     // redemption / request accept for the same pair. Cycle 11:
     // both muse rows too, before the child rows (pairMuseLockOps).
     ...pairMuseLockOps(blockerId, friendId),
     {
-      sql: 'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ?',
-      params: [a, b],
+      sql: `DELETE FROM friendships WHERE muse_a = ? AND muse_b = ?${gateSql}`,
+      params: [a, b, ...gateParams],
     },
     {
       sql: `UPDATE friend_requests SET status = 'declined'
-            WHERE pair_key = ? AND status IN ('pending', 'accepted')`,
-      params: [pk],
+            WHERE pair_key = ? AND status IN ('pending', 'accepted')${gateSql}`,
+      params: [pk, ...gateParams],
     },
-    blockInsertOp(blockerId, friendId),
+    blockInsertOp(blockerId, friendId, gateSql, gateParams),
   ];
 }
 

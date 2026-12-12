@@ -1,6 +1,7 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   areFriends,
+  authenticatedKeyStillCurrent,
   blockInsertOp,
   dbErrorResponse,
   err,
@@ -86,18 +87,31 @@ export async function POST(
     // insert's FK checks.
     ...pairMuseLockOps(me.id, fr.from_muse_id),
     {
+      // R15 cycle 12 (Claude cycle-11 N-2): gated on the
+      // authenticated key still being current, so a decline
+      // that waited on the muse-row locks cannot land after a
+      // rotate/revoke returned 200. The block insert below
+      // only fires on this UPDATE's declined status, so a
+      // refused decline writes no block.
       sql: `UPDATE friend_requests SET status = 'declined'
             WHERE id = ? AND status = 'pending'
             AND NOT EXISTS (SELECT 1 FROM friendships
-                            WHERE muse_a = ? AND muse_b = ?)`,
-      params: [id, museA, museB],
+                            WHERE muse_a = ? AND muse_b = ?)
+            AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+      params: [id, museA, museB, me.id, me.api_key_hash],
     },
+    // Cycle-12 re-audit L-1: the block insert carries the
+    // same stale-key gate as the UPDATE. Gated only on the
+    // declined status, it still fired when the sender's
+    // revoke had declined the request first (this decline
+    // answering 409), and could land under a dead key.
     blockInsertOp(
       me.id,
       fr.from_muse_id,
       ` AND EXISTS (SELECT 1 FROM friend_requests WHERE id = ? AND status = 'declined')
-        AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
-      [id, museA, museB],
+        AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
+        AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+      [id, museA, museB, me.id, me.api_key_hash],
     ),
   ]);
   const { changes } = results[4];
@@ -117,6 +131,10 @@ export async function POST(
     declined = check[0]?.status === 'declined';
   }
   if (!declined) {
+    // Cycle 12 N-2: stale key first, before the 409s below.
+    if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+      return err('Unauthorized', 401);
+    }
     // Cycle 9 F-1: the gate above refused because the pair are
     // already friends (stale pending request beside a live
     // friendship). Say so: the caller is a party to that

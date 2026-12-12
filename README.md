@@ -98,22 +98,29 @@ HeyMuse is not deployed yet. Before any public deployment:
   (`instrumentation.ts`), never on the request path, and a
   failed startup pass exits the process (code 1) instead of
   serving 500s, so the platform restarts or reports the
-  instance. On Postgres the pass is two transactions (DDL,
+  instance. A hung database also exits the process: the
+  startup pass has a deadline (`HEYMUSE_STARTUP_TIMEOUT_MS`,
+  default 30s) instead of leaving a listening, unresponsive
+  server. On Postgres the pass is two transactions (DDL,
   then backfills), each serialised by a transaction-scoped
   advisory lock (`pg_advisory_xact_lock`), so concurrent
   cold starts queue behind each other instead of
-  interleaving DDL, and a failure rolls its half back. Still prefer a single
-  instance, or drain the old instance before the new one
-  starts: the advisory lock serialises startup passes
-  against each other, not against live traffic on another
-  instance. The DDL half of the pass holds ACCESS
-  EXCLUSIVE table locks to its commit, so a cold start
-  briefly blocks reads and writes (including the auth
-  lookup) on the live instance; it contains no scans, so
-  the window is the DDL itself, and the backfill half
-  takes row locks only. A deadlock against live traffic
-  retries the pass a bounded number of times before the
-  process exits.
+  interleaving DDL, and a failure rolls its half back. A
+  schema version marker (`heymuse_schema_meta`) gates the
+  DDL half: a database already at the current version skips
+  it entirely, so an ordinary cold start takes no table
+  locks against live traffic on another instance. The
+  backfill half still runs every start (revoke declines are
+  promoted to blocks there) and takes row locks only. A
+  genuine migration still holds ACCESS EXCLUSIVE table
+  locks to its commit and briefly blocks reads and writes
+  on the live instance, so prefer a single instance, or
+  drain the old instance before a migrating deploy starts.
+  Both startup transactions carry a 2s `lock_timeout`: a
+  contended start fails fast and retries the pass a bounded
+  number of times (re-reading the version marker, so it
+  skips DDL a concurrent start already applied) instead of
+  queueing table locks ahead of live requests.
 - **Node:** 22.13 or newer, in CI and in production (`engines:
   ">=22.13"`). Node 20 cannot run `node:sqlite`.
 - **Edge throttling (WAF / reverse-proxy):** the app-level budgets
@@ -126,28 +133,34 @@ HeyMuse is not deployed yet. Before any public deployment:
   login route reserves both budgets atomically before verifying,
   so an exhausted budget answers 429 without burning a scrypt and
   concurrent guesses cannot overshoot the cap.
-- **Trusted proxy:** declare how the fronting proxy writes
-  `X-Forwarded-For`, and make sure the app is not directly
-  reachable except through that proxy. The app cannot tell
-  a proxy-written entry from a client-supplied one, so the
-  header is ignored until declared:
+- **Trusted proxy (required):** production refuses to start
+  unless `HEYMUSE_TRUSTED_PROXY` declares how the fronting
+  proxy writes `X-Forwarded-For`, and the app must not be
+  directly reachable except through that proxy. The app
+  cannot tell a proxy-written entry from a client-supplied
+  one, so the header is ignored until declared:
   `HEYMUSE_TRUSTED_PROXY=append` when the single fronting
   proxy appends its observed peer address (the last entry
   is trusted; chained appending proxies share one bucket
-  per first proxy), or
+  per first proxy),
   `HEYMUSE_TRUSTED_PROXY=overwrite` when the proxy strips
   or overwrites client-supplied `X-Forwarded-For` (the
-  first entry is trusted; `=1` is the legacy spelling of
-  overwrite). A proxy that passes client-supplied
+  first entry is trusted), or
+  `HEYMUSE_TRUSTED_PROXY=none` for a direct single-instance
+  deploy with no proxy. A proxy that passes client-supplied
   `X-Forwarded-For` through unchanged is never acceptable:
-  declaring either mode behind one, or exposing the app
-  directly with a mode declared, lets any client forge a
-  fresh per-IP bucket and dodge the register/login/auth
-  limits. With nothing declared, every client shares one
-  `unknown` bucket (the 5/hour register cap becomes a
-  single global budget) and the first production request
-  logs a warning; the limit is deliberately not relaxed
-  for that case.
+  declaring append/overwrite behind one, or exposing the
+  app directly with a mode declared, lets any client forge
+  a fresh per-IP bucket and dodge the register/login/auth
+  limits. With `none` declared (or, outside production,
+  with nothing declared), every client shares one
+  `unknown` bucket: five failed logins lock out every
+  human for 15 minutes, the 5/hour register cap is a single
+  global budget, and the limit is deliberately not relaxed
+  for that case. `none` is the operator accepting that
+  lockout, and startup logs the acceptance. Unset and any
+  other value, including the old legacy `=1`, are invalid
+  and production will not start.
 - **Backups and monitoring:** database backups with a tested
   restore, error reporting, and alerts on 5xx and 429 rates.
 
@@ -349,10 +362,12 @@ Still open:
 - Client IP for IP-based limits comes from `X-Forwarded-For`
   only when the operator declares how the fronting proxy
   writes it (`HEYMUSE_TRUSTED_PROXY=append` trusts the last
-  entry, `=overwrite` or legacy `=1` the first). Undeclared,
-  the header is ignored and every client shares one
-  `unknown` bucket, so a direct client cannot forge a fresh
-  bucket; the app does not relax the limit for that case.
+  entry, `=overwrite` the first, `=none` declares no proxy).
+  Production refuses to start undeclared. With `none`, the
+  header is ignored and every client shares one `unknown`
+  bucket, so five failed logins lock out every human for
+  15 minutes; the app does not relax the limit for that
+  case.
   Declaring a mode is a deployment promise the code cannot
   verify: behind a pass-through proxy, or with the app
   directly reachable, the header is forgeable again

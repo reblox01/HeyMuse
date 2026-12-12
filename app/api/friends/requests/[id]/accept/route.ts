@@ -1,6 +1,7 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
+  authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
   getAuthMuse,
@@ -137,10 +138,21 @@ export async function POST(
         // false 200 was not constructible from normal paths;
         // the gate makes the transaction itself sound
         // regardless of what the pre-check saw.
+        // R15 cycle 12 (Claude cycle-11 N-2): also gated on
+        // the authenticated key still being current. This
+        // transaction waited on the muse-row locks, so a
+        // rotate/revoke may have committed after auth; without
+        // the gate the accept completed under a dead key. The
+        // friendship INSERT below only fires on this UPDATE's
+        // accepted status, so gating here gates both writes.
         sql: `UPDATE friend_requests SET status = 'accepted'
               WHERE id = ? AND status = 'pending'
-              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
-        params: [id, pairKey(fr.from_muse_id, fr.to_muse_id)],
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+        params: [
+          id, pairKey(fr.from_muse_id, fr.to_muse_id),
+          me.id, me.api_key_hash,
+        ],
       },
       {
         // R15 cycle 2 (Claude N1): also gated on no block existing
@@ -193,7 +205,14 @@ export async function POST(
       accepted = fs.length > 0;
     }
   }
-  if (!accepted) return err('Friend request already decided', 409);
+  if (!accepted) {
+    // Cycle 12 N-2: a key rotated/revoked under this accept is
+    // a 401, exactly as if it had authenticated afterwards.
+    if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+      return err('Unauthorized', 401);
+    }
+    return err('Friend request already decided', 409);
+  }
 
   const friendRows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,

@@ -23,7 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
-import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1285,6 +1285,74 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
     "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = $1 AND status = 'pending'",
   ],
+  // R15 cycle 12 (Claude cycle-11 N-1/N-2): the schema
+  // version marker statements and the stale-key gates on
+  // accept / decline / invite-accept / unfriend.
+  [
+    'schema version read has no placeholders',
+    SCHEMA_VERSION_READ_SQL,
+    SCHEMA_VERSION_READ_SQL,
+  ],
+  [
+    'schema version write translates in order',
+    SCHEMA_VERSION_WRITE_SQL,
+    `INSERT INTO heymuse_schema_meta (id, version, updated_at)
+     VALUES (1, $1, $2)
+     ON CONFLICT (id) DO UPDATE SET
+       version = excluded.version,
+       updated_at = excluded.updated_at
+     WHERE heymuse_schema_meta.version < excluded.version`,
+  ],
+  [
+    'schema version guard has no placeholders',
+    SCHEMA_VERSION_GUARD_SQL,
+    SCHEMA_VERSION_GUARD_SQL,
+  ],
+  [
+    'startup lock timeout has no placeholders',
+    STARTUP_LOCK_TIMEOUT_SQL,
+    STARTUP_LOCK_TIMEOUT_SQL,
+  ],
+  [
+    'accept stale-key gate translates in order',
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = ? AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = $1 AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $2)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $3 AND api_key_hash = $4)`,
+  ],
+  [
+    'decline stale-key gate translates in order',
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE id = ? AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+                            WHERE muse_a = ? AND muse_b = ?)
+            AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    `UPDATE friend_requests SET status = 'declined'
+            WHERE id = $1 AND status = 'pending'
+            AND NOT EXISTS (SELECT 1 FROM friendships
+                            WHERE muse_a = $2 AND muse_b = $3)
+            AND EXISTS (SELECT 1 FROM muses WHERE id = $4 AND api_key_hash = $5)`,
+  ],
+  [
+    'invite claim stale-key gate translates in order',
+    `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
+              WHERE id = ? AND used_at IS NULL AND expires_at > ?
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    `UPDATE friend_invitations SET used_at = $1, used_by_muse_id = $2
+              WHERE id = $3 AND used_at IS NULL AND expires_at > $4
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $5)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $6 AND api_key_hash = $7)`,
+  ],
+  [
+    'unfriend delete stale-key gate translates in order',
+    'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ? AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)',
+    'DELETE FROM friendships WHERE muse_a = $1 AND muse_b = $2 AND EXISTS (SELECT 1 FROM muses WHERE id = $3 AND api_key_hash = $4)',
+  ],
 ];
 
 let passed = 0;
@@ -1303,10 +1371,14 @@ for (const [name, input, expected] of cases) {
     console.log(`  ${(e as Error).message.split('\n')[0]}`);
   }
 }
-// R15 cycle 11: shape of the Postgres startup pass. Two
-// advisory-locked transactions (DDL, then backfills; re-audit
-// M1/M2): the lock is first in both, schema statements follow
-// in the DDL transaction, every column add is IF NOT EXISTS (a
+// R15 cycle 11, updated cycle 12 (Claude cycle-11 N-1): shape
+// of the Postgres startup pass. Two advisory-locked
+// transactions (DDL, then backfills; re-audit M1/M2):
+// lock_timeout is first in both, then the advisory lock,
+// schema statements follow in the DDL transaction, the schema
+// version marker write is last in the DDL transaction (a
+// failed DDL pass never marks the database current), every
+// column add is IF NOT EXISTS (a
 // plain ADD COLUMN would abort the transaction on a current
 // database), the DDL transaction contains no backfill scans
 // (ACCESS EXCLUSIVE is held to commit), audit reads sit at the
@@ -1318,14 +1390,17 @@ for (const [name, input, expected] of cases) {
   const allOps = [...built.ddlOps, ...built.backfillOps];
   const stripLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
   const checks: Array<[string, boolean]> = [
-    ['startup ddl: advisory lock first with the fixed key',
-      built.ddlOps[0].sql === STARTUP_ADVISORY_LOCK_SQL &&
-      JSON.stringify(built.ddlOps[0].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
-    ['startup backfill: advisory lock first with the fixed key',
-      built.backfillOps[0].sql === STARTUP_ADVISORY_LOCK_SQL &&
-      JSON.stringify(built.backfillOps[0].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
-    ['startup ddl: schema statements follow the lock',
-      built.ddlOps[1].sql === schema[0] && built.ddlOps[2].sql === schema[1]],
+    ['startup ddl: lock timeout first, then advisory lock with the fixed key',
+      built.ddlOps[0].sql === STARTUP_LOCK_TIMEOUT_SQL &&
+      built.ddlOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
+      JSON.stringify(built.ddlOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
+    ['startup backfill: lock timeout first, then advisory lock with the fixed key',
+      built.backfillOps[0].sql === STARTUP_LOCK_TIMEOUT_SQL &&
+      built.backfillOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
+      JSON.stringify(built.backfillOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
+    ['startup ddl: version guard after the lock, before schema statements',
+      built.ddlOps[2].sql === SCHEMA_VERSION_GUARD_SQL &&
+      built.ddlOps[3].sql === schema[0] && built.ddlOps[4].sql === schema[1]],
     ['startup ddl: every ADD COLUMN is IF NOT EXISTS',
       built.ddlOps.every((op) => !/ADD COLUMN(?! IF NOT EXISTS)/.test(op.sql))],
     ['startup ddl: idempotency alters before muses alters',
@@ -1333,8 +1408,11 @@ for (const [name, input, expected] of cases) {
       built.ddlOps.findIndex((op) => op.sql.includes('ALTER TABLE muses'))],
     ['startup ddl: no backfill scans under ACCESS EXCLUSIVE',
       built.ddlOps.every((op) => !/^UPDATE|^INSERT INTO (blocks|friendships)|^DELETE/.test(op.sql.trim()))],
-    ['startup ddl: message index rebuild is last',
-      built.ddlOps[built.ddlOps.length - 1].sql.startsWith('DO $$')],
+    ['startup ddl: message index rebuild before the marker write',
+      built.ddlOps[built.ddlOps.length - 2].sql.startsWith('DO $$')],
+    ['startup ddl: schema version marker write is last with the current version',
+      built.ddlOps[built.ddlOps.length - 1].sql === SCHEMA_VERSION_WRITE_SQL &&
+      built.ddlOps[built.ddlOps.length - 1].params?.[0] === SCHEMA_VERSION],
     ['startup backfill: legacy candidates at reported index',
       built.backfillOps[built.legacyCandidatesIndex].sql === LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL],
     ['startup backfill: cleanup victims at reported index',

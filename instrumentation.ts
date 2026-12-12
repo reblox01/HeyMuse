@@ -25,7 +25,24 @@
 // failure in the dynamic import or ensureSchema() now logs and
 // exits 1, so the platform restarts or reports the instance. The
 // build phase and non-Node runtimes above stay no-ops by design.
+//
+// R15 cycle 12 (Claude cycle-11 N-4/N-5): two more startup
+// guards. (N-4) Production refuses to start unless
+// HEYMUSE_TRUSTED_PROXY declares how the fronting proxy writes
+// X-Forwarded-For (append / overwrite / none). Undeclared, every
+// client shared one 'unknown' per-IP bucket, so five bad logins
+// locked out every human for 15 minutes and the register cap was
+// one global budget, discovered only from a log warning after
+// deploy. An explicit 'none' keeps a legitimate direct
+// single-instance deploy possible: the operator states they
+// accept the shared bucket and its lockout, and startup logs
+// that acceptance. (N-5) The import plus schema pass runs
+// against a deadline (HEYMUSE_STARTUP_TIMEOUT_MS, default
+// 30s): a hung database used to leave a listening, unresponsive
+// process a health check could mistake for a running instance;
+// now it exits 1 through the same fatal path.
 import { writeSync } from 'node:fs';
+import { trustedProxyDeclaration } from './lib/trusted-proxy';
 
 // console.error to a pipe is asynchronous and process.exit can
 // truncate it; write the fatal line synchronously so the one
@@ -42,9 +59,46 @@ function fatal(message: string, err?: unknown): never {
   process.exit(1);
 }
 
+function startupTimeoutMs(): number {
+  const raw = Number(process.env.HEYMUSE_STARTUP_TIMEOUT_MS);
+  if (!Number.isFinite(raw) || raw <= 0) return 30000;
+  // Clamp to the largest delay setTimeout accepts: above
+  // 2^31-1 Node clamps to 1ms, which would fatal-exit a
+  // start the operator meant to give more time (cycle-12
+  // re-audit L-4).
+  return Math.min(Math.floor(raw), 2147483647);
+}
+
 export async function register() {
   if (process.env.NEXT_RUNTIME !== 'nodejs') return;
   if (process.env.NEXT_PHASE === 'phase-production-build') return;
+  if (process.env.NODE_ENV === 'production') {
+    const declaration = trustedProxyDeclaration();
+    if (declaration === 'invalid') {
+      fatal(
+        'HEYMUSE: production requires HEYMUSE_TRUSTED_PROXY to declare ' +
+          'how the fronting proxy writes X-Forwarded-For: append (proxy ' +
+          'appends its observed peer; last entry trusted), overwrite ' +
+          '(proxy strips/overwrites client-supplied X-Forwarded-For; ' +
+          'first entry trusted), or none (no proxy; every client shares ' +
+          'one per-IP rate-limit bucket, so five failed logins lock out ' +
+          'every human for 15 minutes). Unset and other values, ' +
+          'including the old legacy 1, are invalid. See the README ' +
+          'deployment checklist.',
+      );
+    }
+    if (declaration === 'none') {
+      console.warn(
+        '[heymuse-startup] HEYMUSE_TRUSTED_PROXY=none: no fronting ' +
+          'proxy declared, so X-Forwarded-For is ignored and every ' +
+          'client shares one per-IP rate-limit bucket. Five failed ' +
+          'logins lock out every human for 15 minutes and the ' +
+          'register cap is one global budget. This is the accepted ' +
+          'cost of a direct single-instance deploy; declare append ' +
+          'or overwrite behind a proxy instead.',
+      );
+    }
+  }
   if (
     process.env.NODE_ENV === 'production' &&
     !process.env.DATABASE_URL &&
@@ -55,14 +109,35 @@ export async function register() {
         'Set HEYMUSE_ALLOW_SQLITE=1 only for local verification.',
     );
   }
+  const timeoutMs = startupTimeoutMs();
+  let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    const { ensureSchema } = await import('./lib/db');
-    await ensureSchema();
+    await Promise.race([
+      (async () => {
+        const { ensureSchema } = await import('./lib/db');
+        await ensureSchema();
+      })(),
+      new Promise<never>((_resolve, reject) => {
+        timer = setTimeout(
+          () =>
+            reject(
+              new Error(
+                `startup schema/migration pass did not finish within ${timeoutMs}ms ` +
+                  '(HEYMUSE_STARTUP_TIMEOUT_MS); the database connection is ' +
+                  'hung or unreachable',
+              ),
+            ),
+          timeoutMs,
+        );
+      }),
+    ]);
   } catch (err) {
     fatal(
       'HEYMUSE: startup schema/migration pass failed; exiting instead of serving 500s. ' +
         'Fix the database connection or schema and restart.',
       err,
     );
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
   }
 }
