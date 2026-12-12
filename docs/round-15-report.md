@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers nine fix cycles, each followed by
+changed). This report covers ten fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -61,7 +61,17 @@ section for the current state:
   `f62bc6e`, reproduced live, and fixed; F-2 was already
   closed by cycle 5; F-3 (register existence oracle) is
   documented, not fixed, by instruction. See the Cycle 9
-  section at the end.
+  section below. GPT cycle-9 re-review: zero new findings.
+  Claude cycle-9 re-review: not ready to deploy, N-1 to
+  N-4 plus F-3 README gaps.
+- Cycle 10 (code commits on top of `aa199e9`, this report
+  commit last): Claude's cycle-9 findings N-1 to N-4,
+  F-3 documentation completion, and doc nits. N-2 (revoke
+  decline without pair locks) and N-1 (accept false-200
+  shape) fixed; N-4 warning plus deployment requirement,
+  limits unrelaxed; N-3 documented as a deployment shape,
+  no advisory lock built. See the Cycle 10 section at the
+  end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -1949,6 +1959,267 @@ as approval for it has not arrived.
   the hard-block design currently makes decline and
   unfriend final, and cycle 4's confirmation step is the
   mitigation until that decision lands.
+- **Branch protection.** `main` has none, so red CI does
+  not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 10 (12 Dec 2026): Claude cycle-9 findings N-1 to N-4
+
+Branch `fix/round-15`, continued on top of cycle 9
+(`aa199e9`). Pushed to origin, not merged, not deployed.
+Claude's cycle-9 re-review of `aa199e9` landed 12 Dec
+01:05 local: not ready to deploy, top blockers real Neon
+unverified, server-side approval enforcement not built
+(product decision, untouched by instruction), and N-2
+leaving the F-1 state reachable on Postgres with silent
+cold-start deletion. GPT's cycle-9 review found zero new
+findings, so these items are Claude-only; each was
+verified against the code at `aa199e9` before fixing.
+Unblock and branch protection also untouched (product/
+release decisions). Neon live verification stays open;
+the local Postgres stand-in harness was not built, as
+approval for it has not arrived.
+
+## Per-finding status against HEAD aa199e9
+
+- **N-2 (Low, Postgres-only): held by reading.**
+  `revokeOps` declined outgoing pending requests with no
+  pair lock; its friendship gate evaluates against a
+  statement-time snapshot on Postgres, so a concurrent
+  redemption by the revoked key could land a friendship
+  beside a declined row, deleted silently at cold start.
+  Not reproducible on SQLite (writers serialise); the
+  shape is the same one pair locks closed elsewhere.
+- **N-1 (Low, latent): held, narrower than stated.** The
+  accept UPDATE was not block-gated while the friendship
+  INSERT was, so success from the UPDATE rowcount could
+  diverge. The `isBlocked` pre-check already refused the
+  planted shape and every block writer takes the pair
+  lock, so the false 200 was not constructible from
+  normal paths; the gate was still missing in the
+  transaction itself.
+- **N-4 (Low): held, mechanism refined live.** Headerless
+  clients share one per-IP bucket. The cycle-10 probe
+  proved Next fills an absent `X-Forwarded-For` with the
+  socket address, so behind a non-appending proxy the
+  shared bucket is the proxy's address, indistinguishable
+  from a direct client; only an empty/garbage header
+  reaches the literal `unknown` bucket.
+- **N-3 (Low-Medium, hosting-dependent): held.**
+  `instrumentation.ts` runs the full startup pass
+  (schema, migrations, backfills, destructive cleanup)
+  on every process start, unserialised across instances.
+- **F-3 documentation: held.** README omitted the
+  register oracle entirely, its register row lacked
+  `invite_code`, and squatting was unnamed anywhere.
+- **Doc nits: held** (openapi invite-accept resolution,
+  per-key limit wording, README stray reference and
+  revoke rows, Neon project statements).
+
+## What changed, per item
+
+### 1. N-2: revoke pair-locks its outgoing pairs; startup cleanup logs (`dcf10ea`, `4c5232e`)
+- Revoke now takes the pair lock for every pair with an
+  outgoing pending request first, locks in global
+  pair_key order before the muses row (same order
+  friend-request create takes: pair, then muse; rotate
+  takes only the muses row, so no cycle; two revokes lock
+  overlapping pairs in the same order). Both revoke
+  routes share `revokeMuseKey`, so the lock set cannot
+  drift between them.
+- The decline is restricted to the locked recipient set.
+  A request created after the recipient read is not
+  declined unlocked; `revokeMuseKey` re-reads and retries
+  with the expanded set (bounded, 3 rounds). Convergence:
+  round 1 replaces the key hash, after which no new
+  create can land under the old key. This is the
+  structural closure of the re-audit's R15-C10-01
+  residual (create-after-read plus redemption straddling
+  an unlocked decline), fixed in `4c5232e` after the
+  re-audit found the first cut's residual comment
+  understated it.
+- Startup backfill and cleanup now log before deleting:
+  per-row warn only for a promotion beside a live
+  friendship plus one summary line for routine promotions
+  (revoke declines are promoted to blocks once at the
+  next restart, recorded blocker is the recipient who
+  never declined; summarised so the warn log stays
+  readable, R15-C10-02), and one line per friendship the
+  cleanup deletes, aggregated across block directions,
+  with a count line that also fires on unknown Neon
+  rowCount (R15-C10-03). Deletion semantics unchanged:
+  blocked means not friends, and keeping the friendship
+  would undo a decline or unfriend. Proven live in the
+  phase-2 server log: 1 beside-friendship promotion line,
+  summary of 11 promotions, 2 deletions named, count
+  line exact.
+- Probe: revoke racing redemption over 10 fresh pairs
+  never ends with a friendship beside a declined row or
+  a block, rechecked after restart in phase 2. SQLite
+  pins the invariant, not the Postgres interleaving.
+
+### 2. N-1: accept UPDATE block-gated (`dcf10ea`)
+- The UPDATE now carries the same `NOT EXISTS` blocks
+  gate as the friendship INSERT, so the rowcount success
+  is computed from cannot diverge from the insert. No
+  false refusal: a pending row beside a friendship with
+  no block still accepts 200 (re-audit proved live,
+  including after sender revoke). Probe: planted block
+  beside pending request accepts 409, request stays
+  pending, no friendship.
+
+### 3. N-4: shared-bucket warning and proxy requirement (`dcf10ea`, `558c4fa`)
+- Limits deliberately not relaxed for headerless clients:
+  that would trade the lockout for an unlimited-
+  registration hole exactly when the proxy is
+  misconfigured. `clientIp` logs a one-time production
+  warning on an empty/garbage header (the only shape
+  reaching `unknown` under Next, per the live probe);
+  the real control is the deployment checklist, which
+  now makes an XFF-appending proxy a MUST and explains
+  the shared bucket. Probe pins the behaviour: five
+  headerless registrations 201, sixth 429, one bucket.
+  Unit case pins last-entry selection, `unknown`, and
+  the once-only warning.
+
+### 4. N-3: deployment shape documented, no advisory lock built (`558c4fa`)
+- The Neon HTTP driver has no session, so a Postgres
+  advisory lock cannot be held across the startup pass
+  without a new connection path, and a lease-table lock
+  would add its own failure modes, untestable here
+  without live Neon. That is not a genuinely low-risk
+  local change, so none was built. The README checklist
+  now states the supported shape precisely: single
+  instance; every instance runs the full pass on its own
+  start, idempotent in effect; concurrent cold starts
+  racing each other are unsupported. Revisit if a
+  multi-instance shape is chosen, with live Neon
+  available to prove the lock.
+
+### 5. F-3 documentation completion and doc nits (`558c4fa`, `4c5232e`)
+- README register row gains `invite_code`; Known gaps
+  gains the register oracle and squatting entry (shared
+  invite code, so the audience is every invited user;
+  owner later gets the decoy unknowingly); openapi
+  register description gains the same squatting note.
+  No email verification built; closing F-3 still needs
+  it, a product change.
+- Openapi invite-accept mentions pending-request
+  resolution; rate-limit wording is per Muse (not per
+  key) in README, openapi, and the connector doc, which
+  is what the bucket keys enforce; README revoke rows
+  and openapi revoke descriptions mention declining
+  outgoing pending requests, with the already-friends
+  exception; stray Known gaps reference removed; the
+  deleted round-12 probe project and the existing
+  `heymuse-r15-verify` project are reconciled as
+  different projects in README and `lib/db.ts`.
+
+### 6. Re-audit findings (`4c5232e`)
+- RedMuse re-audit of `dcf10ea` + `558c4fa` (record in
+  `~/workspace/redmuse/redmuse-runs/heymuse-r15-cycle10-reaudit/`):
+  N-2 closed for locked pairs with sound lock ordering,
+  N-1 closed with no false refusal, N-4 as claimed, N-3
+  documented honestly, F-3/nits matched code; 0 critical/
+  high/medium, 1 Low, 5 Info.
+- R15-C10-01 (Low) fixed structurally as above
+  (restricted decline plus bounded retry rounds), not
+  just reworded. R15-C10-02 (promotion log flooding and
+  blocker misattribution) and R15-C10-03 (duplicate
+  victim lines, silent -1 corner) fixed in the logging.
+  R15-C10-05 doc leftovers fixed (openapi clause,
+  connector per-key wording, N-3 scaling wording, two
+  stale comments). R15-C10-06 warning text now says
+  empty/garbage header.
+- Info accepted: R15-C10-04, revoke lock set and Neon
+  transaction size unbounded in outgoing pending count
+  (creation capped 20/hour per Muse, so a harmful size
+  takes long accumulation; chunking shape noted in the
+  audit record for before real users); the pre-existing
+  revoke-vs-own-invite-redemption Postgres deadlock
+  shape outside the lock set (40P01 maps to retryable
+  503, both retries consistent, predates cycle 10).
+
+## Verification (all run for real, final code)
+- Lib suites **467/467** (to-postgres 208,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and
+  production build green. Logs in
+  `~/workspace/heymuse-loadtest-results/cycle10-*.log`.
+- Legacy fixture **9/9** locally and in CI (fixture step
+  confirmed in the CI log at `558c4fa`; final HEAD run
+  verified on GitHub before report-back).
+- Live probe (prod server, fresh SQLite): phase 1
+  **51/51**, phase 2 after restart **9/9**, including
+  N-1 planted-block accept, N-2 revoke-vs-redemption
+  rounds with restart invariant, N-4 shared bucket.
+  Startup logging proven from the phase-2 server log.
+  Abort harness **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x 30s
+  **95.19 req/s, p50 4.3ms, p95 161.7ms, 2951/2951
+  rows**; ramps 306-427/s, rows equal 201s at every
+  level including ramp-400 4000/4000 (ramp-50 recorded
+  3 client-side status 0 with rows matching its 497
+  201s, as observed); race exactly 60 admitted/60 rows;
+  idem 1 id/1 row; iplayer 60x401 + 1x429, valid key
+  200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle10.json`.
+  No regression; this cycle's changes are off the DM
+  path.
+- Honest evidence limit, same as cycles 3-9: concurrent
+  regressions run on SQLite, where writers already
+  serialise; they pin invariants and status codes, not
+  Postgres READ COMMITTED interleavings. Lock/gate SQL
+  translation is pinned by to-postgres cases; the
+  Postgres serialisation argument is code review plus
+  re-audit semantics check. A real concurrent run
+  against Postgres stays open with live Neon
+  verification.
+- Standing `data/heymuse.db` restored byte-exact
+  (md5 `537281c12eb12901a33a6f17ee172feb`) after
+  suites/probe/abort/legacy/load. Scratch servers
+  stopped, ports free, tree clean except this report.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-9 that still applies.
+- N-3 concurrent cold starts unsupported (above);
+  single-instance shape until a lock can be proven on
+  live Neon.
+- N-4 shared bucket if the proxy does not append XFF;
+  checklist requirement is the control, limits stay.
+- R15-C10-04 unbounded revoke batch; pre-existing
+  revoke-vs-own-invite deadlock shape surfacing as
+  retryable 503.
+
+## Left open
+- **Neon live verification (blocked, not done).** Project
+  `heymuse-r15-verify` still exists at $0, not deleted
+  (deletion needs an explicit yes). The console route
+  timed out without sign-in and is not retried; the
+  connection string has no sanctioned path to the VM.
+  Still to run when a channel exists: full suite plus
+  abort harness against live Neon, the concurrent
+  pair-lock, invite-create, friend-request-create, and
+  revoke-vs-redemption regressions against real
+  Postgres, rowCount -1 probe, `setTypeParser` live
+  check, transaction statements, index migration and
+  old-database migration on Postgres, then delete the
+  project. A local Postgres 16 stand-in concurrency
+  harness has been offered as a one-tap; not built
+  without approval.
+- **Server-side approval enforcement (GPT R15-01,
+  Claude blocker 2).** Product-model decision pending;
+  not built this cycle by instruction. Docs do not
+  overpromise, so it can be an accepted phase-1 risk if
+  decided explicitly; if human approval is promised as a
+  technical guarantee, enforcement is required first.
+- **Unblock / block-non-friend (B-4).** Product decision;
+  decline and unfriend remain final hard blocks.
 - **Branch protection.** `main` has none, so red CI does
   not mechanically block a merge. Release-control
   decision, not changed this cycle.
