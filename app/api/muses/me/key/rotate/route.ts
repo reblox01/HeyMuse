@@ -1,5 +1,5 @@
 import { dbQuery, dbTransaction, isSqliteBusy, resolveLanded } from '@/lib/db';
-import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, json, newApiKey } from '@/lib/helpers';
+import { KEY_EXPIRY_MS, dbErrorResponse, err, getAuthMuse, hashApiKey, isRetryableDbError, json, newApiKey } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/rotate (H-10): issue a fresh API key and
@@ -80,6 +80,13 @@ export async function POST(req: Request) {
   const newKeyHash = hashApiKey(apiKey);
   const expiresAt = Date.now() + KEY_EXPIRY_MS;
   let result: { changes: number };
+  // R15 cycle 11 (Claude cycle-10 review, Low): a deadlock or
+  // busy victim here left the old key live and answered 503 for
+  // the caller to retry. The transaction is idempotent to retry
+  // (same new key, UPDATE gated on the old hash), so retry
+  // retryable failures internally, bounded; only a persistent
+  // failure surfaces.
+  for (let attempt = 1; ; attempt++) {
   try {
     const results = await dbTransaction([
       {
@@ -107,10 +114,16 @@ export async function POST(req: Request) {
       },
     ]);
     result = results[0]!;
+    break;
   } catch (e) {
+    if (isRetryableDbError(e) && attempt < 4) {
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
+      continue;
+    }
     // L11: a busy database is retryable, not a 500.
     if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
     throw e;
+  }
   }
   // N-R4-04: resolveLanded runs the follow-up read only when
   // changes is -1 (see below); a definite 0 (lost race) still 409s

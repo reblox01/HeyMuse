@@ -8,7 +8,7 @@ import {
   json,
   newId,
   pairKey,
-  pairLockOps,
+  pairMuseLockOps,
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
@@ -119,8 +119,11 @@ export async function POST(
       // row lock alone did not serialise this accept against an
       // unfriend (the unfriend DELETE runs before its request
       // UPDATE, so it could miss this accept's uncommitted
-      // friendship row and still commit the block).
-      ...pairLockOps(fr.from_muse_id, fr.to_muse_id),
+      // friendship row and still commit the block). Cycle 11:
+      // both muse rows next (pairMuseLockOps), so the request
+      // update below never precedes a wait on a muse row held
+      // by a rotate/revoke that is waiting on this request row.
+      ...pairMuseLockOps(fr.from_muse_id, fr.to_muse_id),
       {
         // R15 cycle 10 (Claude cycle-9 N-1, Low, latent): the
         // UPDATE is gated on no block for the pair, matching
@@ -163,8 +166,8 @@ export async function POST(
   } catch (e) {
     return dbErrorResponse(e);
   }
-  let accepted = results[2].changes === 1;
-  if (!accepted && results[2].changes === -1) {
+  let accepted = results[4].changes === 1;
+  if (!accepted && results[4].changes === -1) {
     // Neon reports an unknown rowCount (-1): verify with a follow-up
     // read. The accept succeeded only if the request is accepted AND
     // the friendship row exists; otherwise the 409 below stands. On

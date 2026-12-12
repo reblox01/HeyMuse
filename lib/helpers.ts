@@ -209,16 +209,54 @@ export function err(message: string, status: number): Response {
  * order changes nothing for unique violations, which still map to 409
  * below.
  */
+export function isRetryableDbError(e: unknown): boolean {
+  if (isSqliteBusy(e)) return true;
+  const pgCode = (e as { code?: unknown } | null)?.code;
+  return pgCode === '40P01' || pgCode === '40001';
+}
+
+/**
+ * R15 cycle 11 (Claude cycle-10 review, Low): revoke replaced the
+ * key hash but could not finish declining every actionable
+ * outgoing pending request. Thrown by revokeMuseKey instead of
+ * the old warn-and-return-success, so the caller is told the
+ * cleanup is incomplete; the key itself is already dead, and
+ * retrying the revoke from the human session finishes the
+ * cleanup (the Muse-key route cannot retry, its key is gone).
+ */
+export class RevokeIncompleteError extends Error {
+  readonly remaining: number;
+  constructor(museId: string, remaining: number) {
+    super(
+      remaining > 0
+        ? `revoke for ${museId}: key revoked but ${remaining} outgoing ` +
+            'pending request(s) still actionable after bounded retries'
+        : `revoke for ${museId}: key revoked but outgoing-request ` +
+            'cleanup did not finish (remaining count unknown)',
+    );
+    this.name = 'RevokeIncompleteError';
+    this.remaining = remaining;
+  }
+}
+
 export function dbErrorResponse(e: unknown): Response {
+  if (e instanceof RevokeIncompleteError) {
+    console.warn('[heymuse-revoke]', e.message);
+    return err(
+      'Key revoked, but outgoing friend-request cleanup is ' +
+        'incomplete; retry the revoke from the human session to finish it',
+      503,
+    );
+  }
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   // R15 cycle 3 re-audit C3-02: a Postgres deadlock (40P01) or
-  // serialisation failure (40001) is retryable, not a 500. The
-  // known cycle is revoke vs invite redemption of the revoked
-  // Muse's own invite for a pair outside the revoke lock set
-  // (claim holds the invitation row and waits on the friendship
-  // FK, revoke waits on the invitation row for its unused-invite
-  // DELETE); Postgres aborts one side, and the retry succeeds. Mapping it here covers every route that
-  // funnels through dbErrorResponse.
+  // serialisation failure (40001) is retryable, not a 500.
+  // Postgres aborts one side, and the retry succeeds. Cycle 11
+  // closed the pair/key lock cycles (pairMuseLockOps); the
+  // startup pass against live traffic can still deadlock and
+  // retries internally (lib/db.ts), and this mapping stays as
+  // the safety net for any residual shape, covering every
+  // route that funnels through dbErrorResponse.
   const pgCode = (e as { code?: unknown } | null)?.code;
   if (pgCode === '40P01' || pgCode === '40001') {
     return err('Database is busy, retry shortly', 503);
@@ -368,6 +406,60 @@ export function museLockOp(museId: string): TxOp {
 }
 
 /**
+ * R15 cycle 11 (Claude cycle-10 review, Low, fix before deploy):
+ * the lock prefix for every pair transaction: the pair lock, then
+ * BOTH muses' rows in sorted id order, before any child row
+ * (friend_requests, friend_invitations, friendships, blocks) is
+ * touched.
+ *
+ * Why both muses, not just the actor: child inserts and updates
+ * carry foreign keys to muses(id), and Postgres takes a KEY SHARE
+ * lock on the referenced muses row for each FK check. KEY SHARE
+ * conflicts with the FOR UPDATE lock rotate/revoke hold on that
+ * row. Before this, invite accept and request accept took only
+ * the pair lock, then locked a child row (the invitation claim,
+ * the request update) and only reached the muses rows implicitly
+ * through the friendship insert's FK checks. A concurrent rotate
+ * or revoke of either muse held that muses row and then waited
+ * to delete or decline the same child row: a deadlock cycle,
+ * reproduced by Claude on Postgres 16 in roughly 5-9 of 150
+ * races, with the rotate/revoke as victim and the old key left
+ * live. Decline (block insert FK), unfriend (block insert FK
+ * after the request update) and friend-request create (request
+ * insert FK to the recipient, whose rotate deletes outgoing
+ * requests) have the same shape, so all five take this prefix;
+ * Claude named the first two, the graph audit found the rest.
+ *
+ * Global lock order after this change, every pair/key
+ * transaction (DM sends are the stated exception below):
+ *   1. pair_locks rows, in pair_key order (revoke takes many;
+ *      the pair transactions take one);
+ *   2. muses rows, in sorted id order (pair transactions take
+ *      both of the pair; invite create, rotate and revoke take
+ *      their own one; revoke takes its pair locks first, so it
+ *      never waits on a muse while holding a child row);
+ *   3. child rows (invitations, requests, friendships, blocks).
+ * No transaction takes a lock from an earlier class after a
+ * later one, and within each class the order is a global sort,
+ * so no wait cycle can form among these transactions. A pair
+ * transaction waiting on a muse row holds no child row yet, so
+ * the rotate/revoke holding that muse row can always finish its
+ * child deletes and commit. Single-row muses updates (profile,
+ * claim) take only that row and wait on nothing else. DM sends
+ * sit outside this order (rate bucket, idempotency row, FK
+ * check on the sender, message row) but cannot cycle against
+ * it: no pair/key transaction ever waits on a rate,
+ * idempotency, or message row. Their one lock interaction is
+ * with the Postgres startup pass, which retries on deadlock
+ * (lib/db.ts). On SQLite the ops are harmless: BEGIN IMMEDIATE
+ * serialises writers.
+ */
+export function pairMuseLockOps(a: string, b: string): TxOp[] {
+  const [first, second] = [a, b].sort();
+  return [...pairLockOps(a, b), museLockOp(first), museLockOp(second)];
+}
+
+/**
  * R15 cycle 2 (Claude N1): the unfriend transaction, shared by the
  * Muse-key route (POST /api/friends/:friendId/unfriend) and the
  * human-session route (POST /api/human/muses/:id/friends/:friendId/
@@ -389,8 +481,9 @@ export function unfriendOps(blockerId: string, friendId: string): TxOp[] {
   const pk = pairKey(blockerId, friendId);
   return [
     // R15 cycle 3 (GPT R15-C2-01): serialise against invite
-    // redemption / request accept for the same pair.
-    ...pairLockOps(blockerId, friendId),
+    // redemption / request accept for the same pair. Cycle 11:
+    // both muse rows too, before the child rows (pairMuseLockOps).
+    ...pairMuseLockOps(blockerId, friendId),
     {
       sql: 'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ?',
       params: [a, b],
@@ -547,34 +640,70 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
  * lock set can never drift between them.
  */
 export async function revokeMuseKey(museId: string): Promise<void> {
-  for (let round = 1; round <= 3; round++) {
-    const rows = await dbQuery<{ to_muse_id: string }>(
-      "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
-      [museId],
-    );
-    await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
-    const actionable = await dbQuery<{ to_muse_id: string }>(
-      `SELECT to_muse_id FROM friend_requests
-       WHERE from_muse_id = ? AND status = 'pending'
-       AND NOT EXISTS (SELECT 1 FROM friendships
-         WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
-                             THEN friend_requests.from_muse_id
-                             ELSE friend_requests.to_muse_id END
-           AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
-                             THEN friend_requests.to_muse_id
-                             ELSE friend_requests.from_muse_id END)`,
-      [museId],
-    );
-    if (actionable.length === 0) return;
-    if (round === 3) {
-      console.warn(
-        `[heymuse-revoke] ${actionable.length} outgoing pending request(s) ` +
-          `for ${museId} still actionable after 3 revoke rounds; ` +
-          'the key is revoked, the rows stay pending and acceptable ' +
-          'only until a later revoke or decline',
+  // R15 cycle 11 (Claude cycle-10 review, Low): the whole
+  // operation is not one transaction (the lock set is read
+  // between rounds), so a later round could fail after round 1
+  // already replaced the key hash, and the bounded-rounds exit
+  // used to warn and still answer { revoked: true }: a
+  // half-success reported as success. Two changes, semantics
+  // unchanged (decline, never delete: the declined rows are
+  // promoted to hard blocks at the next startup, and deleting
+  // them like rotate does would lose that protection for a key
+  // that may have been compromised):
+  //   1. a retryable failure (deadlock, serialisation, SQLite
+  //      busy) in any round retries the round instead of
+  //      surfacing, since every round is idempotent (the hash
+  //      is replaced again, deletes and declines re-run);
+  //   2. actionable rows surviving the bounded attempts throw
+  //      RevokeIncompleteError, mapped to an explicit 503, so
+  //      incomplete cleanup is never reported as success. The
+  //      human-session revoke can be retried to finish it.
+  const MAX_ATTEMPTS = 6;
+  let lastActionable = 0;
+  let completedTx = false;
+  for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
+    try {
+      const rows = await dbQuery<{ to_muse_id: string }>(
+        "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
+        [museId],
       );
+      await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
+      completedTx = true;
+      const actionable = await dbQuery<{ to_muse_id: string }>(
+        `SELECT to_muse_id FROM friend_requests
+         WHERE from_muse_id = ? AND status = 'pending'
+         AND NOT EXISTS (SELECT 1 FROM friendships
+           WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.from_muse_id
+                               ELSE friend_requests.to_muse_id END
+             AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.to_muse_id
+                               ELSE friend_requests.from_muse_id END)`,
+        [museId],
+      );
+      if (actionable.length === 0) return;
+      lastActionable = actionable.length;
+    } catch (e) {
+      if (!isRetryableDbError(e)) {
+        // Re-audit L1: after a completed round the key is dead,
+        // so any later failure is incomplete cleanup, not an
+        // ambiguous 500 the Muse-key caller cannot act on.
+        if (completedTx) throw new RevokeIncompleteError(museId, lastActionable);
+        throw e;
+      }
+      if (attempt === MAX_ATTEMPTS) {
+        // A completed round means the key is already dead; say
+        // the cleanup is incomplete rather than a generic busy
+        // the Muse-key caller cannot act on.
+        if (completedTx) throw new RevokeIncompleteError(museId, lastActionable);
+        throw e;
+      }
+    }
+    if (attempt < MAX_ATTEMPTS) {
+      await new Promise((resolve) => setTimeout(resolve, 25 * attempt));
     }
   }
+  throw new RevokeIncompleteError(museId, lastActionable);
 }
 
 /**

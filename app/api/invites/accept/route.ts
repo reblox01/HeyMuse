@@ -47,7 +47,7 @@ import {
   json,
   newId,
   pairKey,
-  pairLockOps,
+  pairMuseLockOps,
 } from '@/lib/helpers';
 import { readBody } from '@/lib/body';
 
@@ -125,8 +125,12 @@ export async function POST(req: Request) {
       // block check, an unfriend could commit the block, and the
       // friendship INSERT would recreate the friendship after the
       // block. With the lock, the claim gate evaluates against
-      // committed state. Results shift by the two lock ops.
-      ...pairLockOps(me.id, invite.from_muse_id),
+      // committed state. Cycle 11: both muse rows next
+      // (pairMuseLockOps), so the invitation claim never
+      // precedes a wait on the inviter's muse row held by a
+      // rotate/revoke waiting to delete this invitation.
+      // Results shift by the four lock ops.
+      ...pairMuseLockOps(me.id, invite.from_muse_id),
       {
         sql: `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
               WHERE id = ? AND used_at IS NULL AND expires_at > ?
@@ -161,8 +165,8 @@ export async function POST(req: Request) {
   } catch (e) {
     return dbErrorResponse(e);
   }
-  let claimed = results[2].changes === 1;
-  if (!claimed && results[2].changes === -1) {
+  let claimed = results[4].changes === 1;
+  if (!claimed && results[4].changes === -1) {
     // Neon reports an unknown rowCount (-1): verify with a follow-up
     // read. If this request claimed the token, the friendship row is
     // there too (same transaction); if either is missing, the claim

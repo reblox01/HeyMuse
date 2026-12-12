@@ -8,10 +8,9 @@ import {
   isPlainObject,
   isValidMuseId,
   json,
-  museLockOp,
   newId,
   pairKey,
-  pairLockOps,
+  pairMuseLockOps,
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 import { readBody } from '@/lib/body';
@@ -91,8 +90,8 @@ export async function POST(req: Request) {
     // isBlocked check above and this insert still refuses the
     // request (changes === 0 -> the same 409 below).
     // R15 cycle 9 re-audit (R15-C9-01, Low): the create also takes
-    // the muse-row lock (after the pair lock, the same order
-    // accept/decline reach the muses row) and gates the insert on
+    // the muse-row locks (after the pair lock; cycle 11 locks both
+    // muses, pairMuseLockOps) and gates the insert on
     // the authenticated key still being current, like invite
     // creation since cycle 5. Without it, a create that
     // authenticated under a stolen key and inserted after the
@@ -112,8 +111,11 @@ export async function POST(req: Request) {
       // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the
       // block gate below evaluates against committed state even
       // when an unfriend/decline for this pair is in flight.
-      ...pairLockOps(me.id, toId),
-      museLockOp(me.id),
+      // Cycle 11: both muse rows next (pairMuseLockOps), not
+      // just the sender's: the insert's FK check on the
+      // recipient could otherwise wait on the recipient's
+      // rotate while that rotate waits on this request row.
+      ...pairMuseLockOps(me.id, toId),
       {
         sql: `INSERT INTO friend_requests (id, from_muse_id, to_muse_id, pair_key, status, created_at)
               SELECT ?, ?, ?, ?, 'pending', ?
@@ -129,7 +131,7 @@ export async function POST(req: Request) {
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[3].changes === 0) {
+  if (results[4].changes === 0) {
     // Cycle 9: say which gate refused. A key rotated/revoked
     // under this create is a 401, exactly as if the create had
     // authenticated after the rotate; already-friends is the
@@ -146,7 +148,7 @@ export async function POST(req: Request) {
     }
     return err('Friend request was declined and cannot be re-sent', 409);
   }
-  if (results[3].changes === -1) {
+  if (results[4].changes === -1) {
     // Neon rowCount unknown (-1): verify the insert landed with a
     // follow-up read instead of answering 201 for a request the
     // block gate may have refused (same pattern as invite accept).

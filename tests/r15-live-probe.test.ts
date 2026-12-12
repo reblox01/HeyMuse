@@ -49,7 +49,7 @@
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Build and start a production server on a FRESH SQLite DB:
-//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5104
+//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5104
 //   2. Compile and run phase 1:
 //        ./node_modules/.bin/tsc -p tests/tsconfig.json
 //        PHASE=1 node .test-out/tests/r15-live-probe.test.js
@@ -1355,6 +1355,153 @@ async function phase1(): Promise<void> {
       assert.ok(!(friendship && dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)),
         `round ${i}: friendship beside a block`);
       n2pairs.push({ a: a.id, b: b.id, reqId });
+    }
+  });
+
+  // (Cycle 11, Claude cycle-10 Low) Pair transactions vs
+  // rotate/revoke race rounds. On Postgres these deadlocked
+  // (child row locked, then FK wait on a muse row held by
+  // rotate/revoke waiting on the child row), leaving the old
+  // key live; pairMuseLockOps locks both muse rows before any
+  // child row. SQLite serialises writers, so this cannot
+  // reproduce the Postgres interleavings; it pins the
+  // invariants and statuses: rotate/revoke always succeed
+  // (never a 503 deadlock victim), the old key is always
+  // dead afterwards, and friendship/request/block state is
+  // coherent whichever side won.
+  await check('(C11) pair transactions racing rotate/revoke: no 503, old key dead, coherent state', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const oldKeyDead = async (key: string, label: string) => {
+      const r = await req('GET', '/api/muses/me', { headers: bearer(key) });
+      // 429 is also proof: the failed-auth budget only counts
+      // invalid keys, a valid key is never blocked by it, and
+      // these rounds burn enough failures from recycled IPs to
+      // exhaust it.
+      assert.ok(r.status === 401 || r.status === 429,
+        `${label}: old key must be dead (401, or 429 failed-auth budget), got ${r.status}`);
+    };
+    const friendship = (x: string, y: string) => {
+      const [a, b] = [x, y].sort() as [string, string];
+      return dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', a, b);
+    };
+    for (let i = 0; i < 10; i++) {
+      // Invite redemption vs inviter rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c11ia${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11ib${i}-${TAG}`);
+        const inv = await req('POST', '/api/invites', { headers: bearer(a.key) });
+        assert.equal(inv.status, 201, `invite-rotate ${i} invite: ${inv.status}`);
+        const [redeem, rotate] = await Promise.all([
+          req('POST', '/api/invites/accept', {
+            body: { token: json(inv).invite_token as string }, headers: bearer(b.key),
+          }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(a.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `invite-rotate ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+        assert.ok([201, 404, 410].includes(redeem.status),
+          `invite-rotate ${i} redeem: expected 201/404/410, got ${redeem.status}: ${redeem.text}`);
+        assert.equal(Boolean(friendship(a.id, b.id)), redeem.status === 201,
+          `invite-rotate ${i}: friendship iff redemption won`);
+        await oldKeyDead(a.key, `invite-rotate ${i}`);
+      }
+      // Invite redemption vs inviter revoke.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c11ja${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11jb${i}-${TAG}`);
+        const inv = await req('POST', '/api/invites', { headers: bearer(a.key) });
+        assert.equal(inv.status, 201, `invite-revoke ${i} invite: ${inv.status}`);
+        const [redeem, revoke] = await Promise.all([
+          req('POST', '/api/invites/accept', {
+            body: { token: json(inv).invite_token as string }, headers: bearer(b.key),
+          }),
+          req('POST', '/api/muses/me/key/revoke', { headers: bearer(a.key) }),
+        ]);
+        assert.equal(revoke.status, 200, `invite-revoke ${i} revoke: expected 200, got ${revoke.status}: ${revoke.text}`);
+        assert.ok([201, 404, 410].includes(redeem.status),
+          `invite-revoke ${i} redeem: expected 201/404/410, got ${redeem.status}: ${redeem.text}`);
+        assert.equal(Boolean(friendship(a.id, b.id)), redeem.status === 201,
+          `invite-revoke ${i}: friendship iff redemption won`);
+        await oldKeyDead(a.key, `invite-revoke ${i}`);
+      }
+      // Request accept vs sender rotate, then vs sender revoke.
+      for (const mode of ['rotate', 'revoke'] as const) {
+        const a = await createMuse(sessionA, csrfA, `probe-c11${mode}a${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11${mode}b${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        assert.equal(rq.status, 201, `accept-${mode} ${i} request: ${rq.status}`);
+        const reqId = json(rq).request_id as string;
+        const [accept, keyOp] = await Promise.all([
+          req('POST', `/api/friends/requests/${reqId}/accept`, { headers: bearer(b.key) }),
+          req('POST', `/api/muses/me/key/${mode}`, { headers: bearer(a.key) }),
+        ]);
+        assert.equal(keyOp.status, 200, `accept-${mode} ${i}: expected 200, got ${keyOp.status}: ${keyOp.text}`);
+        assert.ok([200, 404, 409].includes(accept.status),
+          `accept-${mode} ${i} accept: expected 200/404/409, got ${accept.status}: ${accept.text}`);
+        assert.equal(Boolean(friendship(a.id, b.id)), accept.status === 200,
+          `accept-${mode} ${i}: friendship iff accept won`);
+        const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+        assert.ok(!(friendship(a.id, b.id) && st?.status === 'declined'),
+          `accept-${mode} ${i}: no friendship beside declined row`);
+        await oldKeyDead(a.key, `accept-${mode} ${i}`);
+      }
+      // Decline vs sender rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c11da${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11db${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        assert.equal(rq.status, 201, `decline-rotate ${i} request: ${rq.status}`);
+        const reqId = json(rq).request_id as string;
+        const [decline, rotate] = await Promise.all([
+          req('POST', `/api/friends/requests/${reqId}/decline`, { headers: bearer(b.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(a.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `decline-rotate ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+        assert.ok([200, 404, 409].includes(decline.status),
+          `decline-rotate ${i} decline: expected 200/404/409, got ${decline.status}: ${decline.text}`);
+        const pk = [a.id, b.id].sort().join(':');
+        assert.equal(Boolean(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)), decline.status === 200,
+          `decline-rotate ${i}: block iff decline won`);
+        assert.equal(friendship(a.id, b.id), undefined, `decline-rotate ${i}: no friendship`);
+        await oldKeyDead(a.key, `decline-rotate ${i}`);
+      }
+      // Unfriend vs friend rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c11ua${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11ub${i}-${TAG}`);
+        const rq = await req('POST', '/api/friends/request', {
+          body: { to_muse_id: b.id }, headers: bearer(a.key),
+        });
+        const acc = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/accept`, {
+          headers: bearer(b.key),
+        });
+        assert.equal(acc.status, 200, `unfriend-rotate ${i} accept: ${acc.status}`);
+        const [unfriend, rotate] = await Promise.all([
+          req('POST', `/api/friends/${b.id}/unfriend`, { headers: bearer(a.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(b.key) }),
+        ]);
+        assert.equal(unfriend.status, 200, `unfriend-rotate ${i} unfriend: expected 200, got ${unfriend.status}: ${unfriend.text}`);
+        assert.equal(rotate.status, 200, `unfriend-rotate ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+        assert.equal(friendship(a.id, b.id), undefined, `unfriend-rotate ${i}: friendship gone`);
+        const pk = [a.id, b.id].sort().join(':');
+        assert.ok(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), `unfriend-rotate ${i}: block written`);
+        await oldKeyDead(b.key, `unfriend-rotate ${i}`);
+      }
+      // Friend-request create vs recipient rotate.
+      {
+        const a = await createMuse(sessionA, csrfA, `probe-c11ca${i}-${TAG}`);
+        const b = await createMuse(sessionB, csrfB, `probe-c11cb${i}-${TAG}`);
+        const [create, rotate] = await Promise.all([
+          req('POST', '/api/friends/request', { body: { to_muse_id: b.id }, headers: bearer(a.key) }),
+          req('POST', '/api/muses/me/key/rotate', { headers: bearer(b.key) }),
+        ]);
+        assert.equal(rotate.status, 200, `create-rotate ${i} rotate: expected 200, got ${rotate.status}: ${rotate.text}`);
+        assert.equal(create.status, 201, `create-rotate ${i} create: expected 201, got ${create.status}: ${create.text}`);
+        await oldKeyDead(b.key, `create-rotate ${i}`);
+      }
     }
   });
 

@@ -6,7 +6,7 @@ import {
   err,
   getAuthMuse,
   json,
-  pairLockOps,
+  pairMuseLockOps,
 } from '@/lib/helpers';
 
 export async function POST(
@@ -81,8 +81,10 @@ export async function POST(
   const results = await dbTransaction([
     // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the block
     // written here serialises against invite redemption / request
-    // accept for the same pair.
-    ...pairLockOps(me.id, fr.from_muse_id),
+    // accept for the same pair. Cycle 11: both muse rows next
+    // (pairMuseLockOps), before the request row and the block
+    // insert's FK checks.
+    ...pairMuseLockOps(me.id, fr.from_muse_id),
     {
       sql: `UPDATE friend_requests SET status = 'declined'
             WHERE id = ? AND status = 'pending'
@@ -98,7 +100,7 @@ export async function POST(
       [id, museA, museB],
     ),
   ]);
-  const { changes } = results[2];
+  const { changes } = results[4];
   let declined = changes === 1;
   if (!declined && changes === -1) {
     // On SQLite changes is always 0 or 1, so this path only triggers
