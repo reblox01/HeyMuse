@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers eleven fix cycles, each followed by
+changed). This report covers twelve fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -79,7 +79,22 @@ section for the current state:
   closing the rotate/revoke deadlocks; X-Forwarded-For
   is ignored unless the proxy mode is declared; revoke
   incomplete cleanup reports an explicit 503. See the
-  Cycle 11 section at the end.
+  Cycle 11 section below. GPT cycle-11 re-review: zero
+  new findings. Claude cycle-11 re-review: do not
+  deploy yet, but close, N-1 to N-5.
+- Cycle 12 (code commit `08a09ba` on top of `ca3eb09`,
+  this report commit last): Claude's cycle-11 findings
+  N-1 to N-5. A schema version marker skips the startup
+  DDL transaction on a current database, with
+  lock_timeout on both startup transactions; accept,
+  decline, invite-accept, and Muse-key unfriend gate
+  on the authenticated key still being current; the
+  legacy trusted-proxy `=1` spelling is removed and
+  production refuses to start without a proxy
+  declaration (`none` accepts the shared bucket
+  explicitly); a startup deadline exits a hung
+  database instead of listening unresponsive. See the
+  Cycle 12 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -2521,6 +2536,350 @@ behind a pg shim, not Neon.
   local Postgres 16 stand-in concurrency harness has
   been offered as a one-tap; not built without
   approval.
+- **Server-side approval enforcement (GPT R15-01,
+  Claude blocker 2).** Product-model decision pending;
+  not built this cycle by instruction. Docs do not
+  overpromise, so it can be an accepted phase-1 risk
+  if decided explicitly; if human approval is promised
+  as a technical guarantee, enforcement is required
+  first.
+- **Unblock / block-non-friend (B-4).** Product
+  decision; decline and unfriend remain final hard
+  blocks.
+- **Branch protection.** `main` has none, so red CI
+  does not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 12 (12 Dec 2026): Claude cycle-11 findings N-1 to N-5
+
+Branch `fix/round-15`, continued on top of cycle 11
+(`ca3eb09`). Pushed to origin, not merged, not deployed.
+Claude's cycle-11 final re-review of `ca3eb09` landed
+12 Dec: do not deploy yet, but close; all four cycle-10
+findings closed for their original cases. GPT's cycle-11
+review found zero new findings, so these items are
+Claude-only; each was verified against the code at
+`ca3eb09` before fixing, and all five held. Approval
+enforcement, unblock, and branch protection untouched
+(product/release decisions). Neon live verification stays
+open; the local Postgres stand-in harness was not built,
+as approval for it has not arrived. Claude verified N-1
+and N-2 on local Postgres 16 behind a Neon shim, not Neon.
+
+## Per-finding status against HEAD ca3eb09
+
+- **N-1 Medium, cold starts deadlock with live traffic:
+  held by reading; reproduced by Claude on Postgres 16.**
+  Every Postgres start reran the full DDL in the
+  advisory-locked transaction, holding ACCESS EXCLUSIVE
+  table locks against requests on the running instance.
+  Claude measured 3-4 failed cold starts and 62-99 live
+  deadlocks as 503 at 60 workers / 40 cold starts, none
+  on the pre-cycle-11 code. No schema version marker and
+  no lock_timeout existed.
+- **N-2 Low, fix before deploy, stale-key in-flight
+  completion: held by reading.** Accept, decline,
+  invite-accept and Muse-key unfriend authenticated,
+  waited on the muse-row locks, then wrote without
+  rechecking the key hash, so each could complete after
+  revoke/rotate returned 200. Create and invite-create
+  already rechecked. The delayed-loss shape: an invite
+  redemption straddling a revoke leaves a friendship
+  beside a declined request, and the next cold start
+  writes the block and deletes the friendship.
+- **N-3 Low, `.env.example` wrong and ships the legacy
+  value: held.** The example said unset trusts the last
+  X-Forwarded-For entry (actual unset behaviour: shared
+  `unknown` bucket) and shipped
+  `# HEYMUSE_TRUSTED_PROXY=1`, which behind an appending
+  proxy trusts the client-supplied first entry.
+- **N-4 Low, undeclared proxy mode locks out every
+  human: held.** One shared `unknown` bucket, so five
+  bad logins fill it and every human gets 429 for 15
+  minutes; registration shares the same global-budget
+  shape. Only a first-request log warning named it.
+- **N-5 Low, hung database leaves a listening
+  unresponsive server: held by reading.** No startup
+  deadline existed; a hanging import or `ensureSchema()`
+  hung forever with the port open.
+
+## What changed, per item
+
+### 1. Schema version marker skips DDL; lock_timeout on startup transactions
+- `heymuse_schema_meta` (in `lib/schema.sql`) plus
+  `SCHEMA_VERSION` in `lib/db.ts`. `ensureSchema` reads
+  the marker first; a database at the current version or
+  newer skips the DDL transaction entirely, so an
+  ordinary cold start takes no table locks against live
+  traffic. The marker write is the last op of the DDL
+  transaction, so a failed DDL pass never marks the
+  database current. A missing marker table or row reads
+  as version 0 (fresh or pre-marker database) and runs
+  the full DDL; any other read error fails startup.
+- The backfill/audit transaction still runs every
+  start, deliberately: revoke declines are promoted to
+  blocks there and the block cleanup is the safety
+  backstop, so skipping it on a current database could
+  leave a revoke-declined row unpromoted indefinitely
+  and reopen re-friending through a spare invite.
+  Backfills take row locks only.
+- `SET LOCAL lock_timeout = '2000ms'` is the first op
+  of both Postgres startup transactions, so a contended
+  start (a genuine migration against live traffic, or
+  two cold starts racing) fails fast with 55P03 and
+  retries the bounded pass instead of queueing ACCESS
+  EXCLUSIVE locks ahead of live requests. 55P03 joins
+  40P01/40001 in the retry, and the marker is re-read
+  on every attempt, so a start that lost the race to a
+  concurrent migration skips the DDL on retry. The
+  advisory lock and exit-on-failure stay.
+- A marker newer than the code (rollback) also skips
+  DDL and logs it; the backfill pass still runs, so a
+  rollback is only safe while the backfills stay
+  compatible. Any schema or startup-DDL change must
+  bump `SCHEMA_VERSION`; that warning sits in both
+  `lib/schema.sql` and `lib/db.ts`.
+- SQLite split the same way (`migrateSqliteDdl` only
+  when the marker is behind, `runSqliteBackfills` every
+  start), so the skip is provable locally: probe phase 1
+  drops `idx_sessions_human` after confirming the
+  marker, phase 2 after restart finds the index still
+  gone (DDL skipped) while the C4 legacy-decline
+  backfill across the same restart still landed
+  (backfills ran). The legacy fixture still migrates a
+  phase-1 database 9/9.
+- Honest limit: the deadlock itself is Postgres-only
+  and unproven locally. The marker read/write, DDL
+  skip, upgrade path, and lock_timeout op shape are
+  pinned by translation/shape tests and the SQLite
+  probe; whether 2s is the right timeout on Neon
+  timing stays with live Neon verification.
+
+### 2. Stale-key gates on accept, decline, invite-accept, unfriend
+- Each first child write now carries
+  `EXISTS (SELECT 1 FROM muses WHERE id = ? AND
+  api_key_hash = ?)` with the authenticated hash,
+  mirroring friend-request create and invite-create:
+  the accept request UPDATE (the friendship INSERT only
+  fires on its accepted status), the decline request
+  UPDATE (the block insert only fires on its declined
+  status, so a refused decline writes no block), the
+  invite claim UPDATE (a refused claim does not consume
+  the token), and all three unfriend child writes via
+  `unfriendOps`' optional `keyGate` (gating only the
+  DELETE would still let decline and block writes
+  land). The human-session unfriend passes no gate:
+  the human's authority survives revoking the key.
+- On a refused write the route re-reads the key hash
+  (`authenticatedKeyStillCurrent`) and answers 401 on
+  mismatch, before the 409/410 handling, exactly as if
+  the request had authenticated after the
+  rotate/revoke. Unfriend resolves a non-1 DELETE by
+  state: friendship gone is the idempotent 200,
+  friendship present with a stale key is 401.
+- Proven live: stalled invite redemption (auth runs
+  before the body read, so headers plus a partial body,
+  then revoke, then the rest of the body; same for
+  rotate) answers 401, the token stays unconsumed, no
+  friendship is written, and a third Muse redeems the
+  same token 201. Accept/decline/unfriend racing the
+  actor's own rotate, 10 rounds each: the action lands
+  first (200, coherent state) or answers 401 with no
+  writes, never a write under the dead key. SQLite
+  serialises writers, so the race rounds pin statuses
+  and invariants; the stalled case proves the gate
+  ordering directly.
+
+### 3. `.env.example` corrected; legacy `=1` removed
+- The example now documents append / overwrite / none,
+  the shared-bucket lockout under `none`, and that
+  unset or any other value is invalid in production.
+- The legacy `=1` spelling is dropped entirely, not
+  kept: pre-deploy with no users, removing it is the
+  cleanest way to kill the spoofable-behind-an-
+  appending-proxy footgun. `=1` is now invalid (header
+  ignored outside production, production refuses to
+  start; both proven below). README, rate-limit
+  comments, and tests updated; historical report
+  sections stay historical.
+
+### 4. Production refuses to start without a proxy declaration
+- New pure parser `lib/trusted-proxy.ts`, shared by
+  `lib/rate-limit.ts` and `instrumentation.ts` (so
+  instrumentation does not import the database layer
+  through rate-limit). Production startup exits 1 with
+  an actionable message unless `HEYMUSE_TRUSTED_PROXY`
+  is `append`, `overwrite`, or `none`.
+- The `none` declaration is the weighed exception for
+  a legitimate direct single-instance deploy: the
+  operator explicitly accepts the shared `unknown`
+  bucket, startup logs the acceptance (five failed
+  logins lock out every human for 15 minutes, register
+  cap is one global budget), and per-request warnings
+  do not repeat it. The lockout behaviour is
+  documented in the README deployment checklist and
+  known-gaps, and in `.env.example`. The limit itself
+  stays unrelaxed, as before.
+- Proven live: unset and `=1` boots exit code 1 with
+  the declaration message; `=none` boots, logs the
+  acceptance, and serves. CI, probe, abort, and legacy
+  fixture servers already declare `append`.
+
+### 5. Startup deadline
+- `instrumentation.ts` races the dynamic import plus
+  `ensureSchema()` against `HEYMUSE_STARTUP_TIMEOUT_MS`
+  (default 30000, invalid values fall back to the
+  default); on timeout the same fatal path logs and
+  exits 1.
+- Proven live against a hung database query: the VM
+  network intercept fast-fails real black-hole hosts,
+  so the hang was injected at the fetch layer
+  (`hang-fetch.cjs` via `NODE_OPTIONS`, app code
+  untouched) and the Neon driver's first startup query
+  never returned. With a 3000ms deadline the process
+  exited code 1 after 3s with the deadline line,
+  instead of listening unresponsive.
+
+### 6. Re-audit findings
+- RedMuse re-audit of the cycle-12 diff (record in
+  `~/workspace/heymuse-loadtest-results/cycle12-reaudit-summary.md`):
+  0 Critical, 0 High, 1 Medium, 6 Low. The N-2 gates,
+  proxy parsing, and deadline held as claimed, subject
+  to the findings.
+- M-1: the marker read sits outside the advisory lock,
+  so two cold starts against a pre-marker database
+  could both read 0 and the second would rerun the
+  full DDL after the first committed (if it acquired
+  the lock within its lock_timeout), and a
+  mixed-version deploy could downgrade the marker with
+  the unconditional upsert. Fixed structurally: a
+  version guard inside the DDL transaction, after the
+  advisory lock and before any schema statement,
+  raises and rolls back having taken no ACCESS
+  EXCLUSIVE locks when the marker is already current
+  (treated as already-applied, backfills proceed), and
+  the marker write is conditional on the stored
+  version being behind, so it can never downgrade.
+- L-1: decline's block insert was not key-gated and
+  could fire when the sender's revoke had declined the
+  request first, under a dead key. It now carries the
+  same EXISTS gate as the decline UPDATE. L-2:
+  invite-accept's friendship insert could
+  unique-violate into a generic 409 on concurrent
+  same-Muse redemption instead of answering 401; it
+  now also gates on no friendship existing. L-4: a
+  startup timeout above 2^31-1 ms would have clamped
+  to 1ms and instant-exited; it is clamped to the
+  setTimeout maximum.
+- L-3 (state-only success response under a stale key
+  when a concurrent winner produced the end state; the
+  documented R4-04 attribution gap, response only, no
+  writes), L-5 (the backfill pass still serialises
+  cold starts; a waiter behind a roughly 12s backfill
+  exhausts its retries and exits, and the platform
+  restart recovers it), and L-6 (SQLite marker is
+  non-atomic and a current database no longer
+  self-heals dropped schema objects; dev-only backend)
+  are accepted and recorded under residual risks.
+
+## Verification (all run for real, final code)
+- Lib suites **489/489** (to-postgres 230,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and
+  production build green. Logs in
+  `~/workspace/heymuse-loadtest-results/cycle12-*.log`;
+  harness `cycle12-verify.sh` in the same directory.
+- Startup guards proven live (above): unset and legacy
+  `=1` exit 1, explicit `none` serves with the
+  acceptance log, hung database exits 1 at the 3s test
+  deadline.
+- Legacy fixture **9/9** locally and in CI (run
+  `48969410243` green at code HEAD `08a09ba`). Live probe
+  (prod server, fresh SQLite,
+  `HEYMUSE_TRUSTED_PROXY=append`): phase 1 **55/55**,
+  phase 2 after restart **10/10**, including the
+  stalled-redemption 401s, the own-rotate race rounds,
+  and the second-start DDL skip. Abort harness
+  **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x
+  30s **95.44 req/s, p50 4.3ms, p95 127.9ms,
+  2954/2954 rows**; ramps rows equal 201s at every
+  level including ramp-400 4000/4000; race exactly 60
+  admitted/60 rows (139x429 plus 1 client-side status
+  0, as observed); idem 1 id/1 row; iplayer
+  60x401 + 1x429, valid key 200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle12.json`.
+  No regression; this cycle's changes are off the DM
+  path.
+- Honest evidence limit, same as cycles 3-11:
+  concurrent regressions run on SQLite, where writers
+  already serialise; they pin invariants and status
+  codes, not Postgres READ COMMITTED interleavings.
+  The N-1 deadlock and its fix are Postgres-only: the
+  DDL skip and lock_timeout shape are proven locally,
+  the deadlock relief is not. A real concurrent run
+  against Postgres stays open with live Neon
+  verification.
+- Standing `data/heymuse.db` restored byte-exact
+  after fixture/probe/abort/startup-guards/load (md5
+  `80cb0aa08f88f07e6449092f2db6ecbe` at restore time;
+  the lib suites run against the standing dev database
+  by design, as in earlier cycles, and migrated it to
+  schema version 1). Scratch servers stopped, ports
+  free, tree clean except this report.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-11 that still
+  applies, except the cycle-11 items this cycle
+  closed: ordinary cold starts no longer rerun DDL
+  against live traffic, and the undeclared-proxy
+  shared bucket is now a startup refusal or an
+  explicit `none` acceptance instead of a log warning.
+- A genuine migration still holds ACCESS EXCLUSIVE
+  locks to commit; lock_timeout plus bounded retry
+  turns contention into a failed-and-retried start
+  rather than deadlocked live traffic, and the
+  checklist still prefers single instance or
+  drain-first for migrating deploys. If a migration
+  cannot get its locks within the retry budget, the
+  instance exits and the platform restarts it.
+- The schema marker is authoritative: a database
+  whose marker says current but whose tables were
+  damaged by hand will skip DDL and fail on the
+  backfill or request path instead of self-healing.
+  Forgetting to bump `SCHEMA_VERSION` with a schema
+  change has the same shape; the warning is in both
+  files a schema change touches.
+- XFF declaration is unverifiable by code: a declared
+  mode behind a pass-through proxy or a directly
+  reachable app is spoofable again. Checklist
+  requirement is the control. Declared `none` accepts
+  the global login/register lockout by design.
+- R15-C10-04 unbounded revoke batch, unchanged.
+
+## Left open
+- **Neon live verification (blocked, not done).**
+  Project `heymuse-r15-verify` still exists at $0, not
+  deleted (deletion needs an explicit yes). The
+  console route timed out without sign-in and is not
+  retried; the connection string has no sanctioned
+  path to the VM. Still to run when a channel exists:
+  full suite plus abort harness against live Neon,
+  the concurrent pair-lock, invite-create,
+  friend-request-create, revoke, stale-key, and
+  startup-pass (DDL skip, lock_timeout, cold start
+  under traffic) regressions against real Postgres,
+  rowCount -1 probe, `setTypeParser` live check,
+  transaction statements, index migration and
+  old-database migration on Postgres, then delete the
+  project. A local Postgres 16 stand-in concurrency
+  harness has been offered as a one-tap; not built
+  without approval.
 - **Server-side approval enforcement (GPT R15-01,
   Claude blocker 2).** Product-model decision pending;
   not built this cycle by instruction. Docs do not
