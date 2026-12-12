@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers twelve fix cycles, each followed by
+changed). This report covers thirteen fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -94,7 +94,21 @@ section for the current state:
   declaration (`none` accepts the shared bucket
   explicitly); a startup deadline exits a hung
   database instead of listening unresponsive. See the
-  Cycle 12 section at the end.
+  Cycle 12 section below. GPT cycle-12 re-review: fixes
+  verified, one new Medium (mixed-version deploys rerun
+  DDL). Claude cycle-12 final verdict: not ready to open
+  to users for one reason, real Neon unverified; no code
+  change must land before a first deploy on a fresh
+  database; NF-1 to NF-4 small findings.
+- Cycle 13 (code commit `9855eed` on top of `efea078`,
+  this report commit last): Claude's cycle-12 findings
+  NF-1 to NF-4 plus GPT's mixed-version Medium.
+  lock_timeout drops below deadlock_timeout with a
+  documented drain rule; DM send, PATCH, and claim gate
+  on the authenticated key in SQL; duplicate invite
+  redemption can no longer recreate a friendship beside
+  a block; the SQL gates are executed directly in tests.
+  See the Cycle 13 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -2887,6 +2901,226 @@ and N-2 on local Postgres 16 behind a Neon shim, not Neon.
   if decided explicitly; if human approval is promised
   as a technical guarantee, enforcement is required
   first.
+- **Unblock / block-non-friend (B-4).** Product
+  decision; decline and unfriend remain final hard
+  blocks.
+- **Branch protection.** `main` has none, so red CI
+  does not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 13 (12 Dec 2026): Claude cycle-12 findings NF-1 to NF-4, GPT mixed-version Medium
+
+Branch `fix/round-15`, continued on top of cycle 12
+(`efea078`), code commit `9855eed`. Pushed to origin, not
+merged, not deployed. Claude's cycle-12 final verdict:
+not ready to open to users for one reason, real Neon
+unverified; no code change must land before a first
+deploy on a fresh database; a private staging deploy for
+the Neon checks is the right next step (not done here, it
+needs an explicit go). GPT's cycle-12 review verified the
+cycle-12 fixes and raised one Medium, M-1 mixed-version
+deployments. Each item was verified against the code at
+`efea078` before fixing; all held. Approval enforcement,
+unblock, and branch protection untouched. Neon live
+verification stays open; the local Postgres stand-in
+harness was not built, as approval has not arrived.
+
+## Per-finding status against HEAD efea078
+
+- **NF-1 Medium for any later schema change, migrating
+  starts deadlock: held by reading; reproduced by Claude
+  on Postgres 16.** `lock_timeout` was 2000ms, above the
+  1s `deadlock_timeout` default, so the deadlock detector
+  fired before the lock timeout: genuine-migration trials
+  deadlocked with live-traffic 503s. Ordinary starts were
+  already fixed by the cycle-12 marker (40/40, zero
+  deadlocks in Claude's probes). The README/report
+  "fails fast" claim was wrong at 2s.
+- **NF-2 Low, ungated writes after auth: held.** DM send,
+  PATCH `/api/muses/me`, and claim wrote without
+  rechecking the key hash or the friendship, so parked
+  requests completed after revoke/rotate/block returned
+  200. Claude reproduced all of them delivering.
+- **NF-3 Low, duplicate invite redemption bypasses a
+  block: held by reading.** The friendship INSERT gated
+  on `used_by_muse_id = caller`, which a duplicate
+  redemption by the same Muse satisfies from the first
+  claim, so a duplicate paused across an unfriend
+  recreated the friendship beside the block and DMs
+  worked until startup cleanup.
+- **NF-4 test gap: held.** The stalled-body probe cannot
+  prove the SQL gates, because the proxy matcher delays
+  auth until the body arrives; ungated code answers 401
+  there too.
+- **GPT M-1 Medium, mixed-version deploys: held.** An old
+  binary ignores the schema marker and reruns the full
+  DDL under live traffic; the marker is not a
+  mixed-version protocol.
+
+## What changed, per item
+
+### 1. lock_timeout below deadlock_timeout; drain rule (NF-1, GPT M-1)
+- `STARTUP_LOCK_TIMEOUT_SQL` is now 500ms, deliberately
+  below the 1s `deadlock_timeout` default, on both
+  startup transactions; the bounded retry and marker
+  re-read are unchanged. Claude's 500ms experiment gave
+  zero deadlocks with live traffic protected and boots
+  failing over to retry.
+- The claim is stated honestly in code and README: this
+  greatly reduces migrating-start deadlocks, it does not
+  guarantee none (`deadlock_timeout` is per waiting
+  backend, `lock_timeout` bounds acquisition waits not
+  holding time, a queued ACCESS EXCLUSIVE still sits
+  ahead of later live requests for up to 500ms per
+  attempt, and a start behind a long backfill retries
+  instead of queueing). If the deployment sets
+  `deadlock_timeout` below 500ms the reasoning inverts,
+  so the staging Neon checks must read the real value.
+- Drain rule documented in the README deployment
+  checklist and beside `SCHEMA_VERSION`: any deploy that
+  bumps `SCHEMA_VERSION`, and any rollback across the
+  marker boundary, drains/stops the old instance first;
+  no mixed versions against one database. That is the
+  GPT M-1 answer: drain-first, not a marker protocol.
+- A test pins the timeout below 1000ms so it cannot
+  silently drift back above `deadlock_timeout`.
+
+### 2. DM send, PATCH, claim gated in SQL (NF-2)
+- DM inserts (`DM_SEND_*_SQL` in `lib/rate-limit.ts`)
+  gate on the authenticated key hash and on the
+  friendship still existing; the route takes the
+  sender's muse-row lock first, so the send serialises
+  against revoke/rotate/unfriend (all lock that row) and
+  the gates evaluate against committed state. The
+  by-key insert also pins the key row to this message
+  id, so a gated-out key insert cannot ride a concurrent
+  winner's key row. Refusal answers 401 (stale key),
+  then 403 (friendship gone), before 429; the budget
+  increment stands. Idempotent replays re-check key
+  currency before answering 201.
+- PATCH and claim gate their single-row UPDATE on
+  `api_key_hash`; refusal answers 401 (claim: before the
+  already-owned 409). An empty PATCH under a dead key
+  answers 401 instead of 200.
+- Same shape, human DM send: friendship gate in the
+  INSERT behind the sender's muse-row lock (re-audit
+  L-1: the lockless gate alone is a snapshot read on
+  Postgres), `changes -1` verified by message id.
+- Re-audit L-2, same class: Muse-key revoke now gates
+  on the authenticated hash on its first round, so a
+  revoke parked after auth cannot kill a fresh key a
+  rotate committed meanwhile; child ops gate on the
+  replacement hash, so a refused round writes nothing.
+  Human-session revoke stays unconditional.
+
+### 3. Duplicate invite redemption (NF-3)
+- The child writes moved to exported constants
+  (`INVITE_FRIENDSHIP_INSERT_SQL`,
+  `INVITE_REQUEST_RESOLVE_SQL` in `lib/helpers.ts`) and
+  gate on this transaction's claim timestamp
+  (`used_at = now`) and `NOT EXISTS` a block for the
+  pair. The block gate is the hard guarantee (unfriend
+  always writes one); a same-millisecond duplicate
+  timestamp is covered by it and by the
+  existing-friendship gate. The Neon `changes -1`
+  verification also requires `used_at = now`.
+- A claimed redemption whose friendship INSERT was gated
+  out no longer answers a phantom 201: the route
+  verifies the friendship row, returns its real id, or
+  answers 409.
+
+### 4. Direct gate tests (NF-4)
+- `tests/to-postgres.test.ts` executes the exact exported
+  DM and invite statements against in-memory SQLite in
+  the post-auth states Claude reproduced, each gate
+  isolated: stale hash, friendship gone, legitimate,
+  by-key winner row, duplicate claim beside a block,
+  true timestamp beside a block, wrong timestamp,
+  legitimate claim and resolve. Translation cases pin
+  placeholder order for every new gate.
+- Live probe adds the end-to-end shapes (stalled DM
+  after revoke/rotate/block, stalled PATCH after revoke,
+  duplicate redemption beside a block with DM 403),
+  labelled honestly as status pinning, not gate proof.
+
+## Verification (final code, 9855eed)
+- Lib suites 508/508 (to-postgres 249, human-auth-password
+  194, rate-limit 11, n-r4-04 8, neon-minus-one 6,
+  safe-next 40), typecheck and production build green.
+- Legacy fixture 9/9 locally; CI green run 48998417417
+  at `9855eed` (fixture included in CI).
+- Live probe phase 1 56/56, phase 2 after restart
+  10/10; abort harness 11/11; startup guards re-proven
+  (proxy declaration refusal, legacy `=1` refusal,
+  explicit `none` serves, hung-database deadline exit).
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle13.json`:
+  sustained 95.23 req/s, p50 4.5ms, p95 138.2ms,
+  2960/2960 rows; ramps rows equal 201s at every level
+  including ramp-400 4000/4000; race exactly 60
+  admitted/60 rows; idem 1/1; iplayer 60x401 + 1x429,
+  valid key 200. The sender muse-row lock per DM send
+  cost no measurable sustained throughput.
+- RedMuse re-audit of the changed code (verification
+  only, record at
+  `~/workspace/heymuse-loadtest-results/cycle13-reaudit-summary.md`):
+  0 Critical, 0 High, 0 Medium, 5 Low. L-1 (human DM
+  gate lockless) fixed with the muse-row lock; L-2
+  (Muse-key revoke ungated) fixed; L-3 (500ms wording
+  overclaims) softened and the queueing sentence
+  reconciled; L-4 (gates not isolated in tests) fixed;
+  L-5 refusal-semantics edges fixed where cheap (replay
+  key re-check, empty PATCH 401, phantom 201) and the
+  rest accepted below. All verification above was rerun
+  on the final code after these fixes.
+
+## Accepted risks
+- NF-1 residual: 500ms greatly reduces, not eliminates,
+  migrating-start deadlocks; a migrating start under
+  load may exhaust retries and exit for platform
+  restart. The drain rule removes the exposure and is
+  documentation only, nothing enforces it.
+- Gates check `api_key_hash`, not `expires_at`: a
+  request parked across natural key expiry still
+  writes. Human-session writes parked across
+  logout/session expiry are the same class. Out of
+  NF-2's scope, named by the re-audit.
+- DM refusal re-checks read state at response time, so
+  an edge ordering can answer 401/429 where the other
+  was strictly first; no message lands either way.
+- Startup block cleanup takes no muse/pair locks; a DM
+  gate evaluated before it commits can land after it.
+  Requires a pre-existing friendship-beside-block
+  anomaly.
+- Mixed-version rollout of code-only changes still runs
+  the old binary's ungated paths until replaced; the
+  drain rule covers schema bumps and marker-boundary
+  rollbacks, and a rollback is only safe while the newer
+  schema and backfills stay compatible with the old
+  binary.
+- R4-04 state-only success attribution, unchanged.
+
+## Left open
+- **Neon live verification (blocked, not done).**
+  Project `heymuse-r15-verify` still exists at $0, not
+  deleted (deletion needs an explicit yes). Claude's
+  recommended next step is a private staging deploy to
+  run the Neon checks (empty-DB first start, second
+  start, concurrent cold starts including under traffic,
+  revoke/rotate/pair-lock races, real `deadlock_timeout`
+  value, SET LOCAL and DO-block behaviour, P0001/55P03
+  propagation); that needs an explicit go and was not
+  done this cycle. The local Postgres 16 stand-in
+  harness remains offered, not built without approval.
+- **Server-side approval enforcement.** Product-model
+  decision pending; not built this cycle by instruction.
+  Docs do not overpromise, so it can be an accepted
+  phase-1 risk if decided explicitly.
 - **Unblock / block-non-friend (B-4).** Product
   decision; decline and unfriend remain final hard
   blocks.
