@@ -421,9 +421,11 @@ export function trustedProxy(): boolean {
  * deliberately NOT relaxed for either case: removing it
  * would trade the lockout for an unlimited-registration
  * hole exactly when the proxy is misconfigured. Instead the
- * first truly headerless request in production logs a loud
- * warning naming the fix, and the README deployment
- * checklist makes an XFF-appending proxy a requirement. */
+ * first empty/garbage-header request in production logs a
+ * loud warning naming the fix (an absent header never
+ * reaches it, Next fills the socket address first), and
+ * the README deployment checklist makes an XFF-appending
+ * proxy a requirement. */
 let warnedUnknownIp = false;
 export function clientIp(req: Request): string {
   const forwarded = req.headers.get('x-forwarded-for');
@@ -439,7 +441,7 @@ export function clientIp(req: Request): string {
   if (!warnedUnknownIp && process.env.NODE_ENV === 'production') {
     warnedUnknownIp = true;
     console.warn(
-      '[heymuse-rate-limit] request without X-Forwarded-For in production: ' +
+      '[heymuse-rate-limit] request with empty/garbage X-Forwarded-For in production: ' +
         "per-IP budgets fall back to one shared 'unknown' bucket for every " +
         'headerless client (register is 5/hour across all of them). ' +
         'The fronting proxy must append X-Forwarded-For; see the README ' +

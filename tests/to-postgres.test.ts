@@ -1200,12 +1200,16 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
               AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = $7 AND muse_b = $8)
               AND EXISTS (SELECT 1 FROM muses WHERE id = $9 AND api_key_hash = $10)`,
   ],
-  // R15 cycle 9 re-audit R15-C9-02: revoke decline gated per row
-  // on no friendship for the pair (CASE-sorted pair match).
+  // R15 cycle 9 re-audit R15-C9-02, cycle 10 re-audit
+  // R15-C10-01: revoke decline gated per row on no friendship
+  // for the pair (CASE-sorted pair match) and restricted to
+  // the locked recipient set (IN placeholders continue the
+  // count after the sender).
   [
-    'R15-C9-02 revoke decline friendship gate',
+    'R15-C10-01 revoke decline locked-set gate',
     `UPDATE friend_requests SET status = 'declined'
             WHERE from_muse_id = ? AND status = 'pending'
+            AND to_muse_id IN (?, ?)
             AND NOT EXISTS (SELECT 1 FROM friendships
               WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
                                   THEN friend_requests.from_muse_id
@@ -1215,6 +1219,7 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
                                   ELSE friend_requests.from_muse_id END)`,
     `UPDATE friend_requests SET status = 'declined'
             WHERE from_muse_id = $1 AND status = 'pending'
+            AND to_muse_id IN ($2, $3)
             AND NOT EXISTS (SELECT 1 FROM friendships
               WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
                                   THEN friend_requests.from_muse_id

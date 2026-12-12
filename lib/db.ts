@@ -1037,18 +1037,26 @@ export const BACKFILL_BLOCK_CLEANUP_SQL = `DELETE FROM friendships
 // count line below reports the delete's own row count when
 // the driver knows it.
 export const BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL = `SELECT f.id AS friendship_id, f.muse_a, f.muse_b,
-            b.blocker_muse_id, b.blocked_muse_id
+            MIN(b.blocker_muse_id) AS blocker_muse_id,
+            MAX(b.blocker_muse_id) AS other_blocker_muse_id
      FROM friendships f
      JOIN blocks b
        ON b.pair_key = CASE WHEN f.muse_a < f.muse_b
                              THEN f.muse_a || ':' || f.muse_b
-                             ELSE f.muse_b || ':' || f.muse_a END`;
+                             ELSE f.muse_b || ':' || f.muse_a END
+     GROUP BY f.id, f.muse_a, f.muse_b`;
 
 // R15 cycle 10 (Claude cycle-9 N-2): declined rows the legacy
 // backfill is about to promote to blocks, read first for the
 // same reason: a promotion beside a live friendship is what
 // feeds the cleanup above, so it is logged too.
-export const LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL = `SELECT fr.id AS request_id, fr.from_muse_id, fr.to_muse_id
+export const LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL = `SELECT fr.id AS request_id, fr.from_muse_id, fr.to_muse_id,
+            EXISTS (SELECT 1 FROM friendships f
+                    WHERE f.muse_a = CASE WHEN fr.from_muse_id < fr.to_muse_id
+                                          THEN fr.from_muse_id ELSE fr.to_muse_id END
+                      AND f.muse_b = CASE WHEN fr.from_muse_id < fr.to_muse_id
+                                          THEN fr.to_muse_id ELSE fr.from_muse_id END)
+              AS beside_friendship
      FROM friend_requests fr
      WHERE fr.status = 'declined'
        AND fr.pair_key IS NOT NULL
@@ -1105,18 +1113,39 @@ async function migrateExistingDb(): Promise<void> {
   // beside a legacy decline, the block cleanup after the
   // friendship backfill removes that friendship: blocked means
   // not friends.
-  // R15 cycle 10 (Claude cycle-9 N-2): log every promotion
-  // before it lands (see LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL).
+  // R15 cycle 10 (Claude cycle-9 N-2, re-audit R15-C10-02):
+  // log promotions before they land, summarised. Revoke
+  // declines without writing a block, so every revoke-
+  // declined row is promoted here once at the next restart;
+  // a warn line per row would flood the log at every deploy
+  // and dilute the cleanup-deletion signal, and the promoted
+  // block names the recipient as blocker although they never
+  // declined. So: one summary line for the routine
+  // promotions, and a per-row warn only when a friendship
+  // sits beside the declined row, the promotion that feeds
+  // a cleanup deletion below.
   const legacyDeclines = await dbQuery<{
     request_id: string;
     from_muse_id: string;
     to_muse_id: string;
+    beside_friendship: number | boolean;
   }>(LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL);
   for (const r of legacyDeclines) {
+    if (r.beside_friendship) {
+      console.warn(
+        `[heymuse-startup] legacy decline backfill: writing block for pair ` +
+          `${r.from_muse_id} / ${r.to_muse_id} (request ${r.request_id}, ` +
+          `recorded blocker ${r.to_muse_id}) beside a live friendship; ` +
+          'the block cleanup below will delete that friendship',
+      );
+    }
+  }
+  if (legacyDeclines.length > 0) {
     console.warn(
-      `[heymuse-startup] legacy decline backfill: writing block for pair ` +
-        `${r.from_muse_id} / ${r.to_muse_id} (request ${r.request_id}, ` +
-        `blocker ${r.to_muse_id})`,
+      `[heymuse-startup] legacy decline backfill: ${legacyDeclines.length} ` +
+        'declined request(s) promoted to blocks (includes revoke ' +
+        'declines, where the recorded blocker is the recipient who ' +
+        'never declined)',
     );
   }
   await dbRun(LEGACY_DECLINE_BLOCK_BACKFILL_SQL);
@@ -1169,17 +1198,21 @@ async function migrateExistingDb(): Promise<void> {
     muse_a: string;
     muse_b: string;
     blocker_muse_id: string;
-    blocked_muse_id: string;
+    other_blocker_muse_id: string;
   }>(BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL);
   for (const v of cleanupVictims) {
+    const blockers = v.other_blocker_muse_id !== v.blocker_muse_id
+      ? `${v.blocker_muse_id} and ${v.other_blocker_muse_id} each blocked the other`
+      : `${v.blocker_muse_id} blocked the other`;
     console.warn(
       `[heymuse-startup] block cleanup: deleting friendship ${v.friendship_id} ` +
-        `between ${v.muse_a} and ${v.muse_b} beside a block ` +
-        `(${v.blocker_muse_id} blocked ${v.blocked_muse_id})`,
+        `between ${v.muse_a} and ${v.muse_b} beside a block (${blockers})`,
     );
   }
   const cleanup = await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
-  if (cleanupVictims.length > 0 || cleanup.changes > 0) {
+  // R15-C10-03: !== 0, so an unknown Neon rowCount (-1) is
+  // reported as unknown instead of suppressing the line.
+  if (cleanupVictims.length > 0 || cleanup.changes !== 0) {
     console.warn(
       `[heymuse-startup] block cleanup: ${cleanupVictims.length} friendship(s) ` +
         `logged, delete reported ${cleanup.changes} row(s)`,

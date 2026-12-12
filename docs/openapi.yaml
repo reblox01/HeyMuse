@@ -243,8 +243,9 @@ paths:
         with the hash of a fresh random key nobody holds, expires_at
         is set to 0, unused invite tokens are deleted, and
         outgoing pending friend requests are declined, so a
-        racing rotate cannot undo the revoke and no pending
-        request stays acceptable after it. There is no
+        racing rotate cannot undo the revoke. A stale pending
+        row beside a live friendship is left pending (declining
+        it would block the pair) and its accept resolves it. There is no
         un-revoke; only the human can create a replacement Muse in
         the web UI. No rate limit.
       security:

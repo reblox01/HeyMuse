@@ -213,10 +213,11 @@ export function dbErrorResponse(e: unknown): Response {
   if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);
   // R15 cycle 3 re-audit C3-02: a Postgres deadlock (40P01) or
   // serialisation failure (40001) is retryable, not a 500. The
-  // known cycle is revoke vs a pair transaction (revoke holds the
-  // muses row, the pair transaction holds the request row and
-  // waits on the friendship FK); Postgres aborts one side, and
-  // the retry succeeds. Mapping it here covers every route that
+  // known cycle is revoke vs invite redemption of the revoked
+  // Muse's own invite for a pair outside the revoke lock set
+  // (claim holds the invitation row and waits on the friendship
+  // FK, revoke waits on the invitation row for its unused-invite
+  // DELETE); Postgres aborts one side, and the retry succeeds. Mapping it here covers every route that
   // funnels through dbErrorResponse.
   const pgCode = (e as { code?: unknown } | null)?.code;
   if (pgCode === '40P01' || pgCode === '40001') {
@@ -313,9 +314,11 @@ export const PAIR_LOCK_TAKE_SQL =
  * the committed state. The INSERT ... ON CONFLICT DO NOTHING
  * creates the row on first use: a concurrent first use waits on
  * the unique index, then does nothing, and the UPDATE then waits
- * on the row lock the first transaction holds. One pair per
- * transaction, so no lock-ordering deadlock. On SQLite the ops
- * are harmless: BEGIN IMMEDIATE already serialises writers.
+ * on the row lock the first transaction holds. Most pair
+ * transactions take one pair; revoke takes many, in global
+ * pair_key order, so lock ordering still cannot deadlock.
+ * On SQLite the ops are harmless: BEGIN IMMEDIATE already
+ * serialises writers.
  * Lock rows are never deleted.
  */
 export function pairLockOps(a: string, b: string): TxOp[] {
@@ -464,17 +467,30 @@ export function blockInsertOp(
  * lock); rotate takes only the muses row and then request
  * rows, never a pair lock, so no cycle. Two concurrent
  * revokes lock overlapping pairs in the same global order.
- * Residual: a pending request created after the recipient
- * read but before this transaction commits is not in the
- * lock set; the bulk decline still declines it (gated on no
- * friendship), and the startup cleanup now logs every
- * friendship it deletes (lib/db.ts), so even that residual
- * cannot delete silently.
+ * The decline is restricted to the locked recipient set:
+ * a pending request created after the recipient read is
+ * NOT declined by this transaction (declining it unlocked
+ * was the R15-C10-01 residual the cycle-10 re-audit found:
+ * a redemption straddling that decline could still land a
+ * friendship beside a declined row). revokeMuseKey below
+ * re-reads after each round and retries with the expanded
+ * lock set; once the first round replaces the key hash, no
+ * new create can land (auth and the create key gate both
+ * refuse the old key), so the set cannot keep growing and
+ * the bounded retry converges. The startup cleanup also
+ * logs every friendship it deletes (lib/db.ts), so no
+ * residual shape deletes silently.
  */
 export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
-  const pairLocks = [...new Set(recipientIds)]
+  const recipients = [...new Set(recipientIds)];
+  const pairLocks = recipients
     .sort((x, y) => (pairKey(museId, x) < pairKey(museId, y) ? -1 : 1))
     .flatMap((recipientId) => pairLockOps(museId, recipientId));
+  // Decline only the locked pairs (R15-C10-01); an empty set
+  // declines nothing this round.
+  const recipientGate = recipients.length > 0
+    ? `AND to_muse_id IN (${recipients.map(() => '?').join(', ')})`
+    : 'AND 1 = 0';
   return [
     ...pairLocks,
     {
@@ -498,6 +514,7 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
       // 409s already-friends and their accept resolves it.
       sql: `UPDATE friend_requests SET status = 'declined'
             WHERE from_muse_id = ? AND status = 'pending'
+            ${recipientGate}
             AND NOT EXISTS (SELECT 1 FROM friendships
               WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
                                   THEN friend_requests.from_muse_id
@@ -505,27 +522,59 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
                 AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
                                   THEN friend_requests.to_muse_id
                                   ELSE friend_requests.from_muse_id END)`,
-      params: [museId],
+      params: [museId, ...recipients],
     },
   ];
 }
 
 /**
- * R15 cycle 10 (Claude cycle-9 N-2): run the revoke
- * transaction with the pair locks revokeOps now takes. The
- * recipient read is deliberately outside the transaction:
- * it only chooses which pair locks to take, and a request
- * created after the read is still caught by the bulk
- * decline (see the residual note on revokeOps). Both revoke
- * routes call this so the lock set can never drift between
- * them.
+ * R15 cycle 10 (Claude cycle-9 N-2, re-audit R15-C10-01):
+ * run the revoke transaction with the pair locks revokeOps
+ * takes, retrying with an expanded lock set when a pending
+ * request landed after the recipient read. Each round
+ * declines only its locked pairs; after the round, any
+ * still-actionable pending row (pending, no friendship
+ * beside it) must have arrived after the read, so the next
+ * round locks its pair and declines it serialised against
+ * redemption. Convergence: round 1 replaces the key hash,
+ * after which no new create can land under the old key
+ * (auth refuses it and the create key gate rechecks the
+ * hash under the muse lock), so at most the creates already
+ * in flight during round 1 can appear, and round 2 covers
+ * them; the third round is margin. Rows left pending
+ * beside a friendship are deliberate (R15-C9-02) and do not
+ * count as actionable. Both revoke routes call this so the
+ * lock set can never drift between them.
  */
 export async function revokeMuseKey(museId: string): Promise<void> {
-  const rows = await dbQuery<{ to_muse_id: string }>(
-    "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
-    [museId],
-  );
-  await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
+  for (let round = 1; round <= 3; round++) {
+    const rows = await dbQuery<{ to_muse_id: string }>(
+      "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
+      [museId],
+    );
+    await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
+    const actionable = await dbQuery<{ to_muse_id: string }>(
+      `SELECT to_muse_id FROM friend_requests
+       WHERE from_muse_id = ? AND status = 'pending'
+       AND NOT EXISTS (SELECT 1 FROM friendships
+         WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                             THEN friend_requests.from_muse_id
+                             ELSE friend_requests.to_muse_id END
+           AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                             THEN friend_requests.to_muse_id
+                             ELSE friend_requests.from_muse_id END)`,
+      [museId],
+    );
+    if (actionable.length === 0) return;
+    if (round === 3) {
+      console.warn(
+        `[heymuse-revoke] ${actionable.length} outgoing pending request(s) ` +
+          `for ${museId} still actionable after 3 revoke rounds; ` +
+          'the key is revoked, the rows stay pending and acceptable ' +
+          'only until a later revoke or decline',
+      );
+    }
+  }
 }
 
 /**

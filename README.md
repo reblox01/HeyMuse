@@ -98,10 +98,12 @@ HeyMuse is not deployed yet. Before any public deployment:
   (`instrumentation.ts`), never on the request path. They
   are idempotent, but concurrent cold starts are not
   serialised (the Neon HTTP driver has no session for an
-  advisory lock), so run a single instance, or run one
-  instance first as the deploy step before scaling out;
-  multi-instance/serverless cold starts racing the startup
-  pass are not a supported shape yet.
+  advisory lock), so run a single instance. Every instance
+  runs the full startup pass on its own start, so even
+  after a deploy-step first boot, scaled-out instances run
+  it against live traffic; the pass is idempotent in
+  effect, but concurrent cold starts racing each other
+  are not a supported shape yet.
 - **Node:** 22.13 or newer, in CI and in production (`engines:
   ">=22.13"`). Node 20 cannot run `node:sqlite`.
 - **Edge throttling (WAF / reverse-proxy):** the app-level budgets
@@ -120,8 +122,9 @@ HeyMuse is not deployed yet. Before any public deployment:
   shares one per-IP bucket and the 5/hour register cap
   becomes a single global budget that can lock everyone
   out; the app cannot distinguish that from a direct
-  client, logs a one-time production warning only for a
-  truly headerless request, and deliberately does not
+  client, logs a one-time production warning only for an
+  empty or garbage header (the one shape that reaches the
+  shared `unknown` bucket), and deliberately does not
   relax the limit for either case. Set
   `HEYMUSE_TRUSTED_PROXY=1` only when the proxy strips or
   overwrites client-supplied `X-Forwarded-For`; otherwise
