@@ -52,6 +52,10 @@ jobs:
         # HEYMUSE_REGISTRATION_INVITE_CODE is the R15 invite-only
         # gate; the harness sends the same code from
         # HEYMUSE_TEST_INVITE_CODE (default 'heymuse-test-invite').
+        # HEYMUSE_TRUSTED_PROXY=append: the harness sends
+        # X-Forwarded-For per simulated client, as an appending
+        # proxy would write it (cycle 11: undeclared, the header
+        # is ignored and every client shares one bucket).
         run: |
           rm -rf data
           # R15 cycle 6: setsid + group kill. Killing npm alone
@@ -59,7 +63,7 @@ jobs:
           # which then races the legacy fixture step's database
           # swap and its server dies at startup (first CI run of
           # the fixture step failed exactly this way).
-          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
+          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill -TERM -$SERVER_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do

@@ -24,7 +24,7 @@
 //
 // How to run (from the repo root, after `npm install`):
 //   1. Start a production server on a FRESH SQLite DB:
-//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5102
+//        rm -rf data && npm run build && HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5102
 //      (or `npx next start -p 5102`; the DB must be the copy's
 //      ./data/heymuse.db, i.e. start the server from the repo root.)
 //      HEYMUSE_ALLOW_SQLITE=1 is the production-SQLite override

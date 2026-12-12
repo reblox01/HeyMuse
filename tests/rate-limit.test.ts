@@ -16,9 +16,10 @@
 //      refund from another window is a no-op
 //   6. fail closed: a store error propagates instead of allowing
 //   7. cleanupRateLimitBuckets deletes only expired rows
-//   8. clientIp: last XFF entry by default, 'unknown' without the
-//      header, and a one-time production warning for the shared
-//      'unknown' bucket (R15 cycle 10, Claude cycle-9 N-4)
+//   8. clientIp: XFF ignored (shared 'unknown') unless the proxy
+//      mode is declared; append trusts the last entry, overwrite
+//      (and legacy '1') the first; one-time production warning
+//      for the shared bucket (R15 cycle 11, Claude cycle-10)
 //
 // The repo has no test runner, so this file is a self-running harness
 // like tests/to-postgres.test.ts: it prints a per-case PASS/FAIL line
@@ -264,29 +265,44 @@ const tests: Array<[string, () => Promise<void>]> = [
     },
   ],
   [
-    'clientIp: last XFF entry, unknown without header, warns once in production (N-4)',
+    'clientIp: XFF ignored unless proxy mode declared; append=last, overwrite=first (cycle 11)',
     async () => {
       const withXff = new Request('http://localhost/', {
         headers: { 'x-forwarded-for': '203.0.113.9, 198.51.100.7' },
       });
-      assert.equal(clientIp(withXff), '198.51.100.7');
       const bare = new Request('http://localhost/');
       const env = process.env as Record<string, string | undefined>;
+      const prevMode = env.HEYMUSE_TRUSTED_PROXY;
       const prevEnv = env.NODE_ENV;
       const warnings: string[] = [];
       const origWarn = console.warn;
       console.warn = (...args: unknown[]) => warnings.push(args.join(' '));
       try {
+        // No declaration: a client-supplied header buys nothing.
+        delete env.HEYMUSE_TRUSTED_PROXY;
+        assert.equal(clientIp(withXff), 'unknown');
+        env.HEYMUSE_TRUSTED_PROXY = 'passthrough';
+        assert.equal(clientIp(withXff), 'unknown', 'unrecognised mode is not trusted');
+        // Declared modes pick their entry.
+        env.HEYMUSE_TRUSTED_PROXY = 'append';
+        assert.equal(clientIp(withXff), '198.51.100.7');
+        env.HEYMUSE_TRUSTED_PROXY = 'overwrite';
+        assert.equal(clientIp(withXff), '203.0.113.9');
+        env.HEYMUSE_TRUSTED_PROXY = '1';
+        assert.equal(clientIp(withXff), '203.0.113.9', "legacy '1' means overwrite");
+        // Declared mode but no header: shared bucket, warns once.
         env.NODE_ENV = 'production';
         assert.equal(clientIp(bare), 'unknown');
         assert.equal(clientIp(bare), 'unknown');
       } finally {
         console.warn = origWarn;
+        if (prevMode === undefined) delete env.HEYMUSE_TRUSTED_PROXY;
+        else env.HEYMUSE_TRUSTED_PROXY = prevMode;
         if (prevEnv === undefined) delete env.NODE_ENV;
         else env.NODE_ENV = prevEnv;
       }
       assert.equal(warnings.length, 1, 'exactly one shared-bucket warning');
-      assert.match(warnings[0]!, /X-Forwarded-For/);
+      assert.match(warnings[0]!, /HEYMUSE_TRUSTED_PROXY/);
       assert.match(warnings[0]!, /unknown/);
     },
   ],

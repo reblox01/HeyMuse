@@ -65,15 +65,33 @@
 //   LOGIN_FAIL_PER_ACCOUNT: 10 FAILED logins per account per 15 minutes
 //     (L6, R15: raised from 5, see the constant below)
 //
-// Client IP (H1): X-Forwarded-For is only as trustworthy as the hop
-// that appended the last entry. By default (HEYMUSE_TRUSTED_PROXY
-// unset) clientIp() returns the LAST XFF entry, the peer address the
-// server's own fronting hop appended; client-supplied earlier entries
-// are ignored, so a spoofed first entry cannot dodge the per-IP
-// limits. Set HEYMUSE_TRUSTED_PROXY=1 only when the deployment
-// guarantees the proxy strips/forges XFF, in which case the FIRST
-// entry (the original client) is used. With no XFF header at all the
-// result is 'unknown'.
+// Client IP (H1, hardened R15 cycle 11): X-Forwarded-For is only
+// as trustworthy as the hop that wrote it, and the app cannot
+// tell a proxy-written entry from a client-supplied one. So the
+// header is IGNORED unless the operator declares how the fronting
+// proxy writes it, via HEYMUSE_TRUSTED_PROXY:
+//   append     the (single) proxy appends its observed peer
+//              address; the LAST entry is the client, earlier
+//              client-supplied entries are ignored. With two
+//              appending proxies the last entry is the nearer
+//              proxy's peer, so clients share a bucket per
+//              first proxy: fail-closed, not spoofable.
+//   overwrite  the proxy strips or overwrites client-supplied
+//              XFF; the FIRST entry is the client. ('1' is the
+//              pre-cycle-11 spelling of this mode.)
+//   unset      no declaration: every client shares the 'unknown'
+//              bucket. Per-IP limits still bind (globally), they
+//              just cannot tell clients apart, and no client can
+//              spoof its way into a fresh bucket.
+// Before cycle 11 the default trusted the last entry, which is
+// only sound behind an appending proxy: reached directly, or
+// behind a pass-through proxy, a client forged the last entry
+// and dodged every per-IP limit (Claude cycle-10 review, 15 of
+// 15 fake IPs registered). The declaration is a deployment fact
+// the code cannot verify: setting append/overwrite while the
+// proxy passes client XFF through, or while the app is directly
+// reachable, reopens the spoof. The README deployment checklist
+// states both requirements.
 
 import crypto from 'node:crypto';
 import { cleanupExpiredRows, dbQuery, dbRun } from './db';
@@ -393,58 +411,58 @@ export function loginFailAccountKey(email: string): string {
   return `login-fail-acct:${crypto.createHash('sha256').update(email).digest('hex')}`;
 }
 
-/** True only when the deployment guarantees the fronting proxy
- * strips or overwrites X-Forwarded-For before the app sees it
- * (HEYMUSE_TRUSTED_PROXY=1). Never set this behind an untrusted or
- * absent proxy: a client could then forge any first entry. */
-export function trustedProxy(): boolean {
-  return process.env.HEYMUSE_TRUSTED_PROXY === '1';
+export type TrustedProxyMode = 'append' | 'overwrite' | 'none';
+
+/** How the deployment declares its fronting proxy writes
+ * X-Forwarded-For (HEYMUSE_TRUSTED_PROXY). '1' is the legacy
+ * spelling of 'overwrite'. Anything else, including unset, is
+ * 'none': the header is not trusted at all. */
+export function trustedProxyMode(): TrustedProxyMode {
+  const v = process.env.HEYMUSE_TRUSTED_PROXY?.trim().toLowerCase();
+  if (v === 'append') return 'append';
+  if (v === 'overwrite' || v === '1') return 'overwrite';
+  return 'none';
 }
 
-/** Best-effort client IP (H1). With a trusted proxy, the FIRST
- * X-Forwarded-For entry is the original client. Otherwise the LAST
- * entry is used: it is the peer address the server's own fronting hop
- * appended, and client-supplied earlier entries are ignored, so
- * spoofing the first entry cannot dodge the per-IP limits. With no
- * XFF header at all the result is 'unknown'.
- *
- * R15 cycle 10 (Claude cycle-9 N-4, Low): 'unknown' is ONE
- * shared bucket for every headerless client, so the 5/hour
- * register cap (and the login/auth-fail IP budgets) become a
- * single global budget that can lock everyone out when the
- * deployment's proxy does not append X-Forwarded-For.
- * Verified live in the cycle-10 probe: Next itself fills the
- * header with the socket address when it is absent, so
- * behind a non-appending proxy the shared bucket is the
- * proxy's address rather than 'unknown', and the app cannot
- * distinguish that from a direct client. The limit is
- * deliberately NOT relaxed for either case: removing it
- * would trade the lockout for an unlimited-registration
- * hole exactly when the proxy is misconfigured. Instead the
- * first empty/garbage-header request in production logs a
- * loud warning naming the fix (an absent header never
- * reaches it, Next fills the socket address first), and
- * the README deployment checklist makes an XFF-appending
- * proxy a requirement. */
+/** Best-effort client IP (H1, R15 cycle 11). The X-Forwarded-For
+ * entry trusted depends on the declared proxy mode (see the
+ * header comment): append trusts the last entry, overwrite the
+ * first, and with no declaration the header is ignored and every
+ * client shares the 'unknown' bucket, so a direct or
+ * pass-through-proxied client cannot forge a fresh per-IP
+ * bucket. The limit is deliberately NOT relaxed for the shared
+ * bucket: removing it would trade a shared cap for unlimited
+ * registration exactly when the proxy is misconfigured. The
+ * first production request that lands in the shared bucket logs
+ * a loud warning naming the fix; the README deployment
+ * checklist makes the declaration a requirement. */
 let warnedUnknownIp = false;
 export function clientIp(req: Request): string {
-  const forwarded = req.headers.get('x-forwarded-for');
-  if (forwarded) {
-    const entries = forwarded
-      .split(',')
-      .map((s) => s.trim())
-      .filter(Boolean);
-    if (entries.length > 0) {
-      return trustedProxy() ? entries[0]! : entries[entries.length - 1]!;
+  const mode = trustedProxyMode();
+  if (mode !== 'none') {
+    const forwarded = req.headers.get('x-forwarded-for');
+    if (forwarded) {
+      const entries = forwarded
+        .split(',')
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (entries.length > 0) {
+        return mode === 'overwrite' ? entries[0]! : entries[entries.length - 1]!;
+      }
     }
   }
   if (!warnedUnknownIp && process.env.NODE_ENV === 'production') {
     warnedUnknownIp = true;
     console.warn(
-      '[heymuse-rate-limit] request with empty/garbage X-Forwarded-For in production: ' +
-        "per-IP budgets fall back to one shared 'unknown' bucket for every " +
-        'headerless client (register is 5/hour across all of them). ' +
-        'The fronting proxy must append X-Forwarded-For; see the README ' +
+      '[heymuse-rate-limit] per-IP budgets are using one shared ' +
+        "'unknown' bucket for every client (register is 5/hour across " +
+        'all of them): either HEYMUSE_TRUSTED_PROXY is unset, so ' +
+        'X-Forwarded-For is not trusted, or the declared proxy sent ' +
+        'an empty/garbage header. Set HEYMUSE_TRUSTED_PROXY=append ' +
+        'when the fronting proxy appends its observed peer, or ' +
+        '=overwrite when it strips/overwrites client-supplied ' +
+        'X-Forwarded-For, and make sure the app is not directly ' +
+        'reachable except through that proxy. See the README ' +
         'deployment checklist.',
     );
   }

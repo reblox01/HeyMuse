@@ -436,6 +436,9 @@ async function main(): Promise<void> {
       ...process.env,
       HEYMUSE_ALLOW_SQLITE: '1',
       HEYMUSE_REGISTRATION_INVITE_CODE: 'heymuse-test-invite',
+      // The harness sends X-Forwarded-For per simulated client,
+      // as an appending proxy would write it (cycle 11).
+      HEYMUSE_TRUSTED_PROXY: 'append',
     };
     // Never inherit DATABASE_URL: the harness asserts on the
     // local fixture file, so the server must run on it, not on
