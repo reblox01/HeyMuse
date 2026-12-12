@@ -998,15 +998,21 @@ async function addColumnIfMissing(
 
 /**
  * Migrate a database created before the current schema existed.
- * N-06: this runs OUTSIDE any transaction, so a mid-migration failure
- * can leave a half-migrated DB. The next ensureSchema() call retries
- * from the top and addColumnIfMissing swallows duplicate-column errors,
- * so completed steps are skipped on retry. More importantly, SQLite
+ * This is the SQLite path. N-06: it runs OUTSIDE any transaction,
+ * so a mid-migration failure can leave a half-migrated DB. The
+ * next ensureSchema() call retries from the top and
+ * addColumnIfMissing swallows duplicate-column errors, so
+ * completed steps are skipped on retry. More importantly, SQLite
  * cannot add CHECK / FK / UNIQUE clauses via ALTER TABLE, so a
  * pre-existing database never gains them: pair_key stays a plain
  * nullable column and UNIQUE(pair_key) is unenforced on old rows.
  * For full constraint coverage, recreate the database (delete
  * data/heymuse.db); see README "Known gaps".
+ *
+ * R15 cycle 11: Postgres does not come through here. Its
+ * startup pass (schema plus these migrations) is two advisory-
+ * locked transactions, buildPostgresStartupOps below, so it is
+ * serialised across instances and each half is atomic.
  */
 export const LEGACY_DECLINE_BLOCK_BACKFILL_SQL = `INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at)
      SELECT 'blk_legacy_' || fr.id, fr.to_muse_id, fr.from_muse_id, fr.pair_key, fr.created_at
@@ -1071,6 +1077,192 @@ export const LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL = `SELECT fr.id AS request_i
 export const OWNER_INDEX_SQL =
   'CREATE INDEX IF NOT EXISTS idx_muses_owner ON muses (owner_id)';
 
+// H-14 friendship backfill, shared by the SQLite startup path and
+// the Postgres startup transaction below. See migrateExistingDb for
+// the full reasoning.
+export const FRIENDSHIP_BACKFILL_SQL = `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+     SELECT 'fs_' || fr.pair_key,
+            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.from_muse_id ELSE fr.to_muse_id END,
+            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.to_muse_id ELSE fr.from_muse_id END,
+            fr.created_at
+     FROM friend_requests fr
+     WHERE fr.status = 'accepted'
+       AND fr.pair_key IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)
+     ON CONFLICT DO NOTHING`;
+
+type LegacyDeclineCandidate = {
+  request_id: string;
+  from_muse_id: string;
+  to_muse_id: string;
+  beside_friendship: number | boolean;
+};
+
+type CleanupVictim = {
+  friendship_id: string;
+  muse_a: string;
+  muse_b: string;
+  blocker_muse_id: string;
+  other_blocker_muse_id: string;
+};
+
+function logLegacyDeclineCandidates(rows: LegacyDeclineCandidate[]): void {
+  for (const r of rows) {
+    if (r.beside_friendship) {
+      console.warn(
+        `[heymuse-startup] legacy decline backfill: writing block for pair ` +
+          `${r.from_muse_id} / ${r.to_muse_id} (request ${r.request_id}, ` +
+          `recorded blocker ${r.to_muse_id}) beside a live friendship; ` +
+          'the block cleanup below will delete that friendship',
+      );
+    }
+  }
+  if (rows.length > 0) {
+    console.warn(
+      `[heymuse-startup] legacy decline backfill: ${rows.length} ` +
+        'declined request(s) promoted to blocks (includes revoke ' +
+        'declines, where the recorded blocker is the recipient who ' +
+        'never declined)',
+    );
+  }
+}
+
+function logCleanupVictims(rows: CleanupVictim[], changes: number): void {
+  for (const v of rows) {
+    const blockers = v.other_blocker_muse_id !== v.blocker_muse_id
+      ? `${v.blocker_muse_id} and ${v.other_blocker_muse_id} each blocked the other`
+      : `${v.blocker_muse_id} blocked the other`;
+    console.warn(
+      `[heymuse-startup] block cleanup: deleting friendship ${v.friendship_id} ` +
+        `between ${v.muse_a} and ${v.muse_b} beside a block (${blockers})`,
+    );
+  }
+  // R15-C10-03: !== 0, so an unknown Neon rowCount (-1) is
+  // reported as unknown instead of suppressing the line.
+  if (rows.length > 0 || changes !== 0) {
+    console.warn(
+      `[heymuse-startup] block cleanup: ${rows.length} friendship(s) ` +
+        `logged, delete reported ${changes} row(s)`,
+    );
+  }
+}
+
+// R15 cycle 11 (Claude cycle-10 review, Medium, reopening N-3):
+// the Postgres startup pass runs as advisory-locked transactions
+// whose first statement takes a transaction-scoped advisory
+// lock, so two instances cold-starting against the same database
+// serialise instead of interleaving DDL and backfills (Claude saw
+// 9 of 12 multi-instance empty-DB starts die). The lock releases
+// at commit or rollback, including a crashed instance, so no
+// stale lock can wedge later starts. SQLite is single-file and
+// keeps the sequential path in migrateExistingDb; it has no
+// advisory locks and its writer lock already serialises.
+//
+// Two transactions, split by the cycle-11 re-audit (M1/M2):
+//   1. DDL: schema statements, ADD COLUMN IF NOT EXISTS ops,
+//      owner index, message-index rebuild. ALTER TABLE takes
+//      ACCESS EXCLUSIVE even when the column already exists,
+//      held to commit, so this transaction contains no scans:
+//      the window where a cold start blocks reads and writes
+//      on other instances stays as short as the DDL itself.
+//      Column ops run idempotency_keys first, then
+//      friend_requests, then muses, matching the order a DM
+//      send acquires its locks (idempotency row, then the FK
+//      check on muses), which narrows the deadlock window
+//      against live traffic; it cannot close it, because the
+//      schema statements lock muses before any alter runs.
+//   2. Backfills and audit: row-lock-only updates/inserts/
+//      deletes plus the legacy-candidate and cleanup-victim
+//      reads, logged after commit. Read under the advisory
+//      lock, so the logged sets are exact, closing the
+//      best-effort gap the sequential path documents.
+// A failure rolls its transaction back; the next start retries
+// from the top and every step is idempotent, so a pass that
+// committed DDL but failed backfills still converges. A
+// deadlock or serialisation victim (40P01/40001) against live
+// traffic retries the whole pass a bounded number of times in
+// ensureSchema instead of exiting on the first collision; only
+// a persistent failure exits the process (instrumentation.ts).
+export const STARTUP_ADVISORY_LOCK_SQL =
+  'SELECT pg_advisory_xact_lock(?)';
+// Arbitrary fixed key, namespaced by being HeyMuse-specific; any
+// other app sharing the database would need the same key to
+// collide, and only HeyMuse takes it.
+export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
+
+const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
+  { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
+  { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS body_hash TEXT' },
+  { sql: 'ALTER TABLE friend_requests ADD COLUMN IF NOT EXISTS pair_key TEXT' },
+  { sql: 'ALTER TABLE muses ADD COLUMN IF NOT EXISTS updated_at BIGINT' },
+  { sql: 'ALTER TABLE muses ADD COLUMN IF NOT EXISTS expires_at BIGINT' },
+  { sql: 'ALTER TABLE muses ADD COLUMN IF NOT EXISTS owner_id TEXT REFERENCES humans(id)' },
+  { sql: OWNER_INDEX_SQL },
+];
+
+const POSTGRES_MESSAGE_INDEX_REBUILD_SQL = `DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_indexes
+                 WHERE indexname = 'idx_messages_conversation'
+                   AND indexdef LIKE '%id DESC%') THEN
+    DROP INDEX IF EXISTS idx_messages_conversation;
+    CREATE INDEX idx_messages_conversation
+      ON messages (conversation_key, created_at DESC, id DESC);
+  END IF;
+END $$`;
+
+const POSTGRES_STARTUP_BACKFILL_OPS: TxOp[] = [
+  {
+    sql: `UPDATE idempotency_keys SET conversation_key = (
+       SELECT conversation_key FROM messages
+       WHERE messages.id = idempotency_keys.message_id
+     ) WHERE conversation_key IS NULL`,
+  },
+  { sql: 'UPDATE muses SET updated_at = created_at WHERE updated_at IS NULL' },
+  {
+    sql: `UPDATE friend_requests SET pair_key =
+       CASE WHEN from_muse_id < to_muse_id
+            THEN from_muse_id || ':' || to_muse_id
+            ELSE to_muse_id || ':' || from_muse_id END
+     WHERE pair_key IS NULL`,
+  },
+];
+
+export function buildPostgresStartupOps(schemaStatements: string[]): {
+  ddlOps: TxOp[];
+  backfillOps: TxOp[];
+  legacyCandidatesIndex: number;
+  cleanupVictimsIndex: number;
+  cleanupDeleteIndex: number;
+} {
+  const lock: TxOp = {
+    sql: STARTUP_ADVISORY_LOCK_SQL,
+    params: [STARTUP_ADVISORY_LOCK_KEY],
+  };
+  const ddlOps: TxOp[] = [
+    lock,
+    ...schemaStatements.map((sql) => ({ sql })),
+    ...POSTGRES_STARTUP_DDL_OPS,
+    { sql: POSTGRES_MESSAGE_INDEX_REBUILD_SQL },
+  ];
+  const backfillOps: TxOp[] = [lock, ...POSTGRES_STARTUP_BACKFILL_OPS];
+  const legacyCandidatesIndex = backfillOps.length;
+  backfillOps.push({ sql: LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL });
+  backfillOps.push({ sql: LEGACY_DECLINE_BLOCK_BACKFILL_SQL });
+  backfillOps.push({ sql: FRIENDSHIP_BACKFILL_SQL });
+  const cleanupVictimsIndex = backfillOps.length;
+  backfillOps.push({ sql: BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL });
+  const cleanupDeleteIndex = backfillOps.length;
+  backfillOps.push({ sql: BACKFILL_BLOCK_CLEANUP_SQL });
+  return {
+    ddlOps,
+    backfillOps,
+    legacyCandidatesIndex,
+    cleanupVictimsIndex,
+    cleanupDeleteIndex,
+  };
+}
+
 async function migrateExistingDb(): Promise<void> {
   await addColumnIfMissing('muses', 'updated_at', 'BIGINT');
   await addColumnIfMissing('muses', 'expires_at', 'BIGINT');
@@ -1124,30 +1316,10 @@ async function migrateExistingDb(): Promise<void> {
   // promotions, and a per-row warn only when a friendship
   // sits beside the declined row, the promotion that feeds
   // a cleanup deletion below.
-  const legacyDeclines = await dbQuery<{
-    request_id: string;
-    from_muse_id: string;
-    to_muse_id: string;
-    beside_friendship: number | boolean;
-  }>(LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL);
-  for (const r of legacyDeclines) {
-    if (r.beside_friendship) {
-      console.warn(
-        `[heymuse-startup] legacy decline backfill: writing block for pair ` +
-          `${r.from_muse_id} / ${r.to_muse_id} (request ${r.request_id}, ` +
-          `recorded blocker ${r.to_muse_id}) beside a live friendship; ` +
-          'the block cleanup below will delete that friendship',
-      );
-    }
-  }
-  if (legacyDeclines.length > 0) {
-    console.warn(
-      `[heymuse-startup] legacy decline backfill: ${legacyDeclines.length} ` +
-        'declined request(s) promoted to blocks (includes revoke ' +
-        'declines, where the recorded blocker is the recipient who ' +
-        'never declined)',
-    );
-  }
+  const legacyDeclines = await dbQuery<LegacyDeclineCandidate>(
+    LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL,
+  );
+  logLegacyDeclineCandidates(legacyDeclines);
   await dbRun(LEGACY_DECLINE_BLOCK_BACKFILL_SQL);
   // H-14 backfill: one friendships row per accepted request.
   // R15 cycle 2 (Claude N6): this used to SELECT every accepted
@@ -1166,18 +1338,7 @@ async function migrateExistingDb(): Promise<void> {
   // UNIQUE(muse_a, muse_b) overlap. pair_key IS NOT NULL is
   // required: a legacy row whose pair_key backfill above did not
   // fill would otherwise produce a NULL id.
-  await dbRun(
-    `INSERT INTO friendships (id, muse_a, muse_b, created_at)
-     SELECT 'fs_' || fr.pair_key,
-            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.from_muse_id ELSE fr.to_muse_id END,
-            CASE WHEN fr.from_muse_id < fr.to_muse_id THEN fr.to_muse_id ELSE fr.from_muse_id END,
-            fr.created_at
-     FROM friend_requests fr
-     WHERE fr.status = 'accepted'
-       AND fr.pair_key IS NOT NULL
-       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)
-     ON CONFLICT DO NOTHING`,
-  );
+  await dbRun(FRIENDSHIP_BACKFILL_SQL);
   // R15 cycle 3 re-audit C3-01: the backfill above takes no pair
   // locks (it spans every pair), so on a multi-instance cold start
   // its statement snapshot can predate a concurrent unfriend on
@@ -1193,31 +1354,11 @@ async function migrateExistingDb(): Promise<void> {
   // with the pair and blocker first (see
   // BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL); the delete itself is
   // unchanged, blocked still means not friends.
-  const cleanupVictims = await dbQuery<{
-    friendship_id: string;
-    muse_a: string;
-    muse_b: string;
-    blocker_muse_id: string;
-    other_blocker_muse_id: string;
-  }>(BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL);
-  for (const v of cleanupVictims) {
-    const blockers = v.other_blocker_muse_id !== v.blocker_muse_id
-      ? `${v.blocker_muse_id} and ${v.other_blocker_muse_id} each blocked the other`
-      : `${v.blocker_muse_id} blocked the other`;
-    console.warn(
-      `[heymuse-startup] block cleanup: deleting friendship ${v.friendship_id} ` +
-        `between ${v.muse_a} and ${v.muse_b} beside a block (${blockers})`,
-    );
-  }
+  const cleanupVictims = await dbQuery<CleanupVictim>(
+    BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL,
+  );
   const cleanup = await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
-  // R15-C10-03: !== 0, so an unknown Neon rowCount (-1) is
-  // reported as unknown instead of suppressing the line.
-  if (cleanupVictims.length > 0 || cleanup.changes !== 0) {
-    console.warn(
-      `[heymuse-startup] block cleanup: ${cleanupVictims.length} friendship(s) ` +
-        `logged, delete reported ${cleanup.changes} row(s)`,
-    );
-  }
+  logCleanupVictims(cleanupVictims, cleanup.changes);
   // R15: the message index needs the id tie-breaker
   // (conversation_key, created_at DESC, id DESC) so newest-first
   // reads are deterministic when two messages share a created_at
@@ -1225,12 +1366,10 @@ async function migrateExistingDb(): Promise<void> {
   // existing index, so the changed definition in schema.sql alone
   // would leave old DBs on the old index: rebuild it here when its
   // definition lacks the tie-breaker. The definition text is read
-  // from sqlite_master on SQLite and pg_indexes on Neon; both carry
-  // 'id DESC' only in the new definition.
+  // from sqlite_master here; the Postgres path does the same check
+  // inside its startup transaction (POSTGRES_MESSAGE_INDEX_REBUILD_SQL).
   const idxDef = await dbQuery<{ def: string }>(
-    usingNeon()
-      ? 'SELECT indexdef AS def FROM pg_indexes WHERE indexname = ?'
-      : "SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = ?",
+    "SELECT sql AS def FROM sqlite_master WHERE type = 'index' AND name = ?",
     ['idx_messages_conversation'],
   );
   if (!(idxDef[0]?.def ?? '').includes('id DESC')) {
@@ -1274,6 +1413,38 @@ export function ensureSchema(): Promise<void> {
         .split(';')
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
+      if (usingNeon()) {
+        // R15 cycle 11: advisory-locked DDL then backfill
+        // transactions; audit rows log after commit. A
+        // deadlock/serialisation victim against live traffic
+        // retries the whole pass (bounded) instead of exiting
+        // on the first collision (re-audit M1).
+        const built = buildPostgresStartupOps(statements);
+        for (let attempt = 1; ; attempt++) {
+          try {
+            await dbTransaction(built.ddlOps);
+            const results = await dbTransaction(built.backfillOps);
+            logLegacyDeclineCandidates(
+              results[built.legacyCandidatesIndex].rows as unknown as LegacyDeclineCandidate[],
+            );
+            logCleanupVictims(
+              results[built.cleanupVictimsIndex].rows as unknown as CleanupVictim[],
+              results[built.cleanupDeleteIndex].changes,
+            );
+            return;
+          } catch (e) {
+            const code = (e as { code?: unknown } | null)?.code;
+            if ((code !== '40P01' && code !== '40001') || attempt >= 5) throw e;
+            console.warn(
+              `[heymuse-startup] startup pass attempt ${attempt} ` +
+                `lost a lock race (${code}); retrying`,
+            );
+            await new Promise((resolve) =>
+              setTimeout(resolve, 250 * attempt),
+            );
+          }
+        }
+      }
       for (const stmt of statements) {
         await dbRun(stmt);
       }

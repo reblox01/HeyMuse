@@ -23,7 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
-import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1267,6 +1267,19 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
               WHERE id = $1 AND status = 'pending'
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $2)`,
   ],
+  // R15 cycle 11 (Claude cycle-10 Medium): the Postgres startup
+  // transaction. The advisory lock carries the only placeholder;
+  // the backfill constants carry none.
+  [
+    'startup advisory lock translates in order',
+    STARTUP_ADVISORY_LOCK_SQL,
+    'SELECT pg_advisory_xact_lock($1)',
+  ],
+  [
+    'friendship backfill has no placeholders to translate',
+    FRIENDSHIP_BACKFILL_SQL,
+    FRIENDSHIP_BACKFILL_SQL,
+  ],
   [
     'N-2 revoke recipient read translates in order',
     "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
@@ -1290,5 +1303,51 @@ for (const [name, input, expected] of cases) {
     console.log(`  ${(e as Error).message.split('\n')[0]}`);
   }
 }
-console.log(`\n${passed} passed, ${failed} failed, ${cases.length} total`);
-process.exitCode = failed === 0 ? 0 : 1;
+// R15 cycle 11: shape of the Postgres startup pass. Two
+// advisory-locked transactions (DDL, then backfills; re-audit
+// M1/M2): the lock is first in both, schema statements follow
+// in the DDL transaction, every column add is IF NOT EXISTS (a
+// plain ADD COLUMN would abort the transaction on a current
+// database), the DDL transaction contains no backfill scans
+// (ACCESS EXCLUSIVE is held to commit), audit reads sit at the
+// reported backfill indexes, and no op keeps a bare placeholder
+// after translation (single-quoted literals stripped first).
+{
+  const schema = ['CREATE TABLE IF NOT EXISTS t (id TEXT)', 'CREATE INDEX IF NOT EXISTS i ON t (id)'];
+  const built = buildPostgresStartupOps(schema);
+  const allOps = [...built.ddlOps, ...built.backfillOps];
+  const stripLiterals = (sql: string) => sql.replace(/'(?:[^']|'')*'/g, "''");
+  const checks: Array<[string, boolean]> = [
+    ['startup ddl: advisory lock first with the fixed key',
+      built.ddlOps[0].sql === STARTUP_ADVISORY_LOCK_SQL &&
+      JSON.stringify(built.ddlOps[0].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
+    ['startup backfill: advisory lock first with the fixed key',
+      built.backfillOps[0].sql === STARTUP_ADVISORY_LOCK_SQL &&
+      JSON.stringify(built.backfillOps[0].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
+    ['startup ddl: schema statements follow the lock',
+      built.ddlOps[1].sql === schema[0] && built.ddlOps[2].sql === schema[1]],
+    ['startup ddl: every ADD COLUMN is IF NOT EXISTS',
+      built.ddlOps.every((op) => !/ADD COLUMN(?! IF NOT EXISTS)/.test(op.sql))],
+    ['startup ddl: idempotency alters before muses alters',
+      built.ddlOps.findIndex((op) => op.sql.includes('ALTER TABLE idempotency_keys')) <
+      built.ddlOps.findIndex((op) => op.sql.includes('ALTER TABLE muses'))],
+    ['startup ddl: no backfill scans under ACCESS EXCLUSIVE',
+      built.ddlOps.every((op) => !/^UPDATE|^INSERT INTO (blocks|friendships)|^DELETE/.test(op.sql.trim()))],
+    ['startup ddl: message index rebuild is last',
+      built.ddlOps[built.ddlOps.length - 1].sql.startsWith('DO $$')],
+    ['startup backfill: legacy candidates at reported index',
+      built.backfillOps[built.legacyCandidatesIndex].sql === LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL],
+    ['startup backfill: cleanup victims at reported index',
+      built.backfillOps[built.cleanupVictimsIndex].sql === BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL],
+    ['startup backfill: cleanup delete at reported index',
+      built.backfillOps[built.cleanupDeleteIndex].sql === BACKFILL_BLOCK_CLEANUP_SQL],
+    ['startup tx: no op keeps a bare placeholder after translation',
+      allOps.every((op) => !stripLiterals(toPostgres(op.sql)).includes('?'))],
+  ];
+  for (const [name, ok] of checks) {
+    if (ok) { passed++; console.log(`PASS ${name}`); }
+    else { failed++; console.log(`FAIL ${name}`); }
+  }
+  console.log(`\n${passed} passed, ${failed} failed, ${cases.length + checks.length} total`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
