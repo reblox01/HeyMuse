@@ -1,7 +1,7 @@
 // Shared helpers for the HeyMuse API and human pages.
 
 import crypto from 'node:crypto';
-import { dbQuery, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
+import { dbQuery, dbTransaction, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
 import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from './rate-limit';
 
 /** Thrown by getAuthMuse when the per-IP failed-auth budget is
@@ -442,9 +442,41 @@ export function blockInsertOp(
  *      create a friendship the revoked Muse never consented to
  *      post-revoke). Incoming pending requests need no op: only
  *      this Muse's dead key could accept them.
+ *
+ * R15 cycle 10 (Claude cycle-9 N-2, Low): the decline in op 3
+ * took no pair lock. On Postgres READ COMMITTED its
+ * NOT EXISTS-friendship gate (cycle 9, R15-C9-02) evaluates
+ * against a statement-time snapshot, so a concurrent invite
+ * redemption by the key being revoked could commit a
+ * friendship after the gate read no friendship but before
+ * the declined row landed, leaving a friendship beside a
+ * declined row; the startup legacy-decline backfill would
+ * then write a block and the block cleanup would delete the
+ * friendship at the next cold start, the F-1 harm through
+ * revoke. The transaction now takes the pair lock for every
+ * pair with an outgoing pending request FIRST (recipient ids
+ * read by revokeMuseKey below, locks taken in pair_key
+ * order), so the decline serialises against redemption,
+ * accept, decline, and unfriend for those pairs and its gate
+ * evaluates against committed state. Lock order: pair locks
+ * (global pair_key order) before the muses row, the same
+ * order friend-request create takes (pair lock, then muse
+ * lock); rotate takes only the muses row and then request
+ * rows, never a pair lock, so no cycle. Two concurrent
+ * revokes lock overlapping pairs in the same global order.
+ * Residual: a pending request created after the recipient
+ * read but before this transaction commits is not in the
+ * lock set; the bulk decline still declines it (gated on no
+ * friendship), and the startup cleanup now logs every
+ * friendship it deletes (lib/db.ts), so even that residual
+ * cannot delete silently.
  */
-export function revokeOps(museId: string): TxOp[] {
+export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
+  const pairLocks = [...new Set(recipientIds)]
+    .sort((x, y) => (pairKey(museId, x) < pairKey(museId, y) ? -1 : 1))
+    .flatMap((recipientId) => pairLockOps(museId, recipientId));
   return [
+    ...pairLocks,
     {
       sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
       params: [hashApiKey(newApiKey()), Date.now(), museId],
@@ -476,6 +508,24 @@ export function revokeOps(museId: string): TxOp[] {
       params: [museId],
     },
   ];
+}
+
+/**
+ * R15 cycle 10 (Claude cycle-9 N-2): run the revoke
+ * transaction with the pair locks revokeOps now takes. The
+ * recipient read is deliberately outside the transaction:
+ * it only chooses which pair locks to take, and a request
+ * created after the read is still caught by the bulk
+ * decline (see the residual note on revokeOps). Both revoke
+ * routes call this so the lock set can never drift between
+ * them.
+ */
+export async function revokeMuseKey(museId: string): Promise<void> {
+  const rows = await dbQuery<{ to_muse_id: string }>(
+    "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
+    [museId],
+  );
+  await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
 }
 
 /**

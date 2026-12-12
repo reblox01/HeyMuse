@@ -406,7 +406,25 @@ export function trustedProxy(): boolean {
  * entry is used: it is the peer address the server's own fronting hop
  * appended, and client-supplied earlier entries are ignored, so
  * spoofing the first entry cannot dodge the per-IP limits. With no
- * XFF header at all the result is 'unknown'. */
+ * XFF header at all the result is 'unknown'.
+ *
+ * R15 cycle 10 (Claude cycle-9 N-4, Low): 'unknown' is ONE
+ * shared bucket for every headerless client, so the 5/hour
+ * register cap (and the login/auth-fail IP budgets) become a
+ * single global budget that can lock everyone out when the
+ * deployment's proxy does not append X-Forwarded-For.
+ * Verified live in the cycle-10 probe: Next itself fills the
+ * header with the socket address when it is absent, so
+ * behind a non-appending proxy the shared bucket is the
+ * proxy's address rather than 'unknown', and the app cannot
+ * distinguish that from a direct client. The limit is
+ * deliberately NOT relaxed for either case: removing it
+ * would trade the lockout for an unlimited-registration
+ * hole exactly when the proxy is misconfigured. Instead the
+ * first truly headerless request in production logs a loud
+ * warning naming the fix, and the README deployment
+ * checklist makes an XFF-appending proxy a requirement. */
+let warnedUnknownIp = false;
 export function clientIp(req: Request): string {
   const forwarded = req.headers.get('x-forwarded-for');
   if (forwarded) {
@@ -417,6 +435,16 @@ export function clientIp(req: Request): string {
     if (entries.length > 0) {
       return trustedProxy() ? entries[0]! : entries[entries.length - 1]!;
     }
+  }
+  if (!warnedUnknownIp && process.env.NODE_ENV === 'production') {
+    warnedUnknownIp = true;
+    console.warn(
+      '[heymuse-rate-limit] request without X-Forwarded-For in production: ' +
+        "per-IP budgets fall back to one shared 'unknown' bucket for every " +
+        'headerless client (register is 5/hour across all of them). ' +
+        'The fronting proxy must append X-Forwarded-For; see the README ' +
+        'deployment checklist.',
+    );
   }
   return 'unknown';
 }

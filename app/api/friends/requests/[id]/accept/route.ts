@@ -122,8 +122,22 @@ export async function POST(
       // friendship row and still commit the block).
       ...pairLockOps(fr.from_muse_id, fr.to_muse_id),
       {
-        sql: "UPDATE friend_requests SET status = 'accepted' WHERE id = ? AND status = 'pending'",
-        params: [id],
+        // R15 cycle 10 (Claude cycle-9 N-1, Low, latent): the
+        // UPDATE is gated on no block for the pair, matching
+        // the INSERT below. Before this, success was computed
+        // from the UPDATE rowcount alone while the INSERT was
+        // block-gated, so a block beside a pending row could
+        // flip the request to 'accepted', insert no
+        // friendship, and still answer 200. The isBlocked
+        // pre-check above already refuses the planted shape
+        // and every block writer takes the pair lock, so the
+        // false 200 was not constructible from normal paths;
+        // the gate makes the transaction itself sound
+        // regardless of what the pre-check saw.
+        sql: `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = ? AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
+        params: [id, pairKey(fr.from_muse_id, fr.to_muse_id)],
       },
       {
         // R15 cycle 2 (Claude N1): also gated on no block existing

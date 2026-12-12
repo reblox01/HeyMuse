@@ -1,6 +1,6 @@
 import { readBody } from '@/lib/body';
-import { dbQuery, dbTransaction } from '@/lib/db';
-import { dbErrorResponse, err, json, revokeOps } from '@/lib/helpers';
+import { dbQuery } from '@/lib/db';
+import { dbErrorResponse, err, json, revokeMuseKey } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -23,7 +23,7 @@ import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-au
  * one-year key, undoing the revoke. With the hash replaced, that
  * rotate's conditional UPDATE matches 0 rows and 409s. Re-audit
  * B-3: it also declines the Muse's outgoing pending friend
- * requests. See revokeOps in lib/helpers.ts.
+ * requests. See revokeOps/revokeMuseKey in lib/helpers.ts (cycle 10: pair locks first, Claude cycle-9 N-2).
  */
 export async function POST(
   req: Request,
@@ -46,7 +46,7 @@ export async function POST(
     if (!muse || muse.owner_id === null || muse.owner_id !== session.human.id) {
       return err('Muse not found', 404);
     }
-    await dbTransaction(revokeOps(id));
+    await revokeMuseKey(id);
     if (read.ok && read.kind === 'form') {
       return new Response(null, {
         status: 303,

@@ -16,6 +16,9 @@
 //      refund from another window is a no-op
 //   6. fail closed: a store error propagates instead of allowing
 //   7. cleanupRateLimitBuckets deletes only expired rows
+//   8. clientIp: last XFF entry by default, 'unknown' without the
+//      header, and a one-time production warning for the shared
+//      'unknown' bucket (R15 cycle 10, Claude cycle-9 N-4)
 //
 // The repo has no test runner, so this file is a self-running harness
 // like tests/to-postgres.test.ts: it prints a per-case PASS/FAIL line
@@ -50,6 +53,7 @@ import {
 } from '../lib/db.js';
 import {
   checkRateLimit,
+  clientIp,
   cleanupRateLimitBuckets,
   peekRateLimit,
   refundLoginAttempt,
@@ -257,6 +261,33 @@ const tests: Array<[string, () => Promise<void>]> = [
         (await checkRateLimit(key('fail-closed-after'), 5, 60 * 60 * 1000)).allowed,
         true,
       );
+    },
+  ],
+  [
+    'clientIp: last XFF entry, unknown without header, warns once in production (N-4)',
+    async () => {
+      const withXff = new Request('http://localhost/', {
+        headers: { 'x-forwarded-for': '203.0.113.9, 198.51.100.7' },
+      });
+      assert.equal(clientIp(withXff), '198.51.100.7');
+      const bare = new Request('http://localhost/');
+      const env = process.env as Record<string, string | undefined>;
+      const prevEnv = env.NODE_ENV;
+      const warnings: string[] = [];
+      const origWarn = console.warn;
+      console.warn = (...args: unknown[]) => warnings.push(args.join(' '));
+      try {
+        env.NODE_ENV = 'production';
+        assert.equal(clientIp(bare), 'unknown');
+        assert.equal(clientIp(bare), 'unknown');
+      } finally {
+        console.warn = origWarn;
+        if (prevEnv === undefined) delete env.NODE_ENV;
+        else env.NODE_ENV = prevEnv;
+      }
+      assert.equal(warnings.length, 1, 'exactly one shared-bucket warning');
+      assert.match(warnings[0]!, /X-Forwarded-For/);
+      assert.match(warnings[0]!, /unknown/);
     },
   ],
 ];

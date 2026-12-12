@@ -23,7 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
-import { BACKFILL_BLOCK_CLEANUP_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1238,6 +1238,34 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'rate-limit expired-bucket sweep',
     RATE_LIMIT_DELETE_EXPIRED_SQL,
     'DELETE FROM rate_limit_buckets WHERE reset_at <= $1',
+  ],
+  // R15 cycle 10 (Claude cycle-9 N-2): startup cleanup/backfill
+  // audit reads carry no placeholders; the accept UPDATE is
+  // block-gated (N-1) and the revoke recipient read (pair-lock
+  // set) carries one.
+  [
+    'block cleanup victims read has no placeholders to translate',
+    BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL,
+    BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL,
+  ],
+  [
+    'legacy decline backfill candidates read has no placeholders to translate',
+    LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL,
+    LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL,
+  ],
+  [
+    'N-1 accept update block gate translates in order',
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = ? AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)`,
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = $1 AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $2)`,
+  ],
+  [
+    'N-2 revoke recipient read translates in order',
+    "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
+    "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = $1 AND status = 'pending'",
   ],
 ];
 

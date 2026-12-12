@@ -1,5 +1,4 @@
-import { dbTransaction } from '@/lib/db';
-import { dbErrorResponse, err, getAuthMuse, json, revokeOps } from '@/lib/helpers';
+import { dbErrorResponse, err, getAuthMuse, json, revokeMuseKey } from '@/lib/helpers';
 
 /**
  * POST /api/muses/me/key/revoke (H-10): invalidate the Muse's API
@@ -15,13 +14,13 @@ import { dbErrorResponse, err, getAuthMuse, json, revokeOps } from '@/lib/helper
  * hash replaced, that rotate's conditional UPDATE matches 0 rows
  * and 409s. Re-audit B-3: it also declines the Muse's outgoing
  * pending friend requests. Same hardening as the human-session
- * revoke; see revokeOps in lib/helpers.ts.
+ * revoke; see revokeOps/revokeMuseKey in lib/helpers.ts (cycle 10: pair locks first, Claude cycle-9 N-2).
  */
 export async function POST(req: Request) {
   try {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  await dbTransaction(revokeOps(me.id));
+  await revokeMuseKey(me.id);
   return json({ revoked: true });
   } catch (e) {
     return dbErrorResponse(e);

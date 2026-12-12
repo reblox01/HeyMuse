@@ -671,9 +671,12 @@ export async function cleanupExpiredRows(now = Date.now()): Promise<number> {
  * (always numeric 1 or 0). R14 (R13-NEW-12): that is "not
  * observed", not "cannot happen". The precise statement is: the
  * -1 branch was not observed in the R12 probe (11 DML ops, HTTP
- * driver, 26 Nov 2026; the probe project has since been deleted
- * and the script was never committed, see
- * docs/neon-minus-one-probe.md), and the mechanism argues it
+ * driver, 26 Nov 2026; that R12 probe project has since been
+ * deleted and the script was never committed, see
+ * docs/neon-minus-one-probe.md; it is a different project from
+ * heymuse-r15-verify, the round-15 verification project the
+ * README says exists and has not been run against yet), and
+ * the mechanism argues it
  * cannot trigger for DML: Postgres DML command tags always carry
  * a count, so the HTTP driver always returns a numeric rowCount
  * for INSERT/UPDATE/DELETE. The DDL side was never probed (the
@@ -1019,6 +1022,38 @@ export const BACKFILL_BLOCK_CLEANUP_SQL = `DELETE FROM friendships
                                            THEN friendships.muse_a || ':' || friendships.muse_b
                                            ELSE friendships.muse_b || ':' || friendships.muse_a END)`;
 
+// R15 cycle 10 (Claude cycle-9 N-2): the rows the cleanup above
+// is about to delete, read first so every deletion is logged
+// with the pair and the blocker. The cleanup stays destructive
+// on purpose: a block means not friends, and keeping the
+// friendship (or deleting the block instead) would undo a
+// decline or unfriend. What changes is that it is never
+// silent: any race or legacy shape that lands a friendship
+// beside a block leaves a log line naming the pair, instead
+// of the friendship vanishing at an arbitrary cold start.
+// The read is best-effort audit, not a lock: under concurrent
+// writers the logged set can differ from the deleted set by
+// rows created or removed between the two statements; the
+// count line below reports the delete's own row count when
+// the driver knows it.
+export const BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL = `SELECT f.id AS friendship_id, f.muse_a, f.muse_b,
+            b.blocker_muse_id, b.blocked_muse_id
+     FROM friendships f
+     JOIN blocks b
+       ON b.pair_key = CASE WHEN f.muse_a < f.muse_b
+                             THEN f.muse_a || ':' || f.muse_b
+                             ELSE f.muse_b || ':' || f.muse_a END`;
+
+// R15 cycle 10 (Claude cycle-9 N-2): declined rows the legacy
+// backfill is about to promote to blocks, read first for the
+// same reason: a promotion beside a live friendship is what
+// feeds the cleanup above, so it is logged too.
+export const LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL = `SELECT fr.id AS request_id, fr.from_muse_id, fr.to_muse_id
+     FROM friend_requests fr
+     WHERE fr.status = 'declined'
+       AND fr.pair_key IS NOT NULL
+       AND NOT EXISTS (SELECT 1 FROM blocks b WHERE b.pair_key = fr.pair_key)`;
+
 // R15 cycle 5: created here, after the owner_id column migration,
 // not in lib/schema.sql. The schema file runs before the column
 // migrations, so on a database that predates muses.owner_id the
@@ -1070,6 +1105,20 @@ async function migrateExistingDb(): Promise<void> {
   // beside a legacy decline, the block cleanup after the
   // friendship backfill removes that friendship: blocked means
   // not friends.
+  // R15 cycle 10 (Claude cycle-9 N-2): log every promotion
+  // before it lands (see LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL).
+  const legacyDeclines = await dbQuery<{
+    request_id: string;
+    from_muse_id: string;
+    to_muse_id: string;
+  }>(LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL);
+  for (const r of legacyDeclines) {
+    console.warn(
+      `[heymuse-startup] legacy decline backfill: writing block for pair ` +
+        `${r.from_muse_id} / ${r.to_muse_id} (request ${r.request_id}, ` +
+        `blocker ${r.to_muse_id})`,
+    );
+  }
   await dbRun(LEGACY_DECLINE_BLOCK_BACKFILL_SQL);
   // H-14 backfill: one friendships row per accepted request.
   // R15 cycle 2 (Claude N6): this used to SELECT every accepted
@@ -1111,7 +1160,31 @@ async function migrateExistingDb(): Promise<void> {
   // An unfriend starting after the cleanup deletes the friendship
   // itself; one in flight during it serialises on the friendship
   // row lock. Single-instance restart was already safe.
-  await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
+  // R15 cycle 10 (Claude cycle-9 N-2): every deletion is logged
+  // with the pair and blocker first (see
+  // BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL); the delete itself is
+  // unchanged, blocked still means not friends.
+  const cleanupVictims = await dbQuery<{
+    friendship_id: string;
+    muse_a: string;
+    muse_b: string;
+    blocker_muse_id: string;
+    blocked_muse_id: string;
+  }>(BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL);
+  for (const v of cleanupVictims) {
+    console.warn(
+      `[heymuse-startup] block cleanup: deleting friendship ${v.friendship_id} ` +
+        `between ${v.muse_a} and ${v.muse_b} beside a block ` +
+        `(${v.blocker_muse_id} blocked ${v.blocked_muse_id})`,
+    );
+  }
+  const cleanup = await dbRun(BACKFILL_BLOCK_CLEANUP_SQL);
+  if (cleanupVictims.length > 0 || cleanup.changes > 0) {
+    console.warn(
+      `[heymuse-startup] block cleanup: ${cleanupVictims.length} friendship(s) ` +
+        `logged, delete reported ${cleanup.changes} row(s)`,
+    );
+  }
   // R15: the message index needs the id tie-breaker
   // (conversation_key, created_at DESC, id DESC) so newest-first
   // reads are deterministic when two messages share a created_at

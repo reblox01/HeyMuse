@@ -31,6 +31,14 @@
 // (exact sequence, planted legacy pending row, restart survival
 // in phase 2), and rotate cancels outgoing pending requests
 // without manufacturing a hard block.
+// Cycle 10 additions (Claude cycle-9 N-1/N-2/N-4): accept
+// beside a planted block refuses and leaves the request
+// pending; revoke racing invite redemption never leaves a
+// friendship beside a declined row (invariant rechecked
+// after restart in phase 2); headerless registrations share
+// one per-IP bucket (Next fills XFF with the socket address). The startup cleanup
+// logging (N-2 backstop) is proven from the server log by
+// the runner, since the probe cannot read it.
 // NOTE: this probe runs on SQLite, where BEGIN
 // IMMEDIATE already serialises writers, so it pins the invariant
 // and the status codes, not the Postgres READ COMMITTED
@@ -1263,6 +1271,127 @@ async function phase1(): Promise<void> {
     assert.equal(dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk), undefined, 'no block written');
   });
 
+
+  // (N-1, cycle 10) A block planted beside a pending request
+  // (legacy/manual shape): accept must refuse 409, leave the
+  // request pending, and create no friendship. Before cycle
+  // 10 the accept UPDATE was not block-gated, so success was
+  // computed from the UPDATE alone while the friendship
+  // INSERT was gated: the false-200 shape. The isBlocked
+  // pre-check already refused this planted case; the SQL
+  // gate now makes the transaction sound on its own.
+  await check('(N-1) accept beside a planted block refuses, request stays pending', async () => {
+    const n1a = await createMuse(sessionA, csrfA, `probe-n1a-${TAG}`);
+    const n1b = await createMuse(sessionB, csrfB, `probe-n1b-${TAG}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: n1b.id },
+      headers: { Authorization: `Bearer ${n1a.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const reqId = json(rq).request_id as string;
+    const pk = [n1a.id, n1b.id].sort().join(':');
+    db.prepare(
+      'INSERT INTO blocks (id, blocker_muse_id, blocked_muse_id, pair_key, created_at) VALUES (?, ?, ?, ?, ?)',
+    ).run(`blk_probe_n1_${TAG}`, n1b.id, n1a.id, pk, Date.now());
+    const acc = await req('POST', `/api/friends/requests/${reqId}/accept`, {
+      headers: { Authorization: `Bearer ${n1b.key}` },
+    });
+    assert.equal(acc.status, 409, `accept beside block: expected 409, got ${acc.status}: ${acc.text}`);
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+    assert.equal(st?.status, 'pending', 'request left pending, not flipped to accepted');
+    const [x, y] = [n1a.id, n1b.id].sort() as [string, string];
+    assert.equal(
+      dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y),
+      undefined,
+      'no friendship created beside the block',
+    );
+  });
+
+  // (N-2, cycle 10) Revoke racing invite redemption by the
+  // key being revoked: A requests B, B invites A, then A's
+  // redemption and A's revoke fire together. Either order is
+  // legitimate (redeem-first: friendship, request resolved;
+  // revoke-first: redemption 401, request declined), but the
+  // end state must never be a friendship beside a declined
+  // row, which the startup backfill + cleanup would turn
+  // into a deleted friendship. Phase 2 rechecks the
+  // invariant after the restart. SQLite serialises writers,
+  // so this pins the invariant, not the Postgres
+  // interleaving the pair locks close.
+  const n2pairs: Array<{ a: string; b: string; reqId: string }> = [];
+  await check('(N-2) revoke racing redemption never leaves friendship beside declined row', async () => {
+    for (let i = 0; i < 10; i++) {
+      const a = await createMuse(sessionA, csrfA, `probe-n2a${i}-${TAG}`);
+      const b = await createMuse(sessionB, csrfB, `probe-n2b${i}-${TAG}`);
+      const rq = await req('POST', '/api/friends/request', {
+        body: { to_muse_id: b.id },
+        headers: { Authorization: `Bearer ${a.key}` },
+      });
+      assert.equal(rq.status, 201, `round ${i} request: expected 201, got ${rq.status}: ${rq.text}`);
+      const reqId = json(rq).request_id as string;
+      const inv = await req('POST', '/api/invites', {
+        headers: { Authorization: `Bearer ${b.key}` },
+      });
+      assert.equal(inv.status, 201, `round ${i} invite: expected 201, got ${inv.status}`);
+      const [redeem, revoke] = await Promise.all([
+        req('POST', '/api/invites/accept', {
+          body: { token: json(inv).invite_token as string },
+          headers: { Authorization: `Bearer ${a.key}` },
+        }),
+        req('POST', '/api/muses/me/key/revoke', {
+          headers: { Authorization: `Bearer ${a.key}` },
+        }),
+      ]);
+      assert.ok(revoke.status === 200 || revoke.status === 401,
+        `round ${i} revoke: expected 200 or 401, got ${revoke.status}: ${revoke.text}`);
+      assert.ok(redeem.status === 201 || redeem.status === 401 || redeem.status === 409,
+        `round ${i} redeem: expected 201, 401 or 409, got ${redeem.status}: ${redeem.text}`);
+      const [x, y] = [a.id, b.id].sort() as [string, string];
+      const friendship = dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y);
+      const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+      assert.ok(!(friendship && st?.status === 'declined'),
+        `round ${i}: friendship beside declined row (status ${st?.status})`);
+      const pk = [a.id, b.id].sort().join(':');
+      assert.ok(!(friendship && dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)),
+        `round ${i}: friendship beside a block`);
+      n2pairs.push({ a: a.id, b: b.id, reqId });
+    }
+  });
+
+  // (N-4, cycle 10) Headerless registrations share one
+  // per-IP bucket: five fresh registrations with no
+  // X-Forwarded-For succeed, the sixth is 429. Next fills
+  // the absent header with the socket address, so the
+  // shared bucket here is 127.0.0.1; behind a
+  // non-appending proxy it would be the proxy's address,
+  // which is the lockout the deployment checklist forbids.
+  // This pins that requirement and the deliberate choice
+  // not to relax the limit for headerless clients.
+  await check('(N-4) headerless registrations share one bucket, sixth is 429', async () => {
+    for (let i = 0; i < 6; i++) {
+      const auth = await getCsrf();
+      const r = await fetch(`${BASE}/api/human/register`, {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          cookie: auth.cookie,
+          'x-csrf-token': auth.token,
+        },
+        body: JSON.stringify({
+          email: `probe-n4-${i}-${TAG}@example.com`,
+          password: PASSWORD,
+          invite_code: INVITE_CODE,
+        }),
+      });
+      await r.text();
+      if (i < 5) {
+        assert.equal(r.status, 201, `headerless register ${i + 1}: expected 201, got ${r.status}`);
+      } else {
+        assert.equal(r.status, 429, `headerless register 6: expected 429, got ${r.status}`);
+      }
+    }
+  });
+
   // (C4 finding 4) Legacy decline fixture for phase 2: decline via
   // the API, then delete the block row it wrote, simulating a
   // pre-cycle-2 decline that only left the declined request row.
@@ -1311,7 +1440,7 @@ async function phase1(): Promise<void> {
 
   fs.writeFileSync(
     STATE_FILE,
-    JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, r9a, r9b, plantedReqId, legacyInviteToken, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
+    JSON.stringify({ a1, b1, c1, n1, o1, f1a, f1b, f1c, f1d, r9a, r9b, plantedReqId, legacyInviteToken, n2pairs, emailA, emailB, sessionA, sessionB, csrfA, csrfB, tag: TAG }),
   );
   console.log(`phase 1 state saved to ${STATE_FILE}`);
 }
@@ -1331,6 +1460,7 @@ async function phase2(): Promise<void> {
     r9b: { id: string; key: string };
     plantedReqId: string;
     legacyInviteToken: string;
+    n2pairs: Array<{ a: string; b: string; reqId: string }>;
     emailA: string;
     sessionA: string;
     csrfA: string;
@@ -1436,6 +1566,25 @@ async function phase2(): Promise<void> {
     assert.equal(friends.status, 200, `expected 200, got ${friends.status}`);
     const ids = (json(friends).friends as Array<Record<string, unknown>>).map((f) => f.muse_id as string);
     assert.ok(ids.includes(state.r9a.id), 'r9a still a friend after restart');
+  });
+
+
+  // (N-2, cycle 10) The revoke-vs-redemption invariant
+  // survives the restart: no friendship beside a declined
+  // row or a block, so the startup backfill + cleanup had
+  // nothing of these pairs to delete.
+  await check('(N-2) revoke-race pairs survive restart with no friendship beside declined/block', async () => {
+    assert.equal(state.n2pairs.length, 10, 'ten N-2 rounds recorded');
+    for (const { a, b, reqId } of state.n2pairs) {
+      const [x, y] = [a, b].sort() as [string, string];
+      const friendship = dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y);
+      const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+      assert.ok(!(friendship && st?.status === 'declined'),
+        `pair ${a}/${b}: friendship beside declined row after restart`);
+      const pk = [a, b].sort().join(':');
+      assert.ok(!(friendship && dbGet('SELECT id FROM blocks WHERE pair_key = ?', pk)),
+        `pair ${a}/${b}: friendship beside a block after restart`);
+    }
   });
 
   // (g) After the restart the friendship must stay gone: the
