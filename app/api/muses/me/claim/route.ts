@@ -1,5 +1,6 @@
 import { dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
 import {
+  CLAIM_MUSE_SQL,
   authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
@@ -65,10 +66,12 @@ export async function POST(req: Request) {
     // UPDATE takes the muses row lock and serialises against
     // both. A refused claim answers 401 below, before the
     // already-owned 409.
-    result = await dbRun(
-      'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?',
-      [session.human.id, Date.now(), me.id, me.api_key_hash],
-    );
+    result = await dbRun(CLAIM_MUSE_SQL, [
+      session.human.id,
+      Date.now(),
+      me.id,
+      me.api_key_hash,
+    ]);
   } catch (e) {
     // L11: a busy database is retryable, not a 500.
     if (isSqliteBusy(e)) return err('Database is busy, retry shortly', 503);

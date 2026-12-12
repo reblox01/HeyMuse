@@ -1235,6 +1235,43 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      avoids it entirely. If the deployment sets
 //      deadlock_timeout below 500ms this reasoning inverts,
 //      so the staging Neon checks must read the real value.
+//      Cycle 14 (Claude cycle-13 C13-1): the one exception
+//      is waiting for the BACKFILL advisory lock. That wait
+//      holds no other lock, so queueing there cannot form a
+//      deadlock cycle with the holder, while bounding it at
+//      500ms made ordinary concurrent cold starts exit once
+//      one backfill pass ran longer than that (Claude seeded
+//      roughly 0.9s/start and saw 33 of 48 starts fail at 16
+//      concurrent). The backfill transaction therefore waits
+//      up to 15s for the advisory lock, then resets
+//      lock_timeout to 500ms before any row-locking backfill
+//      statement, preserving the NF-1 behaviour where it
+//      matters. The DDL transaction keeps 500ms for every
+//      wait, advisory lock included: a migrating start must
+//      still fail over rather than queue ACCESS EXCLUSIVE
+//      locks ahead of live traffic. Deadline interaction:
+//      the 15s wait plus this start's own backfill must fit
+//      inside HEYMUSE_STARTUP_TIMEOUT_MS (default 30s, see
+//      instrumentation.ts), and a timed-out wait or a
+//      post-queue 500ms abort re-queues through the bounded
+//      retry, crossing the deadline even when one
+//      queue-plus-pass fitted; Claude's slowest fixed start
+//      was about 14s at 16 concurrent, so the default
+//      stands, but a large database or many simultaneous
+//      starts can exceed it, in which case the process
+//      exits 1 before serving and the platform restart
+//      retries. Operators in that shape should raise the
+//      deadline well above the expected advisory queue plus
+//      one backfill pass; the deadline is a hung-database
+//      guard, not a backfill budget. The wait also runs
+//      inside one Neon HTTP transaction() request holding a
+//      pooled connection (re-audit M-1): any driver, proxy,
+//      or statement_timeout cap below 15s plus one pass
+//      would cut it off, possibly with an error the bounded
+//      retry does not engage on, so the staging Neon checks
+//      must read statement_timeout beside deadlock_timeout
+//      and run 16+ concurrent cold starts against a
+//      slow-backfill database.
 // Any change to lib/schema.sql or the startup DDL below MUST
 // bump SCHEMA_VERSION, or current databases skip the new DDL.
 // A marker newer than this code (a rollback) also skips DDL
@@ -1290,6 +1327,11 @@ END $$`;
 export const SCHEMA_ALREADY_CURRENT_MESSAGE =
   'heymuse_schema_already_current';
 export const STARTUP_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '500ms'";
+// Cycle 14 C13-1: only the backfill advisory-lock wait gets
+// the long timeout; buildPostgresStartupOps resets to
+// STARTUP_LOCK_TIMEOUT_SQL immediately after taking the lock.
+export const STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL =
+  "SET LOCAL lock_timeout = '15s'";
 
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
@@ -1343,8 +1385,13 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
   // Cycle 12 N-1: lock_timeout first, so even the advisory
   // lock wait is bounded; the marker write is last in the DDL
   // transaction, so a failed DDL pass never marks the
-  // database current.
+  // database current. Cycle 14 C13-1: the backfill advisory
+  // wait is the exception (long timeout, reset to 500ms
+  // after the lock, before any backfill statement).
   const lockTimeout: TxOp = { sql: STARTUP_LOCK_TIMEOUT_SQL };
+  const backfillAdvisoryLockTimeout: TxOp = {
+    sql: STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL,
+  };
   const ddlOps: TxOp[] = [
     lockTimeout,
     lock,
@@ -1358,8 +1405,9 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
     },
   ];
   const backfillOps: TxOp[] = [
-    lockTimeout,
+    backfillAdvisoryLockTimeout,
     lock,
+    lockTimeout,
     ...POSTGRES_STARTUP_BACKFILL_OPS,
   ];
   const legacyCandidatesIndex = backfillOps.length;

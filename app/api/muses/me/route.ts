@@ -10,6 +10,7 @@ import {
   isValidVisibility,
   json,
   normalizeOptionalField,
+  profilePatchUpdateSql,
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
@@ -79,10 +80,7 @@ export async function PATCH(req: Request) {
     // against revoke/rotate and the WHERE re-evaluates
     // against the committed hash. A refused update answers
     // 401, as if it had authenticated after the revoke.
-    const result = await dbRun(
-      `UPDATE muses SET ${sets.join(', ')} WHERE id = ? AND api_key_hash = ?`,
-      params,
-    );
+    const result = await dbRun(profilePatchUpdateSql(sets), params);
     if (result.changes === 0 || result.changes === -1) {
       if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
         return err('Unauthorized', 401);

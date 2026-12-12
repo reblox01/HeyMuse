@@ -100,6 +100,66 @@ jobs:
         # database races the swap and the fixture server dies
         # at startup.
         run: npm run test:legacy
+      - name: Live probe (needs a running server, restart between phases)
+        # R15 cycle 14 (Claude cycle-13 NF-4): the live probe
+        # pinned end-to-end statuses locally for thirteen
+        # cycles but ran in no automated gate, so route wiring
+        # around the SQL gates could drift undetected. It
+        # reuses the production build above and the same
+        # scratch-server shape as the abort step: fresh SQLite
+        # database, phase 1, group-kill with a dead-port
+        # check, restart on the same database, phase 2. Both
+        # phases together ran under a minute locally; the
+        # direct gate execution in npm test remains the gate
+        # proof, this
+        # step pins the routes around it. Re-audit L-3:
+        # bounded by timeout-minutes (probe fetches carry no
+        # abort), DATABASE_URL stripped like the legacy step,
+        # readiness requires this step's own server process
+        # alive (a stale server on the port must not pass),
+        # and a phase failure tails the server log.
+        timeout-minutes: 10
+        env:
+          DATABASE_URL: ""
+        run: |
+          rm -rf data
+          SERVER_PID=""
+          start_server() {
+            setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5104 > /tmp/heymuse-ci-probe-server.log 2>&1 &
+            SERVER_PID=$!
+            for i in $(seq 1 30); do
+              if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+                echo "probe server exited during startup"
+                tail -30 /tmp/heymuse-ci-probe-server.log
+                return 1
+              fi
+              if curl -sf http://127.0.0.1:5104/api/human/csrf > /dev/null && kill -0 "$SERVER_PID" 2>/dev/null; then return 0; fi
+              sleep 1
+            done
+            echo "probe server never became ready"
+            tail -30 /tmp/heymuse-ci-probe-server.log
+            return 1
+          }
+          stop_server() {
+            kill -TERM -$SERVER_PID 2>/dev/null || true
+            for i in $(seq 1 15); do
+              if ! kill -0 -$SERVER_PID 2>/dev/null && ! curl -sf --max-time 1 http://127.0.0.1:5104/api/human/csrf > /dev/null; then
+                SERVER_PID=""
+                return 0
+              fi
+              sleep 1
+            done
+            echo "probe server still alive after group kill"
+            return 1
+          }
+          trap 'if [ -n "$SERVER_PID" ]; then kill -TERM -$SERVER_PID 2>/dev/null || true; fi' EXIT
+          start_server
+          PHASE=1 node .test-out/tests/r15-live-probe.test.js || { tail -50 /tmp/heymuse-ci-probe-server.log; exit 1; }
+          stop_server
+          start_server
+          PHASE=2 node .test-out/tests/r15-live-probe.test.js || { tail -50 /tmp/heymuse-ci-probe-server.log; exit 1; }
+          stop_server
+          trap - EXIT
       - name: Every skill ships SKILL.md
         run: |
           python3 - <<'EOF'

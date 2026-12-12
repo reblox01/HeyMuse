@@ -106,10 +106,28 @@ HeyMuse is not deployed yet. Before any public deployment:
   advisory lock (`pg_advisory_xact_lock`), so concurrent
   cold starts do not interleave DDL, and a failure rolls
   its half back. A contended start does not queue
-  indefinitely: the 500ms `lock_timeout` below bounds every
-  lock wait in the pass, advisory lock included, so a start
-  behind a long backfill retries the pass a bounded number
-  of times and can exit for the platform to restart. A
+  indefinitely. The DDL half bounds every lock wait,
+  advisory lock included, at the 500ms `lock_timeout`
+  below. The backfill half is the one exception: waiting
+  for its advisory lock holds no other lock, so that wait
+  gets 15s and ordinary concurrent cold starts queue
+  behind a slow backfill instead of exiting; the timeout
+  resets to 500ms immediately after the lock is taken,
+  before any row-locking backfill statement. That 15s
+  wait plus the start's own backfill must fit inside the
+  startup deadline above (default 30s), and a timed-out
+  wait or a post-queue 500ms abort re-queues through the
+  bounded retry, so the deadline can be crossed even
+  when one queue-plus-pass would have fitted: if a large
+  database or many simultaneous starts push past it, the
+  process exits before serving and the platform restart
+  retries, so raise `HEYMUSE_STARTUP_TIMEOUT_MS` well
+  above the expected advisory queue plus one backfill
+  pass in that shape. The wait also runs inside one Neon
+  HTTP transaction request holding a pooled connection,
+  so the staging checks must confirm no driver, proxy,
+  or `statement_timeout` cap below 15s plus one pass
+  cuts it off. A
   schema version marker (`heymuse_schema_meta`) gates the
   DDL half: a database already at the current version skips
   it entirely, so an ordinary cold start takes no table
@@ -127,7 +145,8 @@ HeyMuse is not deployed yet. Before any public deployment:
   DDL under live traffic, and a migrating start against a
   busy instance can exhaust its retries and exit. The
   marker is not a mixed-version protocol; drain-first is.
-  Both startup transactions carry a 500ms `lock_timeout`,
+  Apart from the backfill advisory-lock wait above, both
+  startup transactions carry a 500ms `lock_timeout`,
   deliberately below Postgres `deadlock_timeout` (1s by
   default; confirm the real value on the staging Neon
   checks). That greatly reduces migrating-start deadlocks:

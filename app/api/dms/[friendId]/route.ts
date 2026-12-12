@@ -2,6 +2,7 @@ import { dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
 import {
   areFriends,
   authenticatedKeyStillCurrent,
+  buildDmSendOps,
   conversationKey,
   dbErrorResponse,
   err,
@@ -10,16 +11,11 @@ import {
   isPlainObject,
   isValidMuseId,
   json,
-  museLockOp,
   newId,
   sha256Hex,
 } from '@/lib/helpers';
 import {
-  DM_SEND_KEY_SQL,
-  DM_SEND_MESSAGE_BY_KEY_SQL,
-  DM_SEND_MESSAGE_SQL,
   RATE_LIMITS,
-  RATE_LIMIT_UPSERT_SQL,
   checkRateLimit,
   peekRateLimit,
   rateLimited,
@@ -228,12 +224,10 @@ export async function POST(req: Request, { params }: Ctx) {
   const bucketKey = `dm-send:${me.id}`;
   const limit = RATE_LIMITS.DM_SEND_PER_KEY.limit;
   const windowMs = RATE_LIMITS.DM_SEND_PER_KEY.windowMs;
-  // The upsert params, in RATE_LIMIT_UPSERT_SQL order: key,
-  // reset_at, now, now, reset_at.
-  const upsertParams = [bucketKey, now + windowMs, now, now, now + windowMs];
   try {
-    // One transaction (see DM_SEND_*_SQL in lib/rate-limit.ts):
-    // the sender's muse-row lock first (cycle 13 NF-2, so the
+    // One transaction (buildDmSendOps in lib/helpers.ts, over
+    // the DM_SEND_*_SQL statements in lib/rate-limit.ts): the
+    // sender's muse-row lock first (cycle 13 NF-2, so the
     // send serialises against revoke/rotate/unfriend, which
     // all lock that row), then the upsert, then the inserts
     // gated in SQL on the bucket, the authenticated key still
@@ -241,30 +235,24 @@ export async function POST(req: Request, { params }: Ctx) {
     // last op's `changes` says whether the message landed (1)
     // or a gate refused it (0). On Neon changes can be -1
     // (unknown), so verify with a follow-up read by id (the
-    // N-R4-04 pattern) instead of trusting it.
-    const [museA, museB] = [me.id, friendId].sort();
-    const gateParams = [me.id, me.api_key_hash, museA, museB];
-    const ops = idemKey
-      ? [
-          museLockOp(me.id),
-          { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
-          {
-            sql: DM_SEND_KEY_SQL,
-            params: [idemKey, me.id, id, convKey, bodyHash, createdAt, bucketKey, limit, ...gateParams],
-          },
-          {
-            sql: DM_SEND_MESSAGE_BY_KEY_SQL,
-            params: [id, convKey, me.id, trimmed, createdAt, idemKey, me.id, id, ...gateParams],
-          },
-        ]
-      : [
-          museLockOp(me.id),
-          { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
-          {
-            sql: DM_SEND_MESSAGE_SQL,
-            params: [id, convKey, me.id, trimmed, createdAt, bucketKey, limit, ...gateParams],
-          },
-        ];
+    // N-R4-04 pattern) instead of trusting it. Cycle 14 NF-4:
+    // the builder is exported so tests assert the lock op is
+    // first; removing it fails a test.
+    const ops = buildDmSendOps({
+      senderId: me.id,
+      apiKeyHash: me.api_key_hash,
+      friendId,
+      messageId: id,
+      conversationKey: convKey,
+      body: trimmed,
+      bodyHash,
+      createdAt,
+      bucketKey,
+      limit,
+      windowMs,
+      now,
+      idempotencyKey: idemKey,
+    });
     const results = await dbTransaction(ops);
     const landed = results[results.length - 1];
     let inserted = landed.changes === 1;

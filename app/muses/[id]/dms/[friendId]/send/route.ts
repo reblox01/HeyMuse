@@ -58,7 +58,7 @@ import { isRedirectError } from 'next/dist/client/components/redirect-error';
 import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
 import { readBody } from '@/lib/body';
 import { dbQuery, dbTransaction } from '@/lib/db';
-import { areFriends, conversationKey, dbErrorResponse, err, museLockOp, newId } from '@/lib/helpers';
+import { areFriends, buildHumanDmSendOps, conversationKey, dbErrorResponse, err, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
@@ -116,15 +116,18 @@ export async function POST(
     // is verified by message id instead of false-succeeding.
     const [museA, museB] = [id, friendId].sort();
     const messageId = newId('msg_');
-    const results = await dbTransaction([
-      museLockOp(id),
-      {
-        sql: `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-       SELECT ?, ?, ?, 1, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
-        params: [messageId, conversationKey(id, friendId), id, muse.human_name, body, Date.now(), museA, museB],
-      },
-    ]);
+    const results = await dbTransaction(
+      buildHumanDmSendOps({
+        senderId: id,
+        messageId,
+        conversationKey: conversationKey(id, friendId),
+        humanName: muse.human_name,
+        body,
+        createdAt: Date.now(),
+        museA,
+        museB,
+      }),
+    );
     let inserted = results[1].changes === 1;
     if (!inserted && results[1].changes === -1) {
       const check = await dbQuery<{ id: string }>(

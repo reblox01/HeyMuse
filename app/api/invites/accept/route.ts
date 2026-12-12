@@ -40,6 +40,7 @@ import {
   INVITE_FRIENDSHIP_INSERT_SQL,
   INVITE_REQUEST_RESOLVE_SQL,
   areFriends,
+  buildInviteClaimOp,
   authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
@@ -106,7 +107,9 @@ export async function POST(req: Request) {
   // pre-check above, so expiry cannot race the redemption) and,
   // R15 cycle 2, only when no block exists for the pair, so a block
   // written after the isBlocked pre-check stops the claim without
-  // consuming the token. The INSERT only fires when THIS
+  // consuming the token. Cycle 14 C13-3 adds the same protection
+  // for a friendship created after the areFriends pre-check. The
+  // INSERT only fires when THIS
   // transaction claimed the token: the EXISTS predicate checks
   // used_by_muse_id = caller, so a concurrent loser whose UPDATE
   // matched 0 rows inserts nothing. changes === 0 means the claim
@@ -134,25 +137,29 @@ export async function POST(req: Request) {
       // rotate/revoke waiting to delete this invitation.
       // Results shift by the four lock ops.
       ...pairMuseLockOps(me.id, invite.from_muse_id),
-      {
-        // R15 cycle 12 (Claude cycle-11 N-2): gated on the
-        // authenticated key still being current. Auth runs
-        // before the body read, so a stalled redemption could
-        // complete after the acceptor's revoke/rotate returned
-        // 200 and leave a friendship beside the declined
-        // request the revoke wrote, which the next cold start
-        // then deleted. A refused claim does not consume the
-        // token; the friendship INSERT and request resolution
-        // below only fire on this claim.
-        sql: `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
-              WHERE id = ? AND used_at IS NULL AND expires_at > ?
-              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
-              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
-        params: [
-          now, me.id, invite.id, now,
-          pairKey(me.id, invite.from_muse_id), me.id, me.api_key_hash,
-        ],
-      },
+      // R15 cycle 12 (Claude cycle-11 N-2): gated on the
+      // authenticated key still being current. Auth runs
+      // before the body read, so a stalled redemption could
+      // complete after the acceptor's revoke/rotate returned
+      // 200 and leave a friendship beside the declined
+      // request the revoke wrote, which the next cold start
+      // then deleted. A refused claim does not consume the
+      // token; the friendship INSERT and request resolution
+      // below only fire on this claim.
+      // Cycle 14 C13-3: also gated on no friendship already
+      // existing, so a request accepted while this
+      // redemption was parked answers 409 below with the
+      // token still valid for a different Muse, instead of
+      // consuming it (see INVITE_CLAIM_SQL in lib/helpers.ts).
+      buildInviteClaimOp({
+        now,
+        acceptorId: me.id,
+        invitationId: invite.id,
+        pairKey: pairKey(me.id, invite.from_muse_id),
+        apiKeyHash: me.api_key_hash,
+        museA,
+        museB,
+      }),
       {
         // Cycle-12 re-audit L-2: also gated on no friendship
         // existing, so a concurrent redemption by the same
@@ -228,6 +235,12 @@ export async function POST(req: Request) {
     // not 410: the token is still valid, just not for this pair.
     if (await isBlocked(me.id, invite.from_muse_id)) {
       return err('Cannot become friends with this Muse', 409);
+    }
+    // Cycle 14 C13-3: a claim refused by the friendship gate
+    // (request accepted after the pre-check) answers the
+    // already-friends 409, token unconsumed.
+    if (await areFriends(me.id, invite.from_muse_id)) {
+      return err('Already friends with this Muse', 409);
     }
     return err('Invitation already used or expired', 410);
   }

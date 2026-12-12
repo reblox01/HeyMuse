@@ -47,6 +47,13 @@
 // stays 403. NF-4: the stalled shape pins end-to-end status
 // only; the SQL gates are executed directly in
 // tests/to-postgres.test.ts.
+// Cycle 14 addition (Claude cycle-13 C13-3): an invite
+// redemption stalled while a friend request is accepted
+// answers 409 already-friends and leaves the token unused,
+// so a third Muse can still redeem it. Same NF-4 honesty:
+// status pinning here, claim gate executed directly in
+// tests/to-postgres.test.ts. The live probe also runs in CI
+// from cycle 14 (NF-4), reusing the production build.
 // Cycle 10 additions (Claude cycle-9 N-1/N-2/N-4): accept
 // beside a planted block refuses and leaves the request
 // pending; revoke racing invite redemption never leaves a
@@ -89,6 +96,7 @@
 // line and a summary, and exits non-zero if any case fails.
 
 import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import http from 'node:http';
@@ -1813,6 +1821,118 @@ async function phase1(): Promise<void> {
       body: { body: 'c13-after-block' }, headers: bearer(acceptor.key),
     });
     assert.equal(dm.status, 403, `DM after block: expected 403, got ${dm.status}: ${dm.text}`);
+  });
+
+  // (C13-3, cycle 14) Invite redemption stalled while a
+  // friend request for the same pair is accepted: the
+  // redemption answers 409 already-friends and must NOT
+  // consume the token, so a third Muse can still redeem it.
+  await check('(C14 C13-3) invite redeemed after request accept is 409, token stays valid', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const inviter = await createMuse(sessionA, csrfA, `probe-c14inv-${TAG}`);
+    const acceptor = await createMuse(sessionB, csrfB, `probe-c14acc-${TAG}`);
+    const third = await createMuse(sessionB, csrfB, `probe-c14third-${TAG}`);
+    const inv = await req('POST', '/api/invites', { headers: bearer(inviter.key) });
+    assert.equal(inv.status, 201, `c14 invite: ${inv.status}: ${inv.text}`);
+    const token = json(inv).invite_token as string;
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: inviter.id }, headers: bearer(acceptor.key),
+    });
+    assert.equal(rq.status, 201, `c14 request: ${rq.status}: ${rq.text}`);
+    const requestId = json(rq).request_id as string;
+    // Stall the redemption body; accept the request during
+    // the stall, so the friendship exists before the
+    // redemption handler runs.
+    const body = JSON.stringify({ token });
+    const half = Math.floor(body.length / 2);
+    const url = new URL(BASE);
+    const redeemStatus = await new Promise<number>((resolve, reject) => {
+      const request = http.request(
+        {
+          host: url.hostname,
+          port: Number(url.port),
+          path: '/api/invites/accept',
+          method: 'POST',
+          headers: {
+            'content-type': 'application/json',
+            'content-length': Buffer.byteLength(body),
+            'x-forwarded-for': nextIp(),
+            Authorization: `Bearer ${acceptor.key}`,
+          },
+        },
+        (res) => {
+          res.resume();
+          res.on('end', () => resolve(res.statusCode ?? 0));
+        },
+      );
+      request.on('error', reject);
+      request.write(body.slice(0, half));
+      setTimeout(() => {
+        req('POST', `/api/friends/requests/${requestId}/accept`, {
+          headers: bearer(inviter.key),
+        })
+          .then((acc) => {
+            assert.equal(acc.status, 200, `c14 request accept during stall: ${acc.status}: ${acc.text}`);
+            request.end(body.slice(half));
+          })
+          .catch(reject);
+      }, 500);
+    });
+    assert.equal(redeemStatus, 409,
+      `c14 stalled redeem after accept: expected 409, got ${redeemStatus}`);
+    const inviteRow = dbGet<{ used_at: number | null }>(
+      'SELECT used_at FROM friend_invitations WHERE from_muse_id = ?',
+      inviter.id,
+    );
+    assert.equal(inviteRow?.used_at, null, 'c14 token not consumed by refused redemption');
+    const thirdRedeem = await req('POST', '/api/invites/accept', {
+      body: { token }, headers: bearer(third.key),
+    });
+    assert.equal(thirdRedeem.status, 201,
+      `c14 third redeem: expected 201, got ${thirdRedeem.status}: ${thirdRedeem.text}`);
+  });
+
+  // (NF-4, cycle 14 re-audit L-2) Legacy claim end to end:
+  // a planted unowned Muse is claimed by its key holder's
+  // human session, and a second claim by another human is
+  // 409 already-owned. The stale-key gate itself is executed
+  // directly in tests/to-postgres.test.ts.
+  await check('(C14 NF-4) legacy claim lands once, second claim is 409', async () => {
+    const legacyId = `muse_${crypto.randomBytes(8).toString('hex')}`;
+    const legacyKey = `hm_${crypto.randomBytes(16).toString('hex')}`;
+    const now = Date.now();
+    db.prepare(
+      `INSERT INTO muses (id, name, visibility, api_key_hash, owner_id, created_at, updated_at, expires_at)
+       VALUES (?, ?, 'public', ?, NULL, ?, ?, NULL)`,
+    ).run(
+      legacyId,
+      `probe-legacy-${TAG}`,
+      crypto.createHash('sha256').update(legacyKey).digest('hex'),
+      now,
+      now,
+    );
+    const claim = await req('POST', '/api/muses/me/claim', {
+      headers: {
+        Authorization: `Bearer ${legacyKey}`,
+        cookie: sessionA,
+        'x-csrf-token': csrfA,
+      },
+    });
+    assert.equal(claim.status, 200, `legacy claim: ${claim.status}: ${claim.text}`);
+    const owner = dbGet<{ owner_id: string | null }>(
+      'SELECT owner_id FROM muses WHERE id = ?',
+      legacyId,
+    );
+    assert.ok(owner?.owner_id, 'legacy muse now owned');
+    const second = await req('POST', '/api/muses/me/claim', {
+      headers: {
+        Authorization: `Bearer ${legacyKey}`,
+        cookie: sessionB,
+        'x-csrf-token': csrfB,
+      },
+    });
+    assert.equal(second.status, 409,
+      `second claim: expected 409, got ${second.status}: ${second.text}`);
   });
 
   // (N-4, cycle 10) Headerless registrations share one

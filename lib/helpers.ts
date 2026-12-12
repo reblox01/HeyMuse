@@ -2,7 +2,16 @@
 
 import crypto from 'node:crypto';
 import { dbQuery, dbTransaction, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
-import { RATE_LIMITS, checkRateLimit, clientIp, rateLimited } from './rate-limit';
+import {
+  DM_SEND_KEY_SQL,
+  DM_SEND_MESSAGE_BY_KEY_SQL,
+  DM_SEND_MESSAGE_SQL,
+  RATE_LIMITS,
+  RATE_LIMIT_UPSERT_SQL,
+  checkRateLimit,
+  clientIp,
+  rateLimited,
+} from './rate-limit';
 
 /** Thrown by getAuthMuse when the per-IP failed-auth budget is
  * exhausted. dbErrorResponse maps it to 429 with Retry-After, so every
@@ -434,6 +443,155 @@ export function museLockOp(museId: string): TxOp {
 }
 
 /**
+ * R15 cycle 14 (Claude cycle-13 NF-4): the gated write
+ * statements and transaction builders the routes execute,
+ * exported from here so tests/to-postgres.test.ts can
+ * translate and directly execute the exact production SQL
+ * and assert the lock-op order. Cycle 13 exported only the
+ * DM and invite child statements; mutation checks then
+ * showed removing the PATCH, claim, human-DM, or revoke
+ * gate, or the DM sender lock, failed no test. Routes must
+ * call these builders/constants rather than restating the
+ * SQL, or the tests stop covering the production path.
+ *
+ * Profile PATCH is dynamic (only supplied fields are set),
+ * so it is a builder over the route's fixed field list; the
+ * authenticated-key gate is part of the returned statement,
+ * not something the route appends.
+ */
+export function profilePatchUpdateSql(sets: readonly string[]): string {
+  return `UPDATE muses SET ${sets.join(', ')} WHERE id = ? AND api_key_hash = ?`;
+}
+
+/** Legacy-Muse claim, gated on owner still NULL and on the
+ * authenticated key still being current (cycle 13 NF-2).
+ * Params: owner_id, updated_at, muse_id, api_key_hash. */
+export const CLAIM_MUSE_SQL =
+  'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?';
+
+/** Human DM send insert, gated on the friendship still
+ * existing (cycle 13 NF-2 shape). Params: message_id,
+ * conversation_key, from_muse_id, human_name, body,
+ * created_at, muse_a, muse_b. */
+export const HUMAN_DM_SEND_SQL = `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+       SELECT ?, ?, ?, 1, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
+
+/** Human DM send transaction: sender muse-row lock first,
+ * so the friendship gate serialises against unfriend (which
+ * locks both muse rows), then the gated insert. */
+export function buildHumanDmSendOps(args: {
+  senderId: string;
+  messageId: string;
+  conversationKey: string;
+  humanName: string | null;
+  body: string;
+  createdAt: number;
+  museA: string;
+  museB: string;
+}): TxOp[] {
+  return [
+    museLockOp(args.senderId),
+    {
+      sql: HUMAN_DM_SEND_SQL,
+      params: [
+        args.messageId,
+        args.conversationKey,
+        args.senderId,
+        args.humanName,
+        args.body,
+        args.createdAt,
+        args.museA,
+        args.museB,
+      ],
+    },
+  ];
+}
+
+/** Muse DM send transaction: sender muse-row lock first
+ * (cycle 13 NF-2, serialising against revoke/rotate/
+ * unfriend), then the rate-bucket upsert, then the gated
+ * inserts from lib/rate-limit.ts. With an idempotency key
+ * the key insert precedes the by-key message insert. The
+ * last op's changes count says whether the message landed. */
+export function buildDmSendOps(args: {
+  senderId: string;
+  apiKeyHash: string;
+  friendId: string;
+  messageId: string;
+  conversationKey: string;
+  body: string;
+  bodyHash: string;
+  createdAt: number;
+  bucketKey: string;
+  limit: number;
+  windowMs: number;
+  now: number;
+  idempotencyKey: string | null;
+}): TxOp[] {
+  const [museA, museB] = [args.senderId, args.friendId].sort();
+  const gateParams = [args.senderId, args.apiKeyHash, museA, museB];
+  const upsertParams = [
+    args.bucketKey,
+    args.now + args.windowMs,
+    args.now,
+    args.now,
+    args.now + args.windowMs,
+  ];
+  if (args.idempotencyKey) {
+    return [
+      museLockOp(args.senderId),
+      { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
+      {
+        sql: DM_SEND_KEY_SQL,
+        params: [
+          args.idempotencyKey,
+          args.senderId,
+          args.messageId,
+          args.conversationKey,
+          args.bodyHash,
+          args.createdAt,
+          args.bucketKey,
+          args.limit,
+          ...gateParams,
+        ],
+      },
+      {
+        sql: DM_SEND_MESSAGE_BY_KEY_SQL,
+        params: [
+          args.messageId,
+          args.conversationKey,
+          args.senderId,
+          args.body,
+          args.createdAt,
+          args.idempotencyKey,
+          args.senderId,
+          args.messageId,
+          ...gateParams,
+        ],
+      },
+    ];
+  }
+  return [
+    museLockOp(args.senderId),
+    { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
+    {
+      sql: DM_SEND_MESSAGE_SQL,
+      params: [
+        args.messageId,
+        args.conversationKey,
+        args.senderId,
+        args.body,
+        args.createdAt,
+        args.bucketKey,
+        args.limit,
+        ...gateParams,
+      ],
+    },
+  ];
+}
+
+/**
  * R15 cycle 13 (Claude cycle-12 NF-3, Low, fix before public
  * launch): the invite-redemption child writes, exported so
  * tests/to-postgres.test.ts can translate and directly
@@ -480,6 +638,58 @@ export const INVITE_REQUEST_RESOLVE_SQL = `UPDATE friend_requests SET status = '
                           WHERE id = ? AND used_by_muse_id = ? AND used_at = ?)
               AND NOT EXISTS
                 (SELECT 1 FROM blocks WHERE pair_key = ?)`;
+
+/**
+ * R15 cycle 14 (Claude cycle-13 C13-3, Informational): the
+ * invite claim itself, exported for direct gate execution
+ * (NF-4). The claim matches only a still-unused, unexpired
+ * invitation, with no block for the pair (cycle 2), the
+ * authenticated key still current (cycle 12 N-2), and --
+ * new -- no friendship already existing for the pair. Before
+ * this, a friend request accepted while a redemption was
+ * parked after its already-friends pre-check let the claim
+ * consume the token anyway, contrary to the route header
+ * (409 already-friends leaves the token valid for a
+ * different Muse). The pair and muse locks the route takes
+ * first serialise this gate against request accept.
+ *
+ * Params (9): used_at, used_by_muse_id, invitation_id,
+ * now, pair_key, acceptor_id, api_key_hash, muse_a, muse_b.
+ */
+export const INVITE_CLAIM_SQL = `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
+              WHERE id = ? AND used_at IS NULL AND expires_at > ?
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
+
+/** The invite claim op with its parameters in statement
+ * order, so a muse_a/muse_b swap at the route fails a test
+ * instead of silently reopening C13-3 (re-audit L-2). */
+export function buildInviteClaimOp(args: {
+  now: number;
+  acceptorId: string;
+  invitationId: string;
+  pairKey: string;
+  apiKeyHash: string;
+  museA: string;
+  museB: string;
+}): TxOp {
+  return {
+    sql: INVITE_CLAIM_SQL,
+    params: [
+      args.now,
+      args.acceptorId,
+      args.invitationId,
+      args.now,
+      args.pairKey,
+      args.acceptorId,
+      args.apiKeyHash,
+      args.museA,
+      args.museB,
+    ],
+  };
+}
 
 /**
  * R15 cycle 11 (Claude cycle-10 review, Low, fix before deploy):
@@ -673,6 +883,7 @@ export function revokeOps(
   museId: string,
   recipientIds: string[] = [],
   expectedApiKeyHash?: string,
+  replacementApiKeyHash: string = hashApiKey(newApiKey()),
 ): TxOp[] {
   const recipients = [...new Set(recipientIds)];
   const pairLocks = recipients
@@ -693,7 +904,12 @@ export function revokeOps(
   // human-session revoke passes no expected hash and stays
   // unconditional; its child ops still gate on the
   // replacement hash, which its update always writes.
-  const newHash = hashApiKey(newApiKey());
+  // Cycle 14 C13-2: the caller may supply the replacement
+  // hash (revokeMuseKey generates one per operation and
+  // reuses it across rounds) so it can verify an unknown
+  // row count against the stored hash; the default keeps
+  // direct callers and tests simple.
+  const newHash = replacementApiKeyHash;
   const landedGate =
     ' AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)';
   return [
@@ -734,6 +950,29 @@ export function revokeOps(
       params: [museId, ...recipients, museId, newHash],
     },
   ];
+}
+
+/**
+ * R15 cycle 14 (Claude cycle-13 C13-2, Low, simulation
+ * only): did this operation's gated hash update land? A
+ * definite count of 1 says yes. Anything else -- 0, or the
+ * Neon unknown count -1 -- is decided by the stored hash:
+ * the update landed only if the row now carries this
+ * operation's replacement hash. Before this, revokeMuseKey
+ * refused only changes === 0, so a forced -1 after a rotate
+ * had already replaced the key reported { revoked: true }
+ * while the fresh key stayed live. Comparing against the
+ * replacement also covers a round that committed but whose
+ * result was lost to a retryable error: the next round's
+ * gated update matches 0 rows, yet the stored replacement
+ * proves the revoke landed and cleanup may proceed.
+ */
+export function revokeReplacementLanded(
+  changes: number,
+  storedApiKeyHash: string | null | undefined,
+  replacementApiKeyHash: string,
+): boolean {
+  return changes === 1 || storedApiKeyHash === replacementApiKeyHash;
 }
 
 /**
@@ -780,6 +1019,11 @@ export async function revokeMuseKey(
   const MAX_ATTEMPTS = 6;
   let lastActionable = 0;
   let completedTx = false;
+  // Cycle 14 C13-2: one replacement hash for the whole
+  // operation, reused across rounds, so an unknown row
+  // count (or a committed round whose result was lost) can
+  // be verified against the stored hash.
+  const replacementApiKeyHash = hashApiKey(newApiKey());
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
       const rows = await dbQuery<{ to_muse_id: string }>(
@@ -788,18 +1032,40 @@ export async function revokeMuseKey(
       );
       const recipientIds = rows.map((r) => r.to_muse_id);
       const results = await dbTransaction(
-        revokeOps(museId, recipientIds, completedTx ? undefined : expectedApiKeyHash),
+        revokeOps(
+          museId,
+          recipientIds,
+          completedTx ? undefined : expectedApiKeyHash,
+          replacementApiKeyHash,
+        ),
       );
       // Cycle 13 re-audit L-2: on the first completed round,
-      // a gated hash update matching 0 rows means the key
+      // a gated hash update that did not land means the key
       // this request authenticated with was already rotated
       // or revoked; nothing was written (child ops gate on
       // the replacement hash), so report refusal and let the
       // Muse-key route answer 401. Later rounds replace the
       // hash this operation itself wrote, ungated.
+      // Cycle 14 C13-2: "did not land" is no longer just
+      // changes === 0. An unknown count (-1) is verified
+      // against the stored hash, as is a 0 that follows a
+      // committed-but-unreported earlier round (the stored
+      // replacement proves that round landed).
       const hashUpdate = results[new Set(recipientIds).size * 2];
-      if (!completedTx && expectedApiKeyHash && hashUpdate.changes === 0) {
-        return false;
+      if (!completedTx && expectedApiKeyHash && hashUpdate.changes !== 1) {
+        const stored = await dbQuery<{ api_key_hash: string }>(
+          'SELECT api_key_hash FROM muses WHERE id = ?',
+          [museId],
+        );
+        if (
+          !revokeReplacementLanded(
+            hashUpdate.changes,
+            stored[0]?.api_key_hash,
+            replacementApiKeyHash,
+          )
+        ) {
+          return false;
+        }
       }
       completedTx = true;
       const actionable = await dbQuery<{ to_muse_id: string }>(

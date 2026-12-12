@@ -24,7 +24,7 @@
 
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -35,11 +35,20 @@ import {
   RATE_LIMIT_UPSERT_SQL,
 } from '../lib/rate-limit.js';
 import {
+  CLAIM_MUSE_SQL,
+  HUMAN_DM_SEND_SQL,
+  INVITE_CLAIM_SQL,
   INVITE_FRIENDSHIP_INSERT_SQL,
   INVITE_REQUEST_RESOLVE_SQL,
   MUSE_LOCK_SQL,
   PAIR_LOCK_INSERT_SQL,
   PAIR_LOCK_TAKE_SQL,
+  buildDmSendOps,
+  buildHumanDmSendOps,
+  buildInviteClaimOp,
+  profilePatchUpdateSql,
+  revokeOps,
+  revokeReplacementLanded,
 } from '../lib/helpers.js';
 
 const cases: Array<[name: string, input: string, expected: string]> = [
@@ -1330,6 +1339,11 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
     STARTUP_LOCK_TIMEOUT_SQL,
   ],
   [
+    'startup backfill advisory lock timeout has no placeholders',
+    STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL,
+    STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL,
+  ],
+  [
     'accept stale-key gate translates in order',
     `UPDATE friend_requests SET status = 'accepted'
               WHERE id = ? AND status = 'pending'
@@ -1353,16 +1367,17 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
                             WHERE muse_a = $2 AND muse_b = $3)
             AND EXISTS (SELECT 1 FROM muses WHERE id = $4 AND api_key_hash = $5)`,
   ],
+  // Cycle 14 NF-4/C13-3: the exact exported claim statement,
+  // including the existing-friendship gate.
   [
-    'invite claim stale-key gate translates in order',
-    `UPDATE friend_invitations SET used_at = ?, used_by_muse_id = ?
-              WHERE id = ? AND used_at IS NULL AND expires_at > ?
-              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
-              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+    'invite claim gates translate in order',
+    INVITE_CLAIM_SQL,
     `UPDATE friend_invitations SET used_at = $1, used_by_muse_id = $2
               WHERE id = $3 AND used_at IS NULL AND expires_at > $4
               AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $5)
-              AND EXISTS (SELECT 1 FROM muses WHERE id = $6 AND api_key_hash = $7)`,
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $6 AND api_key_hash = $7)
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = $8 AND muse_b = $9)`,
   ],
   [
     'unfriend delete stale-key gate translates in order',
@@ -1392,23 +1407,22 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
               AND NOT EXISTS
                 (SELECT 1 FROM blocks WHERE pair_key = $5)`,
   ],
-  // Cycle 13 NF-2: PATCH and claim gate shapes (same SQL text
-  // as the routes).
+  // Cycle 13 NF-2, cycle 14 NF-4: the exact exported PATCH
+  // builder output, claim statement, and human-DM statement
+  // the routes execute (not copies restated here).
   [
     'profile patch stale-key gate translates in order',
-    'UPDATE muses SET bio = ?, updated_at = ? WHERE id = ? AND api_key_hash = ?',
+    profilePatchUpdateSql(['bio = ?', 'updated_at = ?']),
     'UPDATE muses SET bio = $1, updated_at = $2 WHERE id = $3 AND api_key_hash = $4',
   ],
   [
     'claim stale-key gate translates in order',
-    'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?',
+    CLAIM_MUSE_SQL,
     'UPDATE muses SET owner_id = $1, updated_at = $2 WHERE id = $3 AND owner_id IS NULL AND api_key_hash = $4',
   ],
   [
     'human dm friendship gate translates in order',
-    `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-       SELECT ?, ?, ?, 1, ?, ?, ?
-       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+    HUMAN_DM_SEND_SQL,
     `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
        SELECT $1, $2, $3, 1, $4, $5, $6
        WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = $7 AND muse_b = $8)`,
@@ -1432,10 +1446,14 @@ for (const [name, input, expected] of cases) {
     console.log(`  ${(e as Error).message.split('\n')[0]}`);
   }
 }
-// R15 cycle 11, updated cycle 12 (Claude cycle-11 N-1): shape
-// of the Postgres startup pass. Two advisory-locked
-// transactions (DDL, then backfills; re-audit M1/M2):
-// lock_timeout is first in both, then the advisory lock,
+// R15 cycle 11, updated cycle 12 (Claude cycle-11 N-1) and
+// cycle 14 (Claude cycle-13 C13-1): shape of the Postgres
+// startup pass. Two advisory-locked transactions (DDL, then
+// backfills; re-audit M1/M2): the DDL transaction sets the
+// 500ms lock_timeout first, then takes the advisory lock;
+// the backfill transaction sets the long advisory-wait
+// timeout first, takes the lock, then resets to 500ms before
+// any backfill statement,
 // schema statements follow in the DDL transaction, the schema
 // version marker write is last in the DDL transaction (a
 // failed DDL pass never marks the database current), every
@@ -1455,10 +1473,13 @@ for (const [name, input, expected] of cases) {
       built.ddlOps[0].sql === STARTUP_LOCK_TIMEOUT_SQL &&
       built.ddlOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
       JSON.stringify(built.ddlOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
-    ['startup backfill: lock timeout first, then advisory lock with the fixed key',
-      built.backfillOps[0].sql === STARTUP_LOCK_TIMEOUT_SQL &&
+    ['startup backfill: long advisory wait, advisory lock, then 500ms reset',
+      built.backfillOps[0].sql === STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL &&
       built.backfillOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
-      JSON.stringify(built.backfillOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
+      JSON.stringify(built.backfillOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY]) &&
+      built.backfillOps[2].sql === STARTUP_LOCK_TIMEOUT_SQL],
+    ['startup backfill: no backfill statement before the 500ms reset',
+      built.backfillOps.slice(3).every((op) => op.sql !== STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL)],
     ['startup ddl: version guard after the lock, before schema statements',
       built.ddlOps[2].sql === SCHEMA_VERSION_GUARD_SQL &&
       built.ddlOps[3].sql === schema[0] && built.ddlOps[4].sql === schema[1]],
@@ -1491,6 +1512,16 @@ for (const [name, input, expected] of cases) {
         const m = STARTUP_LOCK_TIMEOUT_SQL.match(/'(\d+)ms'/);
         return m !== null && Number(m[1]) > 0 && Number(m[1]) < 1000;
       })()],
+    // Cycle 14 C13-1: the backfill advisory wait is long
+    // enough to queue behind a slow backfill (Claude's
+    // candidate fix was 15s) but still bounded, and it must
+    // fit inside the 30s default startup deadline with room
+    // for one backfill pass.
+    ['startup backfill advisory wait is bounded and inside the deadline',
+      (() => {
+        const m = STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL.match(/'(\d+)s'/);
+        return m !== null && Number(m[1]) >= 5 && Number(m[1]) < 30;
+      })()],
   ];
   for (const [name, ok] of checks) {
     if (ok) { passed++; console.log(`PASS ${name}`); }
@@ -1499,32 +1530,40 @@ for (const [name, input, expected] of cases) {
   gateChecksTotal = checks.length;
 }
 
-// R15 cycle 13 (Claude cycle-12 NF-4): direct gate execution.
-// A stalled-body live probe cannot prove the cycle-12/13 SQL
+// R15 cycle 13 (Claude cycle-12 NF-4), completed cycle 14
+// (Claude cycle-13 NF-4): direct gate execution. A
+// stalled-body live probe cannot prove the cycle-12/13 SQL
 // gates, because the proxy matcher delays auth until the body
 // arrives, so even ungated code answers 401 there. These
-// checks execute the exact exported statements against an
-// in-memory SQLite schema in the post-auth states Claude
-// reproduced: stale key hash, friendship deleted beside a
-// block, duplicate invite claim. Each gate must write 0 rows;
-// the legitimate state must write 1.
+// checks execute the exact exported statements and builders
+// against an in-memory SQLite schema in the post-auth states
+// Claude reproduced: stale key hash, friendship deleted
+// beside a block, duplicate invite claim, friendship created
+// during redemption. Each gate must write 0 rows; the
+// legitimate state must write 1; removing any gate, or the
+// DM sender lock, must fail a check here.
 let gateExecTotal = 0;
 {
   const db = new DatabaseSync(':memory:');
   db.exec(`
-    CREATE TABLE muses (id TEXT PRIMARY KEY, api_key_hash TEXT);
+    CREATE TABLE muses (id TEXT PRIMARY KEY, api_key_hash TEXT, bio TEXT, owner_id TEXT, expires_at INTEGER, updated_at INTEGER);
     CREATE TABLE friendships (id TEXT PRIMARY KEY, muse_a TEXT, muse_b TEXT, created_at INTEGER);
     CREATE TABLE blocks (id TEXT PRIMARY KEY, pair_key TEXT);
-    CREATE TABLE friend_invitations (id TEXT PRIMARY KEY, used_by_muse_id TEXT, used_at INTEGER);
-    CREATE TABLE friend_requests (id TEXT PRIMARY KEY, pair_key TEXT, status TEXT);
+    CREATE TABLE friend_invitations (id TEXT PRIMARY KEY, from_muse_id TEXT, expires_at INTEGER, used_by_muse_id TEXT, used_at INTEGER);
+    CREATE TABLE friend_requests (id TEXT PRIMARY KEY, pair_key TEXT, status TEXT, from_muse_id TEXT, to_muse_id TEXT);
+    CREATE TABLE pair_locks (pair_key TEXT PRIMARY KEY, created_at INTEGER);
     CREATE TABLE rate_limit_buckets (bucket_key TEXT PRIMARY KEY, count INTEGER);
     CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_key TEXT, from_muse_id TEXT, from_human INTEGER, human_name TEXT, body TEXT, created_at INTEGER);
     CREATE TABLE idempotency_keys (key TEXT, muse_id TEXT, message_id TEXT, conversation_key TEXT, body_hash TEXT, created_at INTEGER);
-    INSERT INTO muses VALUES ('muse_a', 'hash-new'), ('muse_b', 'hash-b');
+    INSERT INTO muses (id, api_key_hash) VALUES ('muse_a', 'hash-new'), ('muse_b', 'hash-b');
     INSERT INTO rate_limit_buckets VALUES ('dm-send:muse_a', 1);
   `);
-  const run = (sql: string, ...params: Array<string | number>): number =>
+  const run = (sql: string, ...params: Array<string | number | null>): number =>
     Number(db.prepare(sql).run(...params).changes);
+  const runOp = (op: { sql: string; params?: unknown[] }): number =>
+    run(op.sql, ...((op.params ?? []) as Array<string | number | null>));
+  const scalar = (sql: string, ...params: Array<string | number>): unknown =>
+    (db.prepare(sql).get(...params) as Record<string, unknown> | undefined)?.v;
   const gateChecks: Array<[string, boolean]> = [];
   // NF-2 DM send: stale hash (post-revoke/rotate) writes
   // nothing even with budget and friendship present.
@@ -1554,8 +1593,9 @@ let gateExecTotal = 0;
   db.exec(`
     DELETE FROM friendships;
     INSERT INTO blocks VALUES ('blk1', 'muse_a:muse_b');
-    INSERT INTO friend_invitations VALUES ('inv1', 'muse_b', 100);
-    INSERT INTO friend_requests VALUES ('fr1', 'muse_a:muse_b', 'pending');
+    INSERT INTO friend_invitations (id, from_muse_id, expires_at, used_by_muse_id, used_at)
+      VALUES ('inv1', 'muse_a', 1000, 'muse_b', 100);
+    INSERT INTO friend_requests (id, pair_key, status) VALUES ('fr1', 'muse_a:muse_b', 'pending');
   `);
   gateChecks.push(['gate invite insert: duplicate claim beside block writes 0 rows',
     run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_dup', 'muse_a', 'muse_b', 200, 'inv1', 'muse_b', 200, 'muse_a:muse_b', 'muse_a', 'muse_b') === 0]);
@@ -1580,6 +1620,179 @@ let gateExecTotal = 0;
     run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_ok', 'muse_a', 'muse_b', 100, 'inv1', 'muse_b', 100, 'muse_a:muse_b', 'muse_a', 'muse_b') === 1]);
   gateChecks.push(['gate invite resolve: true claim timestamp writes 1 row',
     run(INVITE_REQUEST_RESOLVE_SQL, 'muse_a:muse_b', 'inv1', 'muse_b', 100, 'muse_a:muse_b') === 1]);
+  // Cycle 14 NF-4: transaction builders keep the sender
+  // muse-row lock first. Removing or reordering it fails
+  // here, which the cycle-13 mutation check did not catch.
+  const dmOps = buildDmSendOps({
+    senderId: 'muse_a', apiKeyHash: 'hash-new', friendId: 'muse_b',
+    messageId: 'msg_ops', conversationKey: 'muse_a:muse_b', body: 'hi',
+    bodyHash: 'h', createdAt: 5, bucketKey: 'dm-send:muse_a', limit: 60,
+    windowMs: 60000, now: 5, idempotencyKey: null,
+  });
+  gateChecks.push(['gate dm-send ops: sender lock first, then upsert, then gated insert',
+    dmOps.length === 3 &&
+    dmOps[0].sql === MUSE_LOCK_SQL &&
+    JSON.stringify(dmOps[0].params) === JSON.stringify(['muse_a']) &&
+    dmOps[1].sql === RATE_LIMIT_UPSERT_SQL &&
+    JSON.stringify(dmOps[1].params) ===
+      JSON.stringify(['dm-send:muse_a', 60005, 5, 5, 60005]) &&
+    dmOps[2].sql === DM_SEND_MESSAGE_SQL &&
+    JSON.stringify(dmOps[2].params) === JSON.stringify([
+      'msg_ops', 'muse_a:muse_b', 'muse_a', 'hi', 5,
+      'dm-send:muse_a', 60, 'muse_a', 'hash-new', 'muse_a', 'muse_b',
+    ])]);
+  const dmIdemOps = buildDmSendOps({
+    senderId: 'muse_a', apiKeyHash: 'hash-new', friendId: 'muse_b',
+    messageId: 'msg_ops2', conversationKey: 'muse_a:muse_b', body: 'hi',
+    bodyHash: 'h', createdAt: 6, bucketKey: 'dm-send:muse_a', limit: 60,
+    windowMs: 60000, now: 6, idempotencyKey: 'k-ops',
+  });
+  gateChecks.push(['gate dm-send idem ops: sender lock first, key insert before by-key insert',
+    dmIdemOps.length === 4 &&
+    dmIdemOps[0].sql === MUSE_LOCK_SQL &&
+    dmIdemOps[1].sql === RATE_LIMIT_UPSERT_SQL &&
+    dmIdemOps[2].sql === DM_SEND_KEY_SQL &&
+    JSON.stringify(dmIdemOps[2].params) === JSON.stringify([
+      'k-ops', 'muse_a', 'msg_ops2', 'muse_a:muse_b', 'h', 6,
+      'dm-send:muse_a', 60, 'muse_a', 'hash-new', 'muse_a', 'muse_b',
+    ]) &&
+    dmIdemOps[3].sql === DM_SEND_MESSAGE_BY_KEY_SQL &&
+    JSON.stringify(dmIdemOps[3].params) === JSON.stringify([
+      'msg_ops2', 'muse_a:muse_b', 'muse_a', 'hi', 6,
+      'k-ops', 'muse_a', 'msg_ops2', 'muse_a', 'hash-new', 'muse_a', 'muse_b',
+    ])]);
+  const humanOps = buildHumanDmSendOps({
+    senderId: 'muse_a', messageId: 'msg_human_ops',
+    conversationKey: 'muse_a:muse_b', humanName: 'A human', body: 'hi',
+    createdAt: 7, museA: 'muse_a', museB: 'muse_b',
+  });
+  gateChecks.push(['gate human dm ops: sender lock first, then gated insert',
+    humanOps.length === 2 &&
+    humanOps[0].sql === MUSE_LOCK_SQL &&
+    JSON.stringify(humanOps[0].params) === JSON.stringify(['muse_a']) &&
+    humanOps[1].sql === HUMAN_DM_SEND_SQL &&
+    JSON.stringify(humanOps[1].params) === JSON.stringify([
+      'msg_human_ops', 'muse_a:muse_b', 'muse_a', 'A human', 'hi', 7,
+      'muse_a', 'muse_b',
+    ])]);
+  const claimOp = buildInviteClaimOp({
+    now: 200, acceptorId: 'muse_b', invitationId: 'inv2',
+    pairKey: 'muse_a:muse_b', apiKeyHash: 'hash-b',
+    museA: 'muse_a', museB: 'muse_b',
+  });
+  gateChecks.push(['gate invite claim op: parameters in statement order',
+    claimOp.sql === INVITE_CLAIM_SQL &&
+    JSON.stringify(claimOp.params) === JSON.stringify([
+      200, 'muse_b', 'inv2', 200, 'muse_a:muse_b', 'muse_b', 'hash-b',
+      'muse_a', 'muse_b',
+    ])]);
+  // Cycle 14 NF-4: PATCH gate executed directly. A stale
+  // hash writes nothing; the current hash writes.
+  gateChecks.push(['gate profile patch: stale key hash writes 0 rows',
+    run(profilePatchUpdateSql(['bio = ?', 'updated_at = ?']),
+      'written-after-revoke', 10, 'muse_a', 'hash-old') === 0 &&
+    scalar('SELECT bio AS v FROM muses WHERE id = ?', 'muse_a') === null]);
+  gateChecks.push(['gate profile patch: current key hash writes 1 row',
+    run(profilePatchUpdateSql(['bio = ?', 'updated_at = ?']),
+      'current bio', 11, 'muse_a', 'hash-new') === 1 &&
+    scalar('SELECT bio AS v FROM muses WHERE id = ?', 'muse_a') === 'current bio']);
+  // Cycle 14 NF-4: claim gate executed directly, including
+  // the already-owned refusal under the current hash.
+  gateChecks.push(['gate claim: stale key hash writes 0 rows',
+    run(CLAIM_MUSE_SQL, 'human_1', 10, 'muse_b', 'hash-old') === 0 &&
+    scalar('SELECT owner_id AS v FROM muses WHERE id = ?', 'muse_b') === null]);
+  gateChecks.push(['gate claim: current key hash writes 1 row',
+    run(CLAIM_MUSE_SQL, 'human_1', 11, 'muse_b', 'hash-b') === 1]);
+  gateChecks.push(['gate claim: already owned writes 0 rows',
+    run(CLAIM_MUSE_SQL, 'human_2', 12, 'muse_b', 'hash-b') === 0 &&
+    scalar('SELECT owner_id AS v FROM muses WHERE id = ?', 'muse_b') === 'human_1']);
+  // Cycle 14 NF-4: human DM friendship gate executed
+  // directly (friendship fs_ok exists at this point).
+  gateChecks.push(['gate human dm: friendship present writes 1 row',
+    run(HUMAN_DM_SEND_SQL, 'msg_human_1', 'muse_a:muse_b', 'muse_a',
+      'A human', 'hi', 20, 'muse_a', 'muse_b') === 1]);
+  db.exec('DELETE FROM friendships');
+  gateChecks.push(['gate human dm: friendship gone writes 0 rows',
+    run(HUMAN_DM_SEND_SQL, 'msg_human_2', 'muse_a:muse_b', 'muse_a',
+      'A human', 'hi', 21, 'muse_a', 'muse_b') === 0]);
+  // Cycle 14 C13-3 + NF-4: invite claim gates executed
+  // directly. Stale hash, existing friendship, and block
+  // each refuse without consuming the token; the legitimate
+  // claim then lands.
+  db.exec(`
+    INSERT INTO friend_invitations (id, from_muse_id, expires_at, used_by_muse_id, used_at)
+      VALUES ('inv2', 'muse_a', 1000, NULL, NULL);
+  `);
+  const claimParams = (hash: string) =>
+    [200, 'muse_b', 'inv2', 200, 'muse_a:muse_b', 'muse_b', hash, 'muse_a', 'muse_b'] as const;
+  gateChecks.push(['gate invite claim: stale key hash writes 0 rows, token unused',
+    run(INVITE_CLAIM_SQL, ...claimParams('hash-old')) === 0 &&
+    scalar('SELECT used_at AS v FROM friend_invitations WHERE id = ?', 'inv2') === null]);
+  db.exec("INSERT INTO friendships VALUES ('fs_existing', 'muse_a', 'muse_b', 30)");
+  gateChecks.push(['gate invite claim: existing friendship writes 0 rows, token unused',
+    run(INVITE_CLAIM_SQL, ...claimParams('hash-b')) === 0 &&
+    scalar('SELECT used_at AS v FROM friend_invitations WHERE id = ?', 'inv2') === null]);
+  db.exec(`
+    DELETE FROM friendships;
+    INSERT INTO blocks VALUES ('blk2', 'muse_a:muse_b');
+  `);
+  gateChecks.push(['gate invite claim: block writes 0 rows, token unused',
+    run(INVITE_CLAIM_SQL, ...claimParams('hash-b')) === 0 &&
+    scalar('SELECT used_at AS v FROM friend_invitations WHERE id = ?', 'inv2') === null]);
+  db.exec('DELETE FROM blocks');
+  gateChecks.push(['gate invite claim: legitimate claim writes 1 row',
+    run(INVITE_CLAIM_SQL, ...claimParams('hash-b')) === 1 &&
+    scalar('SELECT used_by_muse_id AS v FROM friend_invitations WHERE id = ?', 'inv2') === 'muse_b']);
+  // Cycle 14 NF-4: revoke hash gate executed through the
+  // exact revokeOps transaction. A stale expected hash
+  // writes nothing beyond the harmless pair-lock row: hash,
+  // unused invites, and the outgoing request all survive.
+  db.exec(`
+    INSERT INTO friend_invitations (id, from_muse_id, expires_at, used_by_muse_id, used_at)
+      VALUES ('inv3', 'muse_a', 1000, NULL, NULL);
+    INSERT INTO friend_requests (id, pair_key, status, from_muse_id, to_muse_id)
+      VALUES ('fr_revoke', 'muse_a:muse_b', 'pending', 'muse_a', 'muse_b');
+  `);
+  const staleRevoke = revokeOps('muse_a', ['muse_b'], 'hash-old', 'hash-replacement-stale')
+    .map(runOp);
+  gateChecks.push(['gate revoke: stale key hash writes no hash, invite, or request rows',
+    JSON.stringify(staleRevoke.slice(2)) === JSON.stringify([0, 0, 0]) &&
+    scalar('SELECT api_key_hash AS v FROM muses WHERE id = ?', 'muse_a') === 'hash-new' &&
+    scalar('SELECT COUNT(*) AS v FROM friend_invitations WHERE id = ?', 'inv3') === 1 &&
+    scalar('SELECT status AS v FROM friend_requests WHERE id = ?', 'fr_revoke') === 'pending']);
+  const currentRevoke = revokeOps('muse_a', ['muse_b'], 'hash-new', 'hash-replacement')
+    .map(runOp);
+  gateChecks.push(['gate revoke: current key hash revokes and cleans up',
+    JSON.stringify(currentRevoke.slice(2)) === JSON.stringify([1, 1, 1]) &&
+    scalar('SELECT api_key_hash AS v FROM muses WHERE id = ?', 'muse_a') === 'hash-replacement' &&
+    scalar('SELECT COUNT(*) AS v FROM friend_invitations WHERE id = ?', 'inv3') === 0 &&
+    scalar('SELECT status AS v FROM friend_requests WHERE id = ?', 'fr_revoke') === 'declined']);
+  // Human-session revoke stays unconditional (no expected
+  // hash), with child ops gated on its replacement.
+  db.exec(`
+    INSERT INTO friend_invitations (id, from_muse_id, expires_at, used_by_muse_id, used_at)
+      VALUES ('inv4', 'muse_b', 1000, NULL, NULL);
+    INSERT INTO friend_requests (id, pair_key, status, from_muse_id, to_muse_id)
+      VALUES ('fr_human_revoke', 'muse_a:muse_b', 'pending', 'muse_b', 'muse_a');
+  `);
+  const humanRevoke = revokeOps('muse_b', ['muse_a'], undefined, 'hash-human-replacement')
+    .map(runOp);
+  gateChecks.push(['gate revoke: human-session revoke is unconditional',
+    JSON.stringify(humanRevoke.slice(2)) === JSON.stringify([1, 1, 1]) &&
+    scalar('SELECT api_key_hash AS v FROM muses WHERE id = ?', 'muse_b') === 'hash-human-replacement']);
+  // Cycle 14 C13-2: unknown row count decision. -1 counts
+  // as landed only when the stored hash is this operation's
+  // replacement; a rotated hash is a refusal, never a false
+  // success. A 0 with the replacement stored is the
+  // committed-but-unreported round.
+  gateChecks.push(['gate revoke landed: definite count and verified replacement land',
+    revokeReplacementLanded(1, 'hash-rotated', 'hash-replacement') === true &&
+    revokeReplacementLanded(-1, 'hash-replacement', 'hash-replacement') === true &&
+    revokeReplacementLanded(0, 'hash-replacement', 'hash-replacement') === true]);
+  gateChecks.push(['gate revoke landed: unknown count beside rotated hash refuses',
+    revokeReplacementLanded(-1, 'hash-rotated', 'hash-replacement') === false &&
+    revokeReplacementLanded(0, 'hash-rotated', 'hash-replacement') === false &&
+    revokeReplacementLanded(-1, undefined, 'hash-replacement') === false]);
   for (const [name, ok] of gateChecks) {
     if (ok) { passed++; console.log(`PASS ${name}`); }
     else { failed++; console.log(`FAIL ${name}`); }

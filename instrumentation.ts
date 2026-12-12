@@ -26,6 +26,17 @@
 // exits 1, so the platform restarts or reports the instance. The
 // build phase and non-Node runtimes above stay no-ops by design.
 //
+// R15 cycle 14 (Claude cycle-13 C13-1): the backfill
+// advisory-lock wait can now take up to 15s (lib/db.ts), so
+// the deadline below must cover that queue plus one backfill
+// pass, with headroom for the bounded retry re-queueing
+// after a timed-out wait. The 30s default stands (slowest
+// fixed start Claude measured was about 14s at 16
+// concurrent); a large database or many simultaneous starts
+// should raise HEYMUSE_STARTUP_TIMEOUT_MS well above
+// queue-plus-pass rather than have ordinary cold starts exit
+// at the deadline and retry through the platform.
+//
 // R15 cycle 12 (Claude cycle-11 N-4/N-5): two more startup
 // guards. (N-4) Production refuses to start unless
 // HEYMUSE_TRUSTED_PROXY declares how the fronting proxy writes
