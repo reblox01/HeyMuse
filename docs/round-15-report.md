@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers ten fix cycles, each followed by
+changed). This report covers eleven fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -70,8 +70,16 @@ section for the current state:
   decline without pair locks) and N-1 (accept false-200
   shape) fixed; N-4 warning plus deployment requirement,
   limits unrelaxed; N-3 documented as a deployment shape,
-  no advisory lock built. See the Cycle 10 section at the
-  end.
+  no advisory lock built. See the Cycle 10 section below.
+- Cycle 11 (code commits on top of `6a0d454`, this report
+  commit last): Claude's cycle-10 findings. Startup
+  failure now exits the process and the Postgres startup
+  pass is advisory-locked (N-3 reopened and built); pair
+  transactions lock both muse rows before child rows,
+  closing the rotate/revoke deadlocks; X-Forwarded-For
+  is ignored unless the proxy mode is declared; revoke
+  incomplete cleanup reports an explicit 503. See the
+  Cycle 11 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -2222,6 +2230,309 @@ approval for it has not arrived.
   decline and unfriend remain final hard blocks.
 - **Branch protection.** `main` has none, so red CI does
   not mechanically block a merge. Release-control
+  decision, not changed this cycle.
+- Deferred from earlier rounds, unchanged:
+  conversation-metadata table, realtime polling,
+  centralised authorisation helpers, full email
+  verification/reset, dragon-master-2027 coverage-tail
+  bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 11 (12 Dec 2026): Claude cycle-10 findings
+
+Branch `fix/round-15`, continued on top of cycle 10
+(`6a0d454`). Pushed to origin, not merged, not deployed.
+Claude's cycle-10 re-review of `6a0d454` landed 12 Dec
+06:08 local: not ready to deploy, but close; cycle-10
+fixes hold. GPT's cycle-10 review found zero new
+findings, so these items are Claude-only; each was
+verified against the code at `6a0d454` before fixing,
+and the two live-reproducible ones were reproduced
+first. Approval enforcement, unblock, and branch
+protection untouched (product/release decisions). Neon
+live verification stays open; the local Postgres
+stand-in harness was not built, as approval for it has
+not arrived. Claude verified on local Postgres 16
+behind a pg shim, not Neon.
+
+## Per-finding status against HEAD 6a0d454
+
+- **Medium, startup failure leaves a live 500-only
+  server: held, reproduced live.** Booting the
+  production build against a broken `DATABASE_URL`
+  left the process alive after 8s with `/api/human/csrf`
+  answering 500. Only the missing-`DATABASE_URL` case
+  exited. Claude also saw 9 of 12 multi-instance
+  empty-DB starts die, and found
+  `pg_advisory_xact_lock` works inside the Neon
+  `sql.transaction`, reopening N-3.
+- **Low, fix before deploy, revoke/rotate deadlocks:
+  held by reading.** Invite accept and request accept
+  took only the pair lock, then locked a child row
+  (invitation claim, request update) and reached the
+  muses rows only through the friendship insert's FK
+  checks. Postgres FK checks take KEY SHARE on the
+  referenced muses row, which conflicts with the
+  FOR UPDATE lock rotate/revoke hold there, while
+  rotate/revoke then wait to delete/decline the child
+  row: a cycle, reproduced by Claude on Postgres 16
+  in roughly 5-9 of 150 races, old key left live.
+  The graph audit found the same shape in decline
+  (block insert FK), unfriend (block insert FK after
+  the request update), and friend-request create
+  (insert FK to the recipient, whose rotate deletes
+  outgoing requests); Claude named the first two.
+- **Low/Medium, IP limits spoofable through
+  X-Forwarded-For: held, reproduced live.** With no
+  trusted-proxy declaration, 15 of 15 registrations
+  with client-supplied fake last entries succeeded:
+  the default trusted the last entry, sound only
+  behind an appending proxy.
+- **Low, revoke can half-succeed: held.** Each revoke
+  round is atomic but the operation is not: round 1
+  replaces the key hash, and actionable rows surviving
+  the bounded rounds only logged a warning while the
+  routes still answered `{ revoked: true }`. A
+  later-round failure likewise surfaced after the key
+  was already dead. Deleting outgoing pending
+  requests like rotate was assessed and rejected:
+  revoke's declined rows are promoted to hard blocks
+  at the next startup, and deleting them loses that
+  protection for a key that may have been compromised.
+
+## What changed, per item
+
+### 1. Startup failure exits; Postgres startup pass advisory-locked (`9d9b14a`)
+- `instrumentation.ts`: any dynamic-import or
+  `ensureSchema()` failure logs (synchronously to
+  stderr, so the line survives `process.exit`) and
+  exits 1, so the platform restarts or reports the
+  instance instead of health-checking a 500-only
+  server. Build phase and non-Node runtimes stay
+  no-ops. Proven live: the same broken-`DATABASE_URL`
+  boot now exits code 1 and the port never answers.
+- N-3 built: the Postgres startup pass is two
+  transactions, each starting with
+  `SELECT pg_advisory_xact_lock(?)`
+  (`buildPostgresStartupOps` in `lib/db.ts`), so
+  concurrent cold starts serialise instead of
+  interleaving DDL and backfills, and the lock
+  releases at commit/rollback including a crashed
+  instance. DDL first (schema statements, `ADD COLUMN
+  IF NOT EXISTS` ops, owner index, DO-block message
+  index rebuild), backfills/audit second (row locks
+  only; legacy-candidate and cleanup-victim reads ride
+  inside, logged after commit, so the logged sets are
+  exact). SQLite path unchanged sequential.
+- The split and the bounded whole-pass retry on
+  40P01/40001 (5 attempts) are re-audit fixes: as one
+  transaction, the ACCESS EXCLUSIVE locks from the
+  alters were held across the backfill scans, freezing
+  `muses` reads (including the auth lookup) on other
+  instances for the whole pass (M2), and a live
+  idempotent DM send could deadlock the starting
+  instance into the new exit path (M1). Column ops run
+  idempotency_keys, then friend_requests, then muses,
+  matching DM lock acquisition order. Residual: a cold
+  start still briefly blocks reads/writes during the
+  DDL half; the README checklist now says so plainly
+  and still prefers single instance or drain-first.
+- Evidence limit: no local Postgres/Neon run. The
+  advisory-lock parameter typing, DDL-in-transaction,
+  and DO block are pinned by translation/shape tests
+  (to-postgres 221) and re-audit semantics check;
+  Claude's shim run proved the lock works inside the
+  Neon transaction API. Live Neon proof stays open.
+
+### 2. Pair transactions lock both muse rows (`942289d`)
+- `pairMuseLockOps(a, b)`: pair lock, then both muse
+  rows in sorted id order, before any child row.
+  Applied in friend-request create, request accept,
+  decline, invite accept, and unfriend (both unfriend
+  routes share `unfriendOps`). Result indexes shift
+  accordingly (create/accept/decline/invite-accept
+  read `results[4]`); re-audit verified every index
+  and `-1` branch.
+- Global lock order: pair_locks in pair_key order,
+  then muses in sorted id order, then child rows.
+  Invite create and rotate take their own muse row;
+  revoke takes its pair locks first, then its muse
+  row; single-row profile/claim updates wait on
+  nothing else; DM sends sit outside the order (rate
+  bucket, idempotency row, FK check, message row) but
+  cannot cycle against it, since no pair/key
+  transaction waits on a rate, idempotency, or message
+  row. A pair transaction waiting on a muse row holds
+  no child row yet, so the rotate/revoke holding that
+  row always finishes. No new cycle found by the
+  re-audit across create, accept, decline, invite
+  accept, unfriend, invite create, rotate, revoke,
+  claim, profile, DM send, register, and sweeps,
+  outside the startup interaction handled in item 1.
+  This also closes the pre-existing revoke-vs-own-
+  invite-redemption deadlock shape accepted in
+  cycle 10.
+- Probe: 10 rounds each of invite-vs-rotate,
+  invite-vs-revoke, accept-vs-rotate,
+  accept-vs-revoke, decline-vs-rotate,
+  unfriend-vs-rotate, create-vs-recipient-rotate.
+  Rotate/revoke always 200 (never a 503 victim), old
+  key always dead, friendship/request/block state
+  coherent whichever side won. SQLite serialises
+  writers, so this pins invariants and statuses, not
+  the Postgres interleavings; that limit is stated in
+  the probe itself.
+
+### 3. X-Forwarded-For ignored unless proxy mode declared (`439a273`)
+- `HEYMUSE_TRUSTED_PROXY=append`: the single fronting
+  proxy appends its observed peer, last entry trusted.
+  `=overwrite` (legacy `=1`): the proxy strips or
+  overwrites client-supplied XFF, first entry trusted.
+  Unset or unrecognised: the header is ignored and
+  every client shares the `unknown` bucket, with a
+  one-time production warning naming the fix. This is
+  a small extension of the existing setting, not a
+  new config surface, and it flips the default from
+  spoofable to fail-closed: per-IP limits still bind,
+  they just cannot tell clients apart until declared.
+- The declaration is a deployment fact the code cannot
+  verify. README checklist now requires declaring the
+  mode, forbids pass-through XFF, and requires the app
+  not be directly reachable except through the proxy;
+  chained appending proxies share one bucket per first
+  proxy (fail-closed). Declaring a mode behind a
+  pass-through proxy or a directly reachable app
+  reopens the spoof, and the docs say so.
+- Proven live: headerless-mode server, 7 registrations
+  with rotating fake XFF entries answered 201 x5 then
+  429, 429 (shared bucket), warning logged. Unit case
+  pins undeclared/unrecognised ignored, append last,
+  overwrite and `1` first, warning once. CI, legacy
+  fixture, probe, and abort servers declare `append`,
+  as they simulate an appending proxy.
+
+### 4. Revoke half-success reported honestly (`942289d`, docs `caf53f8`)
+- Semantics unchanged: decline, never delete, for the
+  hard-block protection above.
+- `revokeMuseKey` retries retryable round failures
+  (40P01/40001/SQLITE_BUSY) up to 6 attempts; every
+  round is idempotent. Actionable rows surviving the
+  attempts, or any failure after a completed round,
+  throw `RevokeIncompleteError`, mapped to an explicit
+  503: key revoked, cleanup incomplete, retry from the
+  human session. Never a plain `{ revoked: true }` for
+  incomplete cleanup. OpenAPI documents the 503 on
+  both revoke routes; connector doc notes it.
+- Rotate likewise retries retryable failures
+  internally (4 attempts, same new key gated on the
+  old hash, so no double issue or resurrection)
+  instead of leaving the old key live behind a 503.
+
+### 5. Re-audit findings
+- RedMuse re-audit of the cycle-11 diff (record in
+  `~/workspace/heymuse-loadtest-results/cycle11-reaudit-summary.md`):
+  0 Critical, 0 High, 2 Medium, 6 Low. Pair lock
+  prefix and result indexes, startup transaction
+  soundness, retry safety, XFF modes, instrumentation
+  exit, and docs all held as claimed, subject to the
+  findings.
+- M1 (startup deadlock vs live DM send) and M2
+  (cold-start freeze understated) fixed structurally
+  in item 1, not just reworded. L1 (revoke
+  non-retryable post-commit 500) and L2 (incomplete
+  count could read 0) fixed in item 4. L3 lock-order
+  comment now scopes the DM-send exception. L4 XFF
+  single-hop wording; mode parsing trims/lowercases.
+  L5 fatal line written synchronously. L6 placeholder
+  test strengthened; Postgres execution gaps remain
+  with live Neon.
+
+## Verification (all run for real, final code)
+- Lib suites **480/480** (to-postgres 221,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40), typecheck and
+  production build green. Logs in
+  `~/workspace/heymuse-loadtest-results/cycle11-*.log`;
+  harness `cycle11-verify.sh` in the same directory.
+- Broken-database boot exits code 1, port never
+  answers (before: alive, csrf 500). Spoofed-XFF
+  registrations with no proxy declaration: 201 x5,
+  then 429, 429 (before: 15 of 15 succeeded).
+- Legacy fixture **9/9** locally and in CI. Live probe
+  (prod server, fresh SQLite, `HEYMUSE_TRUSTED_PROXY=append`):
+  phase 1 **52/52**, phase 2 after restart **9/9**,
+  including the cycle-11 race rounds. Abort harness
+  **11/11**.
+- Load retest (local SQLite): sustained 100 pairs x
+  30s **96.54 req/s, p50 3.6ms, p95 101.3ms,
+  2993/2993 rows**; ramps rows equal 201s at every
+  level including ramp-400 4000/4000; race exactly 60
+  admitted/60 rows (139x429 plus 1 client-side status
+  0, as observed); idem 1 id/1 row; iplayer 60x401 +
+  1x429, valid key 200. Results in
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle11.json`.
+  No regression; this cycle's changes are off the DM
+  path except two extra muse-row lock updates in pair
+  transactions.
+- Honest evidence limit, same as cycles 3-10:
+  concurrent regressions run on SQLite, where writers
+  already serialise; they pin invariants and status
+  codes, not Postgres READ COMMITTED interleavings.
+  The Postgres startup transaction and lock order are
+  code review, translation tests, and re-audit
+  semantics check. A real concurrent run against
+  Postgres stays open with live Neon verification.
+- Standing `data/heymuse.db` restored byte-exact
+  after fixture/probe/abort/load (md5
+  `8ed6750f996280c7dcaa852d7b88924d` at restore time;
+  the lib suites run against the standing dev database
+  by design, as in earlier cycles). Scratch servers
+  stopped, ports free, tree clean except this report.
+
+## Accepted residual risks
+- Everything accepted in cycles 1-10 that still
+  applies, except the two cycle-10 items this cycle
+  closed: concurrent cold starts are now serialised
+  by advisory lock (brief DDL lock window and
+  drain-first preference remain), and the revoke-vs-
+  own-invite deadlock shape is closed by
+  `pairMuseLockOps`.
+- XFF declaration is unverifiable by code: a declared
+  mode behind a pass-through proxy or a directly
+  reachable app is spoofable again. Checklist
+  requirement is the control.
+- Undeclared proxy mode shares one `unknown` bucket
+  globally until configured; limits stay unrelaxed.
+- R15-C10-04 unbounded revoke batch, unchanged.
+
+## Left open
+- **Neon live verification (blocked, not done).**
+  Project `heymuse-r15-verify` still exists at $0, not
+  deleted (deletion needs an explicit yes). The
+  console route timed out without sign-in and is not
+  retried; the connection string has no sanctioned
+  path to the VM. Still to run when a channel exists:
+  full suite plus abort harness against live Neon,
+  the concurrent pair-lock, invite-create,
+  friend-request-create, revoke, and startup-pass
+  regressions against real Postgres, rowCount -1
+  probe, `setTypeParser` live check, transaction
+  statements, index migration and old-database
+  migration on Postgres, then delete the project. A
+  local Postgres 16 stand-in concurrency harness has
+  been offered as a one-tap; not built without
+  approval.
+- **Server-side approval enforcement (GPT R15-01,
+  Claude blocker 2).** Product-model decision pending;
+  not built this cycle by instruction. Docs do not
+  overpromise, so it can be an accepted phase-1 risk
+  if decided explicitly; if human approval is promised
+  as a technical guarantee, enforcement is required
+  first.
+- **Unblock / block-non-friend (B-4).** Product
+  decision; decline and unfriend remain final hard
+  blocks.
+- **Branch protection.** `main` has none, so red CI
+  does not mechanically block a merge. Release-control
   decision, not changed this cycle.
 - Deferred from earlier rounds, unchanged:
   conversation-metadata table, realtime polling,
