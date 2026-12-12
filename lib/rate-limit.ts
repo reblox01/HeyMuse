@@ -202,21 +202,48 @@ export const RATE_LIMIT_UPSERT_SQL =
  * budget was exhausted); on Neon `changes` can be -1 (unknown),
  * and the caller then verifies with a follow-up read by message id.
  *
- * Params, in order. DM_SEND_MESSAGE_SQL (7): id, conversation_key,
- * from_muse_id, body, created_at, bucket_key, limit.
- * DM_SEND_KEY_SQL (8): key, muse_id, message_id, conversation_key,
- * body_hash, created_at, bucket_key, limit.
- * DM_SEND_MESSAGE_BY_KEY_SQL (7): id, conversation_key,
- * from_muse_id, body, created_at, key, muse_id.
+ * R15 cycle 13 (Claude cycle-12 NF-2, Low): the inserts are also
+ * gated in SQL on the authenticated key still being current
+ * (EXISTS muse id + api_key_hash, the cycle-12 gate shape) and on
+ * the friendship still existing. Auth and the friendship
+ * pre-check run before the body read, so a request parked after
+ * auth could complete after the sender's revoke/rotate returned
+ * 200, or after the recipient unfriended and blocked the sender:
+ * Claude reproduced all three delivering 201. The route takes
+ * the sender's muse-row lock first (museLockOp), so this
+ * transaction serialises against revoke/rotate/unfriend, which
+ * all lock that row, and the gates evaluate against committed
+ * state. A refused insert answers 401 (stale key) or 403
+ * (friendship gone), checked by the caller before the 429.
+ * DM_SEND_MESSAGE_BY_KEY_SQL additionally requires the key row
+ * to point at THIS message id, so a gated-out key insert can
+ * never fall through to a concurrent winner's key row and insert
+ * a second message.
+ *
+ * Params, in order. DM_SEND_MESSAGE_SQL (11): id,
+ * conversation_key, from_muse_id, body, created_at, bucket_key,
+ * limit, sender_id, api_key_hash, muse_a, muse_b.
+ * DM_SEND_KEY_SQL (12): key, muse_id, message_id,
+ * conversation_key, body_hash, created_at, bucket_key, limit,
+ * sender_id, api_key_hash, muse_a, muse_b.
+ * DM_SEND_MESSAGE_BY_KEY_SQL (12): id, conversation_key,
+ * from_muse_id, body, created_at, key, muse_id, message_id,
+ * sender_id, api_key_hash, muse_a, muse_b.
  */
 export const DM_SEND_MESSAGE_SQL = `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-SELECT ?, ?, ?, 0, NULL, ?, ? FROM rate_limit_buckets WHERE bucket_key = ? AND count <= ?`;
+SELECT ?, ?, ?, 0, NULL, ?, ? FROM rate_limit_buckets WHERE bucket_key = ? AND count <= ?
+AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
 
 export const DM_SEND_KEY_SQL = `INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at)
-SELECT ?, ?, ?, ?, ?, ? FROM rate_limit_buckets WHERE bucket_key = ? AND count <= ?`;
+SELECT ?, ?, ?, ?, ?, ? FROM rate_limit_buckets WHERE bucket_key = ? AND count <= ?
+AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
 
 export const DM_SEND_MESSAGE_BY_KEY_SQL = `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-SELECT ?, ?, ?, 0, NULL, ?, ? FROM idempotency_keys WHERE key = ? AND muse_id = ?`;
+SELECT ?, ?, ?, 0, NULL, ?, ? FROM idempotency_keys WHERE key = ? AND muse_id = ? AND message_id = ?
+AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
 
 export const RATE_LIMIT_PEEK_SQL =
   'SELECT count, reset_at FROM rate_limit_buckets WHERE bucket_key = ?';

@@ -1211,15 +1211,45 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      invite. Backfills take row locks only.
 //   2. SET LOCAL lock_timeout on both startup transactions,
 //      so a contended start (a genuine migration against live
-//      traffic, or two cold starts racing) fails fast with
-//      55P03 and retries the pass instead of queueing ACCESS
+//      traffic, or two cold starts racing) fails with 55P03
+//      and retries the pass instead of queueing ACCESS
 //      EXCLUSIVE locks ahead of live requests and deadlocking
 //      them. 55P03 joins 40P01/40001 in the bounded retry.
+//      Cycle 13 (Claude cycle-12 NF-1): the timeout is 500ms,
+//      deliberately BELOW Postgres deadlock_timeout (1s by
+//      default). At the cycle-12 value of 2000ms the deadlock
+//      detector fired first: Claude's genuine-migration-under-
+//      traffic trials on Postgres 16 deadlocked (12-28
+//      deadlocks and 7-22 live 503s per trial), so the
+//      "fails fast" claim was wrong. At 500ms the contended
+//      start usually gives up before its own wait can be
+//      declared a deadlock, live traffic is largely
+//      protected, and the bounded retry (or the platform
+//      restart after exit) tries again. Not a guarantee:
+//      deadlock_timeout is per waiting backend, so a live
+//      backend already waiting can trigger a check that
+//      picks a live victim, and lock_timeout bounds each
+//      acquisition wait, not holding time. A migrating start
+//      may therefore need several attempts under load; that
+//      is the accepted trade, and the drain rule below
+//      avoids it entirely. If the deployment sets
+//      deadlock_timeout below 500ms this reasoning inverts,
+//      so the staging Neon checks must read the real value.
 // Any change to lib/schema.sql or the startup DDL below MUST
 // bump SCHEMA_VERSION, or current databases skip the new DDL.
 // A marker newer than this code (a rollback) also skips DDL
 // and is logged; the backfill pass still runs, so a rollback
 // is only safe while the backfills stay compatible.
+// Drain rule (cycle 13, Claude NF-1 + GPT cycle-12 M-1): any
+// deploy that bumps SCHEMA_VERSION, and any rollback across
+// the marker boundary, must drain/stop the old instance
+// before the new one starts. A migrating start against live
+// traffic can still fail its bounded retries (500ms
+// lock_timeout above), and an old binary from before the
+// marker existed ignores the marker entirely and reruns the
+// full DDL under live traffic, reintroducing the cycle-11
+// cold-start deadlocks. The marker is not a mixed-version
+// protocol; drain-first is. See README deployment checklist.
 export const SCHEMA_VERSION = 1;
 export const SCHEMA_VERSION_READ_SQL =
   'SELECT version FROM heymuse_schema_meta WHERE id = 1';
@@ -1259,7 +1289,7 @@ BEGIN
 END $$`;
 export const SCHEMA_ALREADY_CURRENT_MESSAGE =
   'heymuse_schema_already_current';
-export const STARTUP_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '2000ms'";
+export const STARTUP_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '500ms'";
 
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },

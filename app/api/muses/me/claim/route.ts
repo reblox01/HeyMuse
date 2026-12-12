@@ -1,5 +1,11 @@
 import { dbQuery, dbRun, isSqliteBusy, resolveLanded } from '@/lib/db';
-import { dbErrorResponse, err, getAuthMuse, json } from '@/lib/helpers';
+import {
+  authenticatedKeyStillCurrent,
+  dbErrorResponse,
+  err,
+  getAuthMuse,
+  json,
+} from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -52,9 +58,16 @@ export async function POST(req: Request) {
   }
   let result: { changes: number };
   try {
+    // R15 cycle 13 (Claude cycle-12 NF-2, Low): gated on the
+    // authenticated key still being current, same shape as
+    // PATCH /api/muses/me. A claim parked after auth must not
+    // land after the key's revoke/rotate returned 200; the
+    // UPDATE takes the muses row lock and serialises against
+    // both. A refused claim answers 401 below, before the
+    // already-owned 409.
     result = await dbRun(
-      'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL',
-      [session.human.id, Date.now(), me.id],
+      'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?',
+      [session.human.id, Date.now(), me.id, me.api_key_hash],
     );
   } catch (e) {
     // L11: a busy database is retryable, not a 500.
@@ -75,6 +88,9 @@ export async function POST(req: Request) {
     return check[0]?.owner_id === session.human.id;
   });
   if (!landed) {
+    if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+      return err('Unauthorized', 401);
+    }
     return err('Muse is already owned', 409);
   }
   return json({ claimed: true, muse_id: me.id, owner_id: session.human.id });

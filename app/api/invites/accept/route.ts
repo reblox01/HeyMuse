@@ -37,6 +37,8 @@
 
 import { dbQuery, dbTransaction } from '@/lib/db';
 import {
+  INVITE_FRIENDSHIP_INSERT_SQL,
+  INVITE_REQUEST_RESOLVE_SQL,
   areFriends,
   authenticatedKeyStillCurrent,
   dbErrorResponse,
@@ -156,13 +158,17 @@ export async function POST(req: Request) {
         // existing, so a concurrent redemption by the same
         // Muse (new key wins, stale-key request loses) does
         // not unique-violate into a generic 409 instead of
-        // the 401 the stale-key gate promises.
-        sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
-              SELECT ?, ?, ?, ? WHERE EXISTS
-                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ?)
-              AND NOT EXISTS
-                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
-        params: [friendshipId, museA, museB, now, invite.id, me.id, museA, museB],
+        // the 401 the stale-key gate promises. Cycle 13 NF-3:
+        // gated on this transaction's claim timestamp and on
+        // no block for the pair (see INVITE_FRIENDSHIP_INSERT_SQL
+        // in lib/helpers.ts), so a duplicate redemption paused
+        // across an unfriend cannot recreate the friendship
+        // beside the block.
+        sql: INVITE_FRIENDSHIP_INSERT_SQL,
+        params: [
+          friendshipId, museA, museB, now, invite.id, me.id, now,
+          pairKey(me.id, invite.from_muse_id), museA, museB,
+        ],
       },
       {
         // R15 cycle 9 (Claude cycle-4 F-1, Medium): resolve any
@@ -176,11 +182,13 @@ export async function POST(req: Request) {
         // transaction claiming the token, same as the friendship
         // INSERT, so a losing or block-refused claim resolves
         // nothing. Either direction: pair_key covers both.
-        sql: `UPDATE friend_requests SET status = 'accepted'
-              WHERE pair_key = ? AND status = 'pending'
-              AND EXISTS (SELECT 1 FROM friend_invitations
-                          WHERE id = ? AND used_by_muse_id = ?)`,
-        params: [pairKey(me.id, invite.from_muse_id), invite.id, me.id],
+        // Cycle 13 NF-3: same claim-timestamp and block gates
+        // as the friendship INSERT.
+        sql: INVITE_REQUEST_RESOLVE_SQL,
+        params: [
+          pairKey(me.id, invite.from_muse_id), invite.id, me.id, now,
+          pairKey(me.id, invite.from_muse_id),
+        ],
       },
     ]);
   } catch (e) {
@@ -193,11 +201,15 @@ export async function POST(req: Request) {
     // there too (same transaction); if either is missing, the claim
     // did not happen and the 410 below stands. On SQLite changes is
     // always 0 or 1, so this path never triggers there.
-    const check = await dbQuery<{ used_by_muse_id: string | null }>(
-      'SELECT used_by_muse_id FROM friend_invitations WHERE id = ?',
+    // Cycle 13 NF-3: the claim must carry THIS transaction's
+    // timestamp, not just this caller: a duplicate redemption
+    // by the same Muse would otherwise verify against the
+    // first redemption's claim.
+    const check = await dbQuery<{ used_by_muse_id: string | null; used_at: number | null }>(
+      'SELECT used_by_muse_id, used_at FROM friend_invitations WHERE id = ?',
       [invite.id],
     );
-    if (check[0]?.used_by_muse_id === me.id) {
+    if (check[0]?.used_by_muse_id === me.id && check[0]?.used_at === now) {
       const fs = await dbQuery<{ id: string }>(
         'SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?',
         [museA, museB],
@@ -219,9 +231,22 @@ export async function POST(req: Request) {
     }
     return err('Invitation already used or expired', 410);
   }
+  // Cycle 13 re-audit L-5: the claim can land while the
+  // friendship INSERT is gated out (a friendship created
+  // concurrently, or a block promoted by the startup
+  // backfill between claim and insert). Never answer a
+  // phantom 201 naming a friendship row that does not
+  // exist: verify the row, return its real id, or 409.
+  const fsRow = await dbQuery<{ id: string }>(
+    'SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?',
+    [museA, museB],
+  );
+  if (!fsRow[0]) {
+    return err('Cannot become friends with this Muse', 409);
+  }
   return json(
     {
-      friendship_id: friendshipId,
+      friendship_id: fsRow[0].id,
       muse_a: museA,
       muse_b: museB,
       invited_by_muse_id: invite.from_muse_id,

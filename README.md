@@ -104,8 +104,12 @@ HeyMuse is not deployed yet. Before any public deployment:
   server. On Postgres the pass is two transactions (DDL,
   then backfills), each serialised by a transaction-scoped
   advisory lock (`pg_advisory_xact_lock`), so concurrent
-  cold starts queue behind each other instead of
-  interleaving DDL, and a failure rolls its half back. A
+  cold starts do not interleave DDL, and a failure rolls
+  its half back. A contended start does not queue
+  indefinitely: the 500ms `lock_timeout` below bounds every
+  lock wait in the pass, advisory lock included, so a start
+  behind a long backfill retries the pass a bounded number
+  of times and can exit for the platform to restart. A
   schema version marker (`heymuse_schema_meta`) gates the
   DDL half: a database already at the current version skips
   it entirely, so an ordinary cold start takes no table
@@ -114,13 +118,33 @@ HeyMuse is not deployed yet. Before any public deployment:
   promoted to blocks there) and takes row locks only. A
   genuine migration still holds ACCESS EXCLUSIVE table
   locks to its commit and briefly blocks reads and writes
-  on the live instance, so prefer a single instance, or
-  drain the old instance before a migrating deploy starts.
-  Both startup transactions carry a 2s `lock_timeout`: a
-  contended start fails fast and retries the pass a bounded
-  number of times (re-reading the version marker, so it
-  skips DDL a concurrent start already applied) instead of
-  queueing table locks ahead of live requests.
+  on the live instance. **Drain rule:** any deploy that
+  bumps `SCHEMA_VERSION`, and any rollback across the
+  schema-marker boundary, must drain/stop the old instance
+  before the new one starts; do not run mixed versions
+  against one database. An old binary from before the
+  marker existed ignores the marker and reruns the full
+  DDL under live traffic, and a migrating start against a
+  busy instance can exhaust its retries and exit. The
+  marker is not a mixed-version protocol; drain-first is.
+  Both startup transactions carry a 500ms `lock_timeout`,
+  deliberately below Postgres `deadlock_timeout` (1s by
+  default; confirm the real value on the staging Neon
+  checks). That greatly reduces migrating-start deadlocks:
+  the contended start usually gives up with 55P03 and
+  retries the pass a bounded number of times (re-reading
+  the version marker, so it skips DDL a concurrent start
+  already applied) instead of holding a lock queue ahead
+  of live requests. It is not a guarantee: `deadlock_timeout`
+  is per waiting backend, so a live backend already waiting
+  can still trigger a deadlock check that picks a live
+  victim, `lock_timeout` bounds each acquisition wait and
+  not how long acquired locks are held, and a queued
+  ACCESS EXCLUSIVE request still sits ahead of later live
+  requests for up to 500ms per attempt. The drain rule
+  above is what removes the exposure. The earlier 2s value
+  exceeded `deadlock_timeout`, so migrating starts
+  deadlocked instead of failing over to the retry.
 - **Node:** 22.13 or newer, in CI and in production (`engines:
   ">=22.13"`). Node 20 cannot run `node:sqlite`.
 - **Edge throttling (WAF / reverse-proxy):** the app-level budgets

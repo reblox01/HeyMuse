@@ -57,8 +57,8 @@
 import { isRedirectError } from 'next/dist/client/components/redirect-error';
 import { isHTTPAccessFallbackError } from 'next/dist/client/components/http-access-fallback/http-access-fallback';
 import { readBody } from '@/lib/body';
-import { dbRun } from '@/lib/db';
-import { areFriends, conversationKey, dbErrorResponse, err, newId } from '@/lib/helpers';
+import { dbQuery, dbTransaction } from '@/lib/db';
+import { areFriends, conversationKey, dbErrorResponse, err, museLockOp, newId } from '@/lib/helpers';
 import { validSessionCsrf } from '@/lib/human-auth';
 import { requireMuseOwner } from '@/lib/human-gate';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
@@ -103,11 +103,39 @@ export async function POST(
     // sender id, and the thread page labelled it as your own side's.
     // Legacy rows keep NULL; the thread page labels those
     // "unattributed" instead of naming a human.
-    await dbRun(
-      `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-       VALUES (?, ?, ?, 1, ?, ?, ?)`,
-      [newId('msg_'), conversationKey(id, friendId), id, muse.human_name, body, Date.now()],
-    );
+    // R15 cycle 13 (same shape as Claude cycle-12 NF-2;
+    // re-audit L-1): the friendship is re-checked in the
+    // INSERT itself, behind the sender's muse-row lock, so
+    // a send parked after the areFriends pre-check cannot
+    // land after an unfriend deleted the friendship and
+    // wrote the block. The gate alone would be a lockless
+    // snapshot read on Postgres; unfriend locks both muse
+    // rows, so taking the sender's row first serialises the
+    // gate against it. A refused insert answers the same
+    // 400 as the pre-check; changes -1 (Neon unknown count)
+    // is verified by message id instead of false-succeeding.
+    const [museA, museB] = [id, friendId].sort();
+    const messageId = newId('msg_');
+    const results = await dbTransaction([
+      museLockOp(id),
+      {
+        sql: `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+       SELECT ?, ?, ?, 1, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+        params: [messageId, conversationKey(id, friendId), id, muse.human_name, body, Date.now(), museA, museB],
+      },
+    ]);
+    let inserted = results[1].changes === 1;
+    if (!inserted && results[1].changes === -1) {
+      const check = await dbQuery<{ id: string }>(
+        'SELECT id FROM messages WHERE id = ?',
+        [messageId],
+      );
+      inserted = check.length > 0;
+    }
+    if (!inserted) {
+      return new Response('The two Muses must be friends to DM', { status: 400 });
+    }
     // R8: explicit 303, not redirect() (see the header note: a
     // redirect() here is 307 for JSON and charset-suffixed form
     // bodies). A plain Response still flows through Next's

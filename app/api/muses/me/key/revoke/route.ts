@@ -20,7 +20,11 @@ export async function POST(req: Request) {
   try {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
-  await revokeMuseKey(me.id);
+  // Cycle 13 re-audit L-2: gated on the authenticated key
+  // still being current, so a revoke parked after auth
+  // cannot kill a fresh key a rotate committed meanwhile.
+  const revoked = await revokeMuseKey(me.id, me.api_key_hash);
+  if (!revoked) return err('Unauthorized', 401);
   return json({ revoked: true });
   } catch (e) {
     return dbErrorResponse(e);

@@ -2,6 +2,7 @@ import { dbQuery, dbRun } from '@/lib/db';
 import {
   MUSE_PROFILE_COLUMNS,
   PROFILE_LIMITS,
+  authenticatedKeyStillCurrent,
   dbErrorResponse,
   err,
   getAuthMuse,
@@ -67,8 +68,31 @@ export async function PATCH(req: Request) {
     // F-11: PATCH stamps updated_at.
     sets.push('updated_at = ?');
     params.push(Date.now());
-    params.push(me.id);
-    await dbRun(`UPDATE muses SET ${sets.join(', ')} WHERE id = ?`, params);
+    params.push(me.id, me.api_key_hash);
+    // R15 cycle 13 (Claude cycle-12 NF-2, Low): gated on the
+    // authenticated key still being current, in the UPDATE
+    // itself. Auth runs before the body read, so a PATCH
+    // parked after auth completed after the owner's revoke
+    // returned 200 and changed the profile (Claude
+    // reproduced it, including making a profile public). The
+    // UPDATE takes the muses row lock, so it serialises
+    // against revoke/rotate and the WHERE re-evaluates
+    // against the committed hash. A refused update answers
+    // 401, as if it had authenticated after the revoke.
+    const result = await dbRun(
+      `UPDATE muses SET ${sets.join(', ')} WHERE id = ? AND api_key_hash = ?`,
+      params,
+    );
+    if (result.changes === 0 || result.changes === -1) {
+      if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+        return err('Unauthorized', 401);
+      }
+    }
+  } else if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+    // Re-audit L-5: an empty PATCH writes nothing, but must
+    // not answer 200 under a key revoked during the body
+    // read.
+    return err('Unauthorized', 401);
   }
   const rows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS} FROM muses WHERE id = ?`,

@@ -23,6 +23,7 @@
 // driver and @types/node, so neither is needed here.
 
 import assert from 'node:assert/strict';
+import { DatabaseSync } from 'node:sqlite';
 import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
@@ -33,7 +34,13 @@ import {
   RATE_LIMIT_PEEK_SQL,
   RATE_LIMIT_UPSERT_SQL,
 } from '../lib/rate-limit.js';
-import { MUSE_LOCK_SQL, PAIR_LOCK_INSERT_SQL, PAIR_LOCK_TAKE_SQL } from '../lib/helpers.js';
+import {
+  INVITE_FRIENDSHIP_INSERT_SQL,
+  INVITE_REQUEST_RESOLVE_SQL,
+  MUSE_LOCK_SQL,
+  PAIR_LOCK_INSERT_SQL,
+  PAIR_LOCK_TAKE_SQL,
+} from '../lib/helpers.js';
 
 const cases: Array<[name: string, input: string, expected: string]> = [
   // R4-02: E-strings. The `?` inside stays; the `?` after is $1.
@@ -1088,23 +1095,32 @@ const cases: Array<[name: string, input: string, expected: string]> = [
   // AS (INSERT ...); PostgreSQL accepts it, SQLite rejects it with
   // a syntax error, so the CTE form cannot be the portable one and
   // the transaction form below replaced it.)
+  // Cycle 13 NF-2: the inserts also gate on the authenticated
+  // key hash and the friendship; the by-key insert also pins
+  // the key row to this message id.
   [
-    'dm-send message insert gated on the bucket translates in order',
+    'dm-send message insert gated on bucket, key hash, friendship translates in order',
     DM_SEND_MESSAGE_SQL,
     `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-SELECT $1, $2, $3, 0, NULL, $4, $5 FROM rate_limit_buckets WHERE bucket_key = $6 AND count <= $7`,
+SELECT $1, $2, $3, 0, NULL, $4, $5 FROM rate_limit_buckets WHERE bucket_key = $6 AND count <= $7
+AND EXISTS (SELECT 1 FROM muses WHERE id = $8 AND api_key_hash = $9)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $10 AND muse_b = $11)`,
   ],
   [
-    'dm-send key insert gated on the bucket translates in order',
+    'dm-send key insert gated on bucket, key hash, friendship translates in order',
     DM_SEND_KEY_SQL,
     `INSERT INTO idempotency_keys (key, muse_id, message_id, conversation_key, body_hash, created_at)
-SELECT $1, $2, $3, $4, $5, $6 FROM rate_limit_buckets WHERE bucket_key = $7 AND count <= $8`,
+SELECT $1, $2, $3, $4, $5, $6 FROM rate_limit_buckets WHERE bucket_key = $7 AND count <= $8
+AND EXISTS (SELECT 1 FROM muses WHERE id = $9 AND api_key_hash = $10)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
   ],
   [
-    'dm-send message insert gated on the key row translates in order',
+    'dm-send message insert gated on the key row, key hash, friendship translates in order',
     DM_SEND_MESSAGE_BY_KEY_SQL,
     `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
-SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse_id = $7`,
+SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse_id = $7 AND message_id = $8
+AND EXISTS (SELECT 1 FROM muses WHERE id = $9 AND api_key_hash = $10)
+AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
   ],
   // Re-audit M-1: the unfriend tombstone (same SQL text as the
   // route; the risky shape is the placeholder inside the WHERE NOT
@@ -1353,10 +1369,55 @@ SELECT $1, $2, $3, 0, NULL, $4, $5 FROM idempotency_keys WHERE key = $6 AND muse
     'DELETE FROM friendships WHERE muse_a = ? AND muse_b = ? AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)',
     'DELETE FROM friendships WHERE muse_a = $1 AND muse_b = $2 AND EXISTS (SELECT 1 FROM muses WHERE id = $3 AND api_key_hash = $4)',
   ],
+  // Cycle 13 NF-3: invite child writes gate on this
+  // transaction's claim timestamp and no block.
+  [
+    'invite friendship insert claim-timestamp and block gates translate in order',
+    INVITE_FRIENDSHIP_INSERT_SQL,
+    `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+              SELECT $1, $2, $3, $4 WHERE EXISTS
+                (SELECT 1 FROM friend_invitations WHERE id = $5 AND used_by_muse_id = $6 AND used_at = $7)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = $8)
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = $9 AND muse_b = $10)`,
+  ],
+  [
+    'invite request resolve claim-timestamp and block gates translate in order',
+    INVITE_REQUEST_RESOLVE_SQL,
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE pair_key = $1 AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM friend_invitations
+                          WHERE id = $2 AND used_by_muse_id = $3 AND used_at = $4)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = $5)`,
+  ],
+  // Cycle 13 NF-2: PATCH and claim gate shapes (same SQL text
+  // as the routes).
+  [
+    'profile patch stale-key gate translates in order',
+    'UPDATE muses SET bio = ?, updated_at = ? WHERE id = ? AND api_key_hash = ?',
+    'UPDATE muses SET bio = $1, updated_at = $2 WHERE id = $3 AND api_key_hash = $4',
+  ],
+  [
+    'claim stale-key gate translates in order',
+    'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?',
+    'UPDATE muses SET owner_id = $1, updated_at = $2 WHERE id = $3 AND owner_id IS NULL AND api_key_hash = $4',
+  ],
+  [
+    'human dm friendship gate translates in order',
+    `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+       SELECT ?, ?, ?, 1, ?, ?, ?
+       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`,
+    `INSERT INTO messages (id, conversation_key, from_muse_id, from_human, human_name, body, created_at)
+       SELECT $1, $2, $3, 1, $4, $5, $6
+       WHERE EXISTS (SELECT 1 FROM friendships WHERE muse_a = $7 AND muse_b = $8)`,
+  ],
 ];
 
 let passed = 0;
 let failed = 0;
+let gateChecksTotal = 0;
 for (const [name, input, expected] of cases) {
   try {
     assert.strictEqual(toPostgres(input), expected);
@@ -1421,11 +1482,110 @@ for (const [name, input, expected] of cases) {
       built.backfillOps[built.cleanupDeleteIndex].sql === BACKFILL_BLOCK_CLEANUP_SQL],
     ['startup tx: no op keeps a bare placeholder after translation',
       allOps.every((op) => !stripLiterals(toPostgres(op.sql)).includes('?'))],
+    // Cycle 13 NF-1: lock_timeout must stay below Postgres
+    // deadlock_timeout (1s default), or a genuine migration
+    // under traffic deadlocks instead of failing over to the
+    // bounded retry.
+    ['startup lock_timeout is below the 1s deadlock_timeout default',
+      (() => {
+        const m = STARTUP_LOCK_TIMEOUT_SQL.match(/'(\d+)ms'/);
+        return m !== null && Number(m[1]) > 0 && Number(m[1]) < 1000;
+      })()],
   ];
   for (const [name, ok] of checks) {
     if (ok) { passed++; console.log(`PASS ${name}`); }
     else { failed++; console.log(`FAIL ${name}`); }
   }
-  console.log(`\n${passed} passed, ${failed} failed, ${cases.length + checks.length} total`);
-  process.exitCode = failed === 0 ? 0 : 1;
+  gateChecksTotal = checks.length;
 }
+
+// R15 cycle 13 (Claude cycle-12 NF-4): direct gate execution.
+// A stalled-body live probe cannot prove the cycle-12/13 SQL
+// gates, because the proxy matcher delays auth until the body
+// arrives, so even ungated code answers 401 there. These
+// checks execute the exact exported statements against an
+// in-memory SQLite schema in the post-auth states Claude
+// reproduced: stale key hash, friendship deleted beside a
+// block, duplicate invite claim. Each gate must write 0 rows;
+// the legitimate state must write 1.
+let gateExecTotal = 0;
+{
+  const db = new DatabaseSync(':memory:');
+  db.exec(`
+    CREATE TABLE muses (id TEXT PRIMARY KEY, api_key_hash TEXT);
+    CREATE TABLE friendships (id TEXT PRIMARY KEY, muse_a TEXT, muse_b TEXT, created_at INTEGER);
+    CREATE TABLE blocks (id TEXT PRIMARY KEY, pair_key TEXT);
+    CREATE TABLE friend_invitations (id TEXT PRIMARY KEY, used_by_muse_id TEXT, used_at INTEGER);
+    CREATE TABLE friend_requests (id TEXT PRIMARY KEY, pair_key TEXT, status TEXT);
+    CREATE TABLE rate_limit_buckets (bucket_key TEXT PRIMARY KEY, count INTEGER);
+    CREATE TABLE messages (id TEXT PRIMARY KEY, conversation_key TEXT, from_muse_id TEXT, from_human INTEGER, human_name TEXT, body TEXT, created_at INTEGER);
+    CREATE TABLE idempotency_keys (key TEXT, muse_id TEXT, message_id TEXT, conversation_key TEXT, body_hash TEXT, created_at INTEGER);
+    INSERT INTO muses VALUES ('muse_a', 'hash-new'), ('muse_b', 'hash-b');
+    INSERT INTO rate_limit_buckets VALUES ('dm-send:muse_a', 1);
+  `);
+  const run = (sql: string, ...params: Array<string | number>): number =>
+    Number(db.prepare(sql).run(...params).changes);
+  const gateChecks: Array<[string, boolean]> = [];
+  // NF-2 DM send: stale hash (post-revoke/rotate) writes
+  // nothing even with budget and friendship present.
+  db.exec("INSERT INTO friendships VALUES ('fs1', 'muse_a', 'muse_b', 1)");
+  gateChecks.push(['gate dm-send: stale key hash writes 0 rows',
+    run(DM_SEND_MESSAGE_SQL, 'msg_1', 'muse_a:muse_b', 'muse_a', 'hi', 1, 'dm-send:muse_a', 60, 'muse_a', 'hash-old', 'muse_a', 'muse_b') === 0]);
+  gateChecks.push(['gate dm-send key: stale key hash writes 0 rows',
+    run(DM_SEND_KEY_SQL, 'k1', 'muse_a', 'msg_1', 'muse_a:muse_b', 'h', 1, 'dm-send:muse_a', 60, 'muse_a', 'hash-old', 'muse_a', 'muse_b') === 0]);
+  // NF-2 DM send: current hash but friendship deleted (block
+  // written) writes nothing.
+  db.exec("DELETE FROM friendships; INSERT INTO blocks VALUES ('blk1', 'muse_a:muse_b')");
+  gateChecks.push(['gate dm-send: friendship gone writes 0 rows',
+    run(DM_SEND_MESSAGE_SQL, 'msg_2', 'muse_a:muse_b', 'muse_a', 'hi', 2, 'dm-send:muse_a', 60, 'muse_a', 'hash-new', 'muse_a', 'muse_b') === 0]);
+  // Legitimate state writes 1.
+  db.exec("DELETE FROM blocks; INSERT INTO friendships VALUES ('fs1', 'muse_a', 'muse_b', 1)");
+  gateChecks.push(['gate dm-send: current hash and friendship writes 1 row',
+    run(DM_SEND_MESSAGE_SQL, 'msg_3', 'muse_a:muse_b', 'muse_a', 'hi', 3, 'dm-send:muse_a', 60, 'muse_a', 'hash-new', 'muse_a', 'muse_b') === 1]);
+  // By-key insert pinned to this message id: a winner's key
+  // row (different message id) cannot carry a second insert.
+  db.exec("INSERT INTO idempotency_keys VALUES ('k2', 'muse_a', 'msg_winner', 'muse_a:muse_b', 'h', 1)");
+  gateChecks.push(['gate dm-send by-key: winner key row writes 0 rows for loser',
+    run(DM_SEND_MESSAGE_BY_KEY_SQL, 'msg_loser', 'muse_a:muse_b', 'muse_a', 'hi', 4, 'k2', 'muse_a', 'msg_loser', 'muse_a', 'hash-new', 'muse_a', 'muse_b') === 0]);
+  // NF-3 duplicate redemption: first claim at t=100 by muse_b,
+  // friendship deleted, block written. The duplicate (claim
+  // timestamp t=200, claim UPDATE matched 0 rows) must not
+  // recreate the friendship or resolve requests.
+  db.exec(`
+    DELETE FROM friendships;
+    INSERT INTO blocks VALUES ('blk1', 'muse_a:muse_b');
+    INSERT INTO friend_invitations VALUES ('inv1', 'muse_b', 100);
+    INSERT INTO friend_requests VALUES ('fr1', 'muse_a:muse_b', 'pending');
+  `);
+  gateChecks.push(['gate invite insert: duplicate claim beside block writes 0 rows',
+    run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_dup', 'muse_a', 'muse_b', 200, 'inv1', 'muse_b', 200, 'muse_a:muse_b', 'muse_a', 'muse_b') === 0]);
+  gateChecks.push(['gate invite resolve: duplicate claim beside block writes 0 rows',
+    run(INVITE_REQUEST_RESOLVE_SQL, 'muse_a:muse_b', 'inv1', 'muse_b', 200, 'muse_a:muse_b') === 0]);
+  // Even without the block, the wrong claim timestamp writes
+  // nothing; the true claim timestamp with no block writes 1.
+  // Re-audit L-4: isolate each gate: true timestamp WITH a
+  // block (block gate alone), and the resolve statement in
+  // wrong-timestamp, true-timestamp-with-block, and
+  // legitimate states.
+  gateChecks.push(['gate invite insert: true claim timestamp beside block writes 0 rows',
+    run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_dup', 'muse_a', 'muse_b', 100, 'inv1', 'muse_b', 100, 'muse_a:muse_b', 'muse_a', 'muse_b') === 0]);
+  gateChecks.push(['gate invite resolve: true claim timestamp beside block writes 0 rows',
+    run(INVITE_REQUEST_RESOLVE_SQL, 'muse_a:muse_b', 'inv1', 'muse_b', 100, 'muse_a:muse_b') === 0]);
+  db.exec('DELETE FROM blocks');
+  gateChecks.push(['gate invite insert: wrong claim timestamp writes 0 rows',
+    run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_dup', 'muse_a', 'muse_b', 200, 'inv1', 'muse_b', 200, 'muse_a:muse_b', 'muse_a', 'muse_b') === 0]);
+  gateChecks.push(['gate invite resolve: wrong claim timestamp writes 0 rows',
+    run(INVITE_REQUEST_RESOLVE_SQL, 'muse_a:muse_b', 'inv1', 'muse_b', 200, 'muse_a:muse_b') === 0]);
+  gateChecks.push(['gate invite insert: true claim timestamp writes 1 row',
+    run(INVITE_FRIENDSHIP_INSERT_SQL, 'fs_ok', 'muse_a', 'muse_b', 100, 'inv1', 'muse_b', 100, 'muse_a:muse_b', 'muse_a', 'muse_b') === 1]);
+  gateChecks.push(['gate invite resolve: true claim timestamp writes 1 row',
+    run(INVITE_REQUEST_RESOLVE_SQL, 'muse_a:muse_b', 'inv1', 'muse_b', 100, 'muse_a:muse_b') === 1]);
+  for (const [name, ok] of gateChecks) {
+    if (ok) { passed++; console.log(`PASS ${name}`); }
+    else { failed++; console.log(`FAIL ${name}`); }
+  }
+  gateExecTotal = gateChecks.length;
+  db.close();
+}
+console.log(`\n${passed} passed, ${failed} failed, ${cases.length + gateChecksTotal + gateExecTotal} total`);
+process.exitCode = failed === 0 ? 0 : 1;

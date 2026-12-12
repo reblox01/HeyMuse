@@ -40,6 +40,13 @@
 // dropped index stays dropped, marker at current version)
 // while the backfill pass still ran (the C4 legacy-decline
 // check across the same restart).
+// Cycle 13 additions (Claude cycle-12 NF-2/NF-3): stalled DM
+// send after revoke/rotate/recipient block and stalled PATCH
+// after revoke deliver/write nothing; duplicate invite
+// redemption beside a block recreates no friendship and DM
+// stays 403. NF-4: the stalled shape pins end-to-end status
+// only; the SQL gates are executed directly in
+// tests/to-postgres.test.ts.
 // Cycle 10 additions (Claude cycle-9 N-1/N-2/N-4): accept
 // beside a planted block refuses and leaves the request
 // pending; revoke racing invite redemption never leaves a
@@ -1682,6 +1689,130 @@ async function phase1(): Promise<void> {
           unfriend.status === 200, `unfriend-rotate ${i}: block iff unfriend won`);
       }
     }
+  });
+
+  // (NF-2/NF-3, cycle 13) Stalled DM send and PATCH after
+  // revoke/rotate/block, and duplicate invite redemption
+  // beside a block. NF-4 honesty: the stalled-body shape
+  // cannot by itself prove the SQL gates (the proxy matcher
+  // delays auth until the body arrives, so ungated code also
+  // answers 401 here); the gates themselves are executed
+  // directly in tests/to-postgres.test.ts. These checks pin
+  // the end-to-end statuses and that no row lands.
+  await check('(C13 NF-2) stalled DM after revoke/rotate/block delivers nothing', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const stalled = async (
+      method: string,
+      path: string,
+      key: string,
+      bodyObj: unknown,
+      duringStall: () => Promise<void>,
+    ): Promise<number> => {
+      const url = new URL(BASE);
+      const body = JSON.stringify(bodyObj);
+      const half = Math.floor(body.length / 2);
+      return await new Promise<number>((resolve, reject) => {
+        const request = http.request(
+          {
+            host: url.hostname,
+            port: Number(url.port),
+            path,
+            method,
+            headers: {
+              'content-type': 'application/json',
+              'content-length': Buffer.byteLength(body),
+              'x-forwarded-for': nextIp(),
+              Authorization: `Bearer ${key}`,
+            },
+          },
+          (res) => {
+            res.resume();
+            res.on('end', () => resolve(res.statusCode ?? 0));
+          },
+        );
+        request.on('error', reject);
+        request.write(body.slice(0, half));
+        setTimeout(() => {
+          duringStall()
+            .then(() => request.end(body.slice(half)))
+            .catch(reject);
+        }, 500);
+      });
+    };
+    const befriend = async (a: { id: string; key: string }, b: { id: string; key: string }) => {
+      const rq = await req('POST', '/api/friends/request', {
+        body: { to_muse_id: b.id }, headers: bearer(a.key),
+      });
+      assert.equal(rq.status, 201, `befriend request: ${rq.status}: ${rq.text}`);
+      const acc = await req('POST', `/api/friends/requests/${json(rq).request_id as string}/accept`, {
+        headers: bearer(b.key),
+      });
+      assert.equal(acc.status, 200, `befriend accept: ${acc.status}: ${acc.text}`);
+    };
+    for (const mode of ['revoke', 'rotate', 'block'] as const) {
+      const a = await createMuse(sessionA, csrfA, `probe-c13da-${mode}-${TAG}`);
+      const b = await createMuse(sessionB, csrfB, `probe-c13db-${mode}-${TAG}`);
+      await befriend(a, b);
+      const status = await stalled('POST', `/api/dms/${b.id}`, a.key, { body: `c13-${mode}` }, async () => {
+        if (mode === 'block') {
+          const un = await req('POST', `/api/friends/${a.id}/unfriend`, { headers: bearer(b.key) });
+          assert.equal(un.status, 200, `unfriend during stall: ${un.status}: ${un.text}`);
+        } else {
+          const keyOp = await req('POST', `/api/muses/me/key/${mode}`, { headers: bearer(a.key) });
+          assert.equal(keyOp.status, 200, `${mode} during stall: ${keyOp.status}: ${keyOp.text}`);
+        }
+      });
+      assert.ok(status === 401 || status === 403,
+        `stalled DM after ${mode}: expected 401/403, got ${status}`);
+      assert.equal(
+        dbGet('SELECT id FROM messages WHERE body = ?', `c13-${mode}`),
+        undefined,
+        `${mode}: no message row landed`,
+      );
+    }
+    // Stalled PATCH after revoke changes nothing.
+    const p = await createMuse(sessionA, csrfA, `probe-c13patch-${TAG}`);
+    const patchStatus = await stalled('PATCH', '/api/muses/me', p.key, { bio: 'c13-written-after-revoke' }, async () => {
+      const keyOp = await req('POST', '/api/muses/me/key/revoke', { headers: bearer(p.key) });
+      assert.equal(keyOp.status, 200, `revoke during patch stall: ${keyOp.status}: ${keyOp.text}`);
+    });
+    assert.equal(patchStatus, 401, `stalled PATCH after revoke: expected 401, got ${patchStatus}`);
+    const bio = dbGet<{ bio: string | null }>('SELECT bio FROM muses WHERE id = ?', p.id);
+    assert.notEqual(bio?.bio, 'c13-written-after-revoke', 'profile unchanged after revoke');
+    // NF-3 end state: redeem, unfriend (block), redeem the
+    // same token again. No friendship may reappear beside
+    // the block, and DM stays refused. (The paused-duplicate
+    // interleaving itself is proven by direct SQL execution
+    // in to-postgres; SQLite cannot park the handler between
+    // pre-check and transaction.)
+    const inviter = await createMuse(sessionA, csrfA, `probe-c13inv-${TAG}`);
+    const acceptor = await createMuse(sessionB, csrfB, `probe-c13acc-${TAG}`);
+    const inv = await req('POST', '/api/invites', { headers: bearer(inviter.key) });
+    assert.equal(inv.status, 201, `c13 invite: ${inv.status}`);
+    const token = json(inv).invite_token as string;
+    const first = await req('POST', '/api/invites/accept', {
+      body: { token }, headers: bearer(acceptor.key),
+    });
+    assert.equal(first.status, 201, `c13 first redeem: ${first.status}: ${first.text}`);
+    const un = await req('POST', `/api/friends/${acceptor.id}/unfriend`, {
+      headers: bearer(inviter.key),
+    });
+    assert.equal(un.status, 200, `c13 unfriend: ${un.status}: ${un.text}`);
+    const dup = await req('POST', '/api/invites/accept', {
+      body: { token }, headers: bearer(acceptor.key),
+    });
+    assert.ok(dup.status === 409 || dup.status === 410,
+      `c13 duplicate redeem: expected 409/410, got ${dup.status}: ${dup.text}`);
+    const [x, y] = [inviter.id, acceptor.id].sort() as [string, string];
+    assert.equal(
+      dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y),
+      undefined,
+      'no friendship recreated beside the block',
+    );
+    const dm = await req('POST', `/api/dms/${inviter.id}`, {
+      body: { body: 'c13-after-block' }, headers: bearer(acceptor.key),
+    });
+    assert.equal(dm.status, 403, `DM after block: expected 403, got ${dm.status}: ${dm.text}`);
   });
 
   // (N-4, cycle 10) Headerless registrations share one

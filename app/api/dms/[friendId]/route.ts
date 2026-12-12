@@ -1,6 +1,7 @@
 import { dbQuery, dbRun, dbTransaction, isUniqueViolation } from '@/lib/db';
 import {
   areFriends,
+  authenticatedKeyStillCurrent,
   conversationKey,
   dbErrorResponse,
   err,
@@ -9,6 +10,7 @@ import {
   isPlainObject,
   isValidMuseId,
   json,
+  museLockOp,
   newId,
   sha256Hex,
 } from '@/lib/helpers';
@@ -208,6 +210,12 @@ export async function POST(req: Request, { params }: Ctx) {
   if (idemKey) {
     const prior = await findIdempotentMessage(idemKey, me.id);
     if (prior) {
+      // Cycle 13 re-audit L-5: a replay writes nothing, but
+      // it still answers 201, so re-check key currency after
+      // the body read like the gated insert does.
+      if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+        return err('Unauthorized', 401);
+      }
       const conflict = bindingConflict(prior, convKey, bodyHash);
       if (conflict) return conflict;
       return json(prior.message, 201);
@@ -225,28 +233,36 @@ export async function POST(req: Request, { params }: Ctx) {
   const upsertParams = [bucketKey, now + windowMs, now, now, now + windowMs];
   try {
     // One transaction (see DM_SEND_*_SQL in lib/rate-limit.ts):
-    // the upsert, then the inserts gated in SQL on the rows it just
-    // wrote. The last op's `changes` says whether the message
-    // landed (1) or the budget was exhausted (0). On Neon changes
-    // can be -1 (unknown), so verify with a follow-up read by id
-    // (the N-R4-04 pattern) instead of trusting it.
+    // the sender's muse-row lock first (cycle 13 NF-2, so the
+    // send serialises against revoke/rotate/unfriend, which
+    // all lock that row), then the upsert, then the inserts
+    // gated in SQL on the bucket, the authenticated key still
+    // being current, and the friendship still existing. The
+    // last op's `changes` says whether the message landed (1)
+    // or a gate refused it (0). On Neon changes can be -1
+    // (unknown), so verify with a follow-up read by id (the
+    // N-R4-04 pattern) instead of trusting it.
+    const [museA, museB] = [me.id, friendId].sort();
+    const gateParams = [me.id, me.api_key_hash, museA, museB];
     const ops = idemKey
       ? [
+          museLockOp(me.id),
           { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
           {
             sql: DM_SEND_KEY_SQL,
-            params: [idemKey, me.id, id, convKey, bodyHash, createdAt, bucketKey, limit],
+            params: [idemKey, me.id, id, convKey, bodyHash, createdAt, bucketKey, limit, ...gateParams],
           },
           {
             sql: DM_SEND_MESSAGE_BY_KEY_SQL,
-            params: [id, convKey, me.id, trimmed, createdAt, idemKey, me.id],
+            params: [id, convKey, me.id, trimmed, createdAt, idemKey, me.id, id, ...gateParams],
           },
         ]
       : [
+          museLockOp(me.id),
           { sql: RATE_LIMIT_UPSERT_SQL, params: upsertParams },
           {
             sql: DM_SEND_MESSAGE_SQL,
-            params: [id, convKey, me.id, trimmed, createdAt, bucketKey, limit],
+            params: [id, convKey, me.id, trimmed, createdAt, bucketKey, limit, ...gateParams],
           },
         ];
     const results = await dbTransaction(ops);
@@ -257,6 +273,17 @@ export async function POST(req: Request, { params }: Ctx) {
       inserted = check.length > 0;
     }
     if (!inserted) {
+      // Cycle 13 NF-2: a refused insert is a stale key (401)
+      // or a friendship that ended after the pre-check (403)
+      // before it is a budget exhaustion (429), mirroring the
+      // cycle-12 gate semantics. The budget increment stands
+      // either way (denied attempts increment, as everywhere).
+      if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+        return err('Unauthorized', 401);
+      }
+      if (!(await areFriends(me.id, friendId))) {
+        return err('You must be friends to message this Muse', 403);
+      }
       // Budget exhausted: peek (never increments) for Retry-After.
       const peek = await peekRateLimit(bucketKey, limit, windowMs);
       return rateLimited(peek.retryAfterSec);
@@ -275,6 +302,9 @@ export async function POST(req: Request, { params }: Ctx) {
         }
       }
       if (prior) {
+        if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
+          return err('Unauthorized', 401);
+        }
         const conflict = bindingConflict(prior, convKey, bodyHash);
         if (conflict) return conflict;
         return json(prior.message, 201);

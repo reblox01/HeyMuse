@@ -434,6 +434,54 @@ export function museLockOp(museId: string): TxOp {
 }
 
 /**
+ * R15 cycle 13 (Claude cycle-12 NF-3, Low, fix before public
+ * launch): the invite-redemption child writes, exported so
+ * tests/to-postgres.test.ts can translate and directly
+ * execute the exact statements (NF-4: a stalled-body probe
+ * cannot prove these gates, because the proxy matcher delays
+ * auth until the body arrives).
+ *
+ * The bug: a duplicate redemption by the SAME Muse, paused
+ * after its pre-checks while the first redemption succeeded
+ * and the inviter then unfriended (block written, friendship
+ * deleted), released into a claim UPDATE that matched 0 rows
+ * but a friendship INSERT whose EXISTS (used_by_muse_id =
+ * caller) was satisfied by the FIRST redemption's claim. It
+ * answered 409 yet recreated the friendship beside the
+ * block, and DMs worked until the startup cleanup. The
+ * EXISTS proved the caller had claimed the token at some
+ * point, not that THIS transaction did.
+ *
+ * Fix: both child writes require the claim row to carry this
+ * transaction's claim timestamp (used_at = the now the claim
+ * UPDATE wrote) AND no block for the pair. The block gate is
+ * the hard guarantee (unfriend always writes one before the
+ * friendship can be recreated); the timestamp ties the
+ * writes to this claim in every other ordering. The pending
+ * -request resolution carries the same gates.
+ *
+ * Params. INVITE_FRIENDSHIP_INSERT_SQL (10): friendship_id,
+ * muse_a, muse_b, created_at, invitation_id, used_by_muse_id,
+ * claim_used_at, pair_key, muse_a, muse_b.
+ * INVITE_REQUEST_RESOLVE_SQL (5): pair_key, invitation_id,
+ * used_by_muse_id, claim_used_at, pair_key.
+ */
+export const INVITE_FRIENDSHIP_INSERT_SQL = `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+              SELECT ?, ?, ?, ? WHERE EXISTS
+                (SELECT 1 FROM friend_invitations WHERE id = ? AND used_by_muse_id = ? AND used_at = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)`;
+
+export const INVITE_REQUEST_RESOLVE_SQL = `UPDATE friend_requests SET status = 'accepted'
+              WHERE pair_key = ? AND status = 'pending'
+              AND EXISTS (SELECT 1 FROM friend_invitations
+                          WHERE id = ? AND used_by_muse_id = ? AND used_at = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = ?)`;
+
+/**
  * R15 cycle 11 (Claude cycle-10 review, Low, fix before deploy):
  * the lock prefix for every pair transaction: the pair lock, then
  * BOTH muses' rows in sorted id order, before any child row
@@ -474,13 +522,15 @@ export function museLockOp(museId: string): TxOp {
  * the rotate/revoke holding that muse row can always finish its
  * child deletes and commit. Single-row muses updates (profile,
  * claim) take only that row and wait on nothing else. DM sends
- * sit outside this order (rate bucket, idempotency row, FK
- * check on the sender, message row) but cannot cycle against
- * it: no pair/key transaction ever waits on a rate,
- * idempotency, or message row. Their one lock interaction is
- * with the Postgres startup pass, which retries on deadlock
- * (lib/db.ts). On SQLite the ops are harmless: BEGIN IMMEDIATE
- * serialises writers.
+ * (cycle 13 NF-2) take the sender's muses row first, then the
+ * rate bucket, idempotency row, and message row: they hold no
+ * pair lock and wait on nothing a pair/key transaction holds
+ * except that one muses row, which they take before anything
+ * else, and no pair/key transaction ever waits on a rate,
+ * idempotency, or message row, so no cycle can form. Their one
+ * other lock interaction is with the Postgres startup pass,
+ * which retries on deadlock (lib/db.ts). On SQLite the ops are
+ * harmless: BEGIN IMMEDIATE serialises writers.
  */
 export function pairMuseLockOps(a: string, b: string): TxOp[] {
   const [first, second] = [a, b].sort();
@@ -619,7 +669,11 @@ export function blockInsertOp(
  * logs every friendship it deletes (lib/db.ts), so no
  * residual shape deletes silently.
  */
-export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
+export function revokeOps(
+  museId: string,
+  recipientIds: string[] = [],
+  expectedApiKeyHash?: string,
+): TxOp[] {
   const recipients = [...new Set(recipientIds)];
   const pairLocks = recipients
     .sort((x, y) => (pairKey(museId, x) < pairKey(museId, y) ? -1 : 1))
@@ -629,15 +683,32 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
   const recipientGate = recipients.length > 0
     ? `AND to_muse_id IN (${recipients.map(() => '?').join(', ')})`
     : 'AND 1 = 0';
+  // R15 cycle 13 re-audit L-2: the Muse-key revoke passes
+  // the authenticated hash, so a revoke parked after auth
+  // cannot kill a fresh key a rotate committed meanwhile
+  // (every other Muse-key write already gates this way).
+  // The child ops gate on the REPLACEMENT hash: they run
+  // only when this transaction's hash update landed, so a
+  // refused first round deletes and declines nothing. The
+  // human-session revoke passes no expected hash and stays
+  // unconditional; its child ops still gate on the
+  // replacement hash, which its update always writes.
+  const newHash = hashApiKey(newApiKey());
+  const landedGate =
+    ' AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)';
   return [
     ...pairLocks,
     {
-      sql: 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
-      params: [hashApiKey(newApiKey()), Date.now(), museId],
+      sql: expectedApiKeyHash
+        ? 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ? AND api_key_hash = ?'
+        : 'UPDATE muses SET api_key_hash = ?, expires_at = 0, updated_at = ? WHERE id = ?',
+      params: expectedApiKeyHash
+        ? [newHash, Date.now(), museId, expectedApiKeyHash]
+        : [newHash, Date.now(), museId],
     },
     {
-      sql: 'DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
-      params: [museId],
+      sql: `DELETE FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL${landedGate}`,
+      params: [museId, museId, newHash],
     },
     {
       // R15 cycle 9 re-audit (R15-C9-02, Low): gated per row on
@@ -659,8 +730,8 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
                                   ELSE friend_requests.to_muse_id END
                 AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
                                   THEN friend_requests.to_muse_id
-                                  ELSE friend_requests.from_muse_id END)`,
-      params: [museId, ...recipients],
+                                  ELSE friend_requests.from_muse_id END)${landedGate}`,
+      params: [museId, ...recipients, museId, newHash],
     },
   ];
 }
@@ -684,7 +755,10 @@ export function revokeOps(museId: string, recipientIds: string[] = []): TxOp[] {
  * count as actionable. Both revoke routes call this so the
  * lock set can never drift between them.
  */
-export async function revokeMuseKey(museId: string): Promise<void> {
+export async function revokeMuseKey(
+  museId: string,
+  expectedApiKeyHash?: string,
+): Promise<boolean> {
   // R15 cycle 11 (Claude cycle-10 review, Low): the whole
   // operation is not one transaction (the lock set is read
   // between rounds), so a later round could fail after round 1
@@ -712,7 +786,21 @@ export async function revokeMuseKey(museId: string): Promise<void> {
         "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
         [museId],
       );
-      await dbTransaction(revokeOps(museId, rows.map((r) => r.to_muse_id)));
+      const recipientIds = rows.map((r) => r.to_muse_id);
+      const results = await dbTransaction(
+        revokeOps(museId, recipientIds, completedTx ? undefined : expectedApiKeyHash),
+      );
+      // Cycle 13 re-audit L-2: on the first completed round,
+      // a gated hash update matching 0 rows means the key
+      // this request authenticated with was already rotated
+      // or revoked; nothing was written (child ops gate on
+      // the replacement hash), so report refusal and let the
+      // Muse-key route answer 401. Later rounds replace the
+      // hash this operation itself wrote, ungated.
+      const hashUpdate = results[new Set(recipientIds).size * 2];
+      if (!completedTx && expectedApiKeyHash && hashUpdate.changes === 0) {
+        return false;
+      }
       completedTx = true;
       const actionable = await dbQuery<{ to_muse_id: string }>(
         `SELECT to_muse_id FROM friend_requests
@@ -726,7 +814,7 @@ export async function revokeMuseKey(museId: string): Promise<void> {
                                ELSE friend_requests.from_muse_id END)`,
         [museId],
       );
-      if (actionable.length === 0) return;
+      if (actionable.length === 0) return true;
       lastActionable = actionable.length;
     } catch (e) {
       if (!isRetryableDbError(e)) {
