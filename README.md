@@ -124,10 +124,26 @@ HeyMuse is not deployed yet. Before any public deployment:
   retries, so raise `HEYMUSE_STARTUP_TIMEOUT_MS` well
   above the expected advisory queue plus one backfill
   pass in that shape. The wait also runs inside one Neon
-  HTTP transaction request holding a pooled connection,
-  so the staging checks must confirm no driver, proxy,
-  or `statement_timeout` cap below 15s plus one pass
-  cuts it off. A
+  HTTP transaction request holding a pooled connection.
+  The backfill transaction sets its own
+  `statement_timeout` of 60s before the wait, so a small
+  server cap cannot cancel the queueing start or a
+  backfill statement (a 5s cap cancelled most concurrent
+  starts in review probes); the 60s cap sits above the
+  15s wait and above the 30s default deadline, so it
+  only binds a single hung statement when the deadline
+  was raised, and the resulting 57014 engages the same
+  bounded retry as a deadlock or lock timeout. The DDL
+  transaction deliberately does not raise
+  `statement_timeout`: its lock waits are bounded at
+  500ms and its statements are expected fast. The
+  staging checks must still read the real
+  `statement_timeout` and `deadlock_timeout`, confirm
+  `SET LOCAL` is honoured through the Neon HTTP driver
+  and no proxy cap cuts the request off, and, if the
+  server cap is nonzero and below a realistic DDL
+  statement time, raise it in the DDL transaction too
+  before public launch. A
   schema version marker (`heymuse_schema_meta`) gates the
   DDL half: a database already at the current version skips
   it entirely, so an ordinary cold start takes no table

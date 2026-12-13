@@ -1,7 +1,7 @@
 // Shared helpers for the HeyMuse API and human pages.
 
 import crypto from 'node:crypto';
-import { dbQuery, dbTransaction, isSqliteBusy, isUniqueViolation, type TxOp } from './db';
+import { dbQuery, dbTransaction, isSqliteBusy, isUniqueViolation, type TxOp, type TxOpResult } from './db';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -976,6 +976,25 @@ export function revokeReplacementLanded(
 }
 
 /**
+ * R15 cycle 15 (Claude cycle-14 C14-1): the transport
+ * revokeMuseKey runs on, injectable so tests can drive the
+ * real function over an in-memory database whose transaction
+ * results report an unknown row count (changes -1, the Neon
+ * null-rowCount shape). Production callers pass nothing and
+ * get dbQuery/dbTransaction; the seam exists because the
+ * unknown-count verification below is otherwise unreachable
+ * in tests (SQLite always reports a definite count), and
+ * mutation checks showed reverting its condition, or not
+ * threading the replacement hash into revokeOps, failed no
+ * test.
+ */
+export type RevokeMuseKeyTransport = {
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  query: <T = any>(sqlText: string, params?: any[]) => Promise<T[]>;
+  transaction: (ops: TxOp[]) => Promise<TxOpResult[]>;
+};
+
+/**
  * R15 cycle 10 (Claude cycle-9 N-2, re-audit R15-C10-01):
  * run the revoke transaction with the pair locks revokeOps
  * takes, retrying with an expanded lock set when a pending
@@ -997,6 +1016,10 @@ export function revokeReplacementLanded(
 export async function revokeMuseKey(
   museId: string,
   expectedApiKeyHash?: string,
+  transport: RevokeMuseKeyTransport = {
+    query: dbQuery,
+    transaction: dbTransaction,
+  },
 ): Promise<boolean> {
   // R15 cycle 11 (Claude cycle-10 review, Low): the whole
   // operation is not one transaction (the lock set is read
@@ -1026,12 +1049,12 @@ export async function revokeMuseKey(
   const replacementApiKeyHash = hashApiKey(newApiKey());
   for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
     try {
-      const rows = await dbQuery<{ to_muse_id: string }>(
+      const rows = await transport.query<{ to_muse_id: string }>(
         "SELECT to_muse_id FROM friend_requests WHERE from_muse_id = ? AND status = 'pending'",
         [museId],
       );
       const recipientIds = rows.map((r) => r.to_muse_id);
-      const results = await dbTransaction(
+      const results = await transport.transaction(
         revokeOps(
           museId,
           recipientIds,
@@ -1053,7 +1076,7 @@ export async function revokeMuseKey(
       // replacement proves that round landed).
       const hashUpdate = results[new Set(recipientIds).size * 2];
       if (!completedTx && expectedApiKeyHash && hashUpdate.changes !== 1) {
-        const stored = await dbQuery<{ api_key_hash: string }>(
+        const stored = await transport.query<{ api_key_hash: string }>(
           'SELECT api_key_hash FROM muses WHERE id = ?',
           [museId],
         );
@@ -1068,7 +1091,7 @@ export async function revokeMuseKey(
         }
       }
       completedTx = true;
-      const actionable = await dbQuery<{ to_muse_id: string }>(
+      const actionable = await transport.query<{ to_muse_id: string }>(
         `SELECT to_muse_id FROM friend_requests
          WHERE from_muse_id = ? AND status = 'pending'
          AND NOT EXISTS (SELECT 1 FROM friendships

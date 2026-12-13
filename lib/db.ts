@@ -1272,6 +1272,28 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      must read statement_timeout beside deadlock_timeout
 //      and run 16+ concurrent cold starts against a
 //      slow-backfill database.
+//      Cycle 15 (Claude cycle-14 C14-2, Informational):
+//      Claude set statement_timeout to 5s on its Postgres
+//      stand-in and 10 of 16 concurrent starts exited with
+//      57014 (query_canceled): the advisory-lock wait is
+//      itself a statement, so a server statement cap below
+//      the 15s lock wait cancels the queueing start no
+//      matter what lock_timeout says, and 57014 was not in
+//      the bounded retry set. Rather than wait for the
+//      staging reading, the backfill transaction now sets
+//      its own statement_timeout first (below), so a small
+//      server cap cannot cancel the queue or a backfill
+//      statement; staging still reads the real value and
+//      confirms SET LOCAL is honoured through the Neon
+//      HTTP driver and that no proxy cap cuts the request.
+//      The DDL transaction deliberately does NOT raise
+//      statement_timeout: its lock waits are already
+//      bounded at 500ms and its statements are expected to
+//      be fast (fresh-database DDL, or a drained migrating
+//      start under the drain rule); if staging shows a
+//      nonzero cap below a realistic DDL statement time,
+//      raise it there too before public launch. 57014
+//      joins the bounded retry below either way.
 // Any change to lib/schema.sql or the startup DDL below MUST
 // bump SCHEMA_VERSION, or current databases skip the new DDL.
 // A marker newer than this code (a rollback) also skips DDL
@@ -1332,6 +1354,20 @@ export const STARTUP_LOCK_TIMEOUT_SQL = "SET LOCAL lock_timeout = '500ms'";
 // STARTUP_LOCK_TIMEOUT_SQL immediately after taking the lock.
 export const STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL =
   "SET LOCAL lock_timeout = '15s'";
+// Cycle 15 C14-2: the backfill transaction's own
+// statement cap, set before the advisory-lock wait. 60s
+// is deliberately above both the 15s advisory wait (the
+// wait statement must not be cancelled by a smaller
+// server cap) and the 30s default startup deadline (the
+// deadline exits the process first, so this cap only
+// binds when an operator raised the deadline for a large
+// database, where it still stops one hung backfill
+// statement running unbounded; the resulting 57014 then
+// engages the bounded retry). It stays set for the
+// backfill statements after the lock: each is capped at
+// 60s, not at whatever small cap the server defaults to.
+export const STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL =
+  "SET LOCAL statement_timeout = '60s'";
 
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
@@ -1392,6 +1428,9 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
   const backfillAdvisoryLockTimeout: TxOp = {
     sql: STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL,
   };
+  const backfillStatementTimeout: TxOp = {
+    sql: STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL,
+  };
   const ddlOps: TxOp[] = [
     lockTimeout,
     lock,
@@ -1405,6 +1444,10 @@ export function buildPostgresStartupOps(schemaStatements: string[]): {
     },
   ];
   const backfillOps: TxOp[] = [
+    // Cycle 15 C14-2: statement cap first, so neither the
+    // advisory-lock wait nor a backfill statement inherits
+    // a small server statement_timeout.
+    backfillStatementTimeout,
     backfillAdvisoryLockTimeout,
     lock,
     lockTimeout,
@@ -1683,15 +1726,25 @@ export function ensureSchema(): Promise<void> {
             return;
           } catch (e) {
             const code = (e as { code?: unknown } | null)?.code;
+            // Cycle 15 C14-2: 57014 (query_canceled) joins
+            // the bounded retry. The backfill transaction
+            // sets its own statement_timeout, so a cancel
+            // now means a proxy/driver cap, an admin cancel,
+            // or a statement that hit the 60s cap; the pass
+            // is idempotent and the attempt bound plus the
+            // startup deadline still cap the total, so a
+            // persistent cancel exits after the same bounded
+            // attempts instead of on the first collision,
+            // and a transient one can still converge.
             if (
-              (code !== '40P01' && code !== '40001' && code !== '55P03') ||
+              (code !== '40P01' && code !== '40001' && code !== '55P03' && code !== '57014') ||
               attempt >= 5
             ) {
               throw e;
             }
             console.warn(
               `[heymuse-startup] startup pass attempt ${attempt} ` +
-                `lost a lock race (${code}); retrying`,
+                `failed with a retryable error (${code}); retrying`,
             );
             await new Promise((resolve) =>
               setTimeout(resolve, 250 * attempt),

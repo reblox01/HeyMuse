@@ -47,6 +47,19 @@
 // stays 403. NF-4: the stalled shape pins end-to-end status
 // only; the SQL gates are executed directly in
 // tests/to-postgres.test.ts.
+// Cycle 15 additions (Claude cycle-14 C14-1): revoke and
+// invite redemption parked PAST their early checks by
+// holding the SQLite write lock from this probe process
+// (WAL reads still run, the handler's transaction waits on
+// BEGIN IMMEDIATE), then rotating the key / planting the
+// friendship inside the held transaction and committing.
+// A stalled body cannot do this: the proxy delays the
+// handler until the body arrives, so the early checks run
+// after the intervening change and answer the same status
+// even with the wiring removed. These two cases are the
+// ones that fail if the Muse revoke route drops the
+// expected hash, or the invite route drops its post-claim
+// already-friends 409 fallback.
 // Cycle 14 addition (Claude cycle-13 C13-3): an invite
 // redemption stalled while a friend request is accepted
 // answers 409 already-friends and leaves the token unused,
@@ -1933,6 +1946,126 @@ async function phase1(): Promise<void> {
     });
     assert.equal(second.status, 409,
       `second claim: expected 409, got ${second.status}: ${second.text}`);
+  });
+
+  // (C15 C14-1) Muse-key revoke parked past auth: the
+  // probe holds the write lock, the revoke handler
+  // authenticates with the current key and waits inside
+  // dbTransaction, the key rotates inside the held
+  // transaction, then the lock releases. The gated hash
+  // update must refuse (401) and the fresh key, the unused
+  // invite, and the outgoing pending request must all
+  // survive. Dropping the expected hash in the route
+  // answers 200 and kills the fresh key instead.
+  await check('(C15 C14-1) revoke parked past auth cannot kill a rotated key', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const owner = await createMuse(sessionA, csrfA, `probe-c15rev-${TAG}`);
+    const peer = await createMuse(sessionB, csrfB, `probe-c15peer-${TAG}`);
+    const inv = await req('POST', '/api/invites', { headers: bearer(owner.key) });
+    assert.equal(inv.status, 201, `c15 invite: ${inv.status}: ${inv.text}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: peer.id }, headers: bearer(owner.key),
+    });
+    assert.equal(rq.status, 201, `c15 request: ${rq.status}: ${rq.text}`);
+    const freshKey = `hm_${crypto.randomBytes(16).toString('hex')}`;
+    const freshHash = crypto.createHash('sha256').update(freshKey).digest('hex');
+    db.exec('BEGIN IMMEDIATE');
+    let committed = false;
+    try {
+      let revokeSettled = false;
+      const revokePromise = req('POST', '/api/muses/me/key/revoke', {
+        headers: bearer(owner.key),
+      }).then((r) => { revokeSettled = true; return r; });
+      // Re-audit cycle 15 Low 1: no positive signal proves
+      // the handler parked (its synchronous busy-wait blocks
+      // the server event loop, so a canary request cannot
+      // answer either; tried, it starves the case past
+      // busy_timeout). Bound the vacuous window instead:
+      // 2s park wait, revoke must still be unsettled, only
+      // then rotate. A handler delayed past the whole wait
+      // would answer 401 at auth and pass vacuously; that
+      // needs a >2s dispatch delay, and busy_timeout (5s)
+      // still leaves 3s margin after the wait.
+      await sleep(2000);
+      assert.equal(revokeSettled, false, 'c15 revoke must still be parked before rotate');
+      db.prepare('UPDATE muses SET api_key_hash = ? WHERE id = ?')
+        .run(freshHash, owner.id);
+      db.exec('COMMIT');
+      committed = true;
+      const revoke = await revokePromise;
+      assert.equal(revoke.status, 401,
+        `c15 parked revoke after rotate: expected 401, got ${revoke.status}: ${revoke.text}`);
+    } finally {
+      if (!committed) { try { db.exec('ROLLBACK'); } catch { /* no tx */ } }
+    }
+    const row = dbGet<{ api_key_hash: string }>(
+      'SELECT api_key_hash FROM muses WHERE id = ?', owner.id);
+    assert.equal(row?.api_key_hash, freshHash, 'fresh key hash intact after parked revoke');
+    const invitesLeft = dbGet<{ c: number }>(
+      'SELECT COUNT(*) AS c FROM friend_invitations WHERE from_muse_id = ? AND used_at IS NULL',
+      owner.id);
+    assert.equal(invitesLeft?.c, 1, 'unused invite survives refused revoke');
+    const request = dbGet<{ status: string }>(
+      'SELECT status FROM friend_requests WHERE from_muse_id = ? AND to_muse_id = ?',
+      owner.id, peer.id);
+    assert.equal(request?.status, 'pending', 'outgoing request survives refused revoke');
+    const freshMe = await req('GET', '/api/muses/me', { headers: bearer(freshKey) });
+    assert.equal(freshMe.status, 200, `fresh key still works: ${freshMe.status}`);
+    const oldMe = await req('GET', '/api/muses/me', { headers: bearer(owner.key) });
+    // 401, or 429 once the failed-auth budget trips: either
+    // way the rotated-away key no longer authenticates.
+    assert.ok(oldMe.status === 401 || oldMe.status === 429,
+      `old key refused: ${oldMe.status}`);
+  });
+
+  // (C15 C14-1) Invite redemption parked past its
+  // pre-checks: same write-lock hold, the friendship is
+  // planted inside the held transaction, then the claim
+  // transaction runs and its friendship gate refuses. The
+  // route must answer the already-friends 409 from its
+  // post-claim fallback (not the spent-token 410) and
+  // leave the token valid for a third Muse. Removing
+  // that fallback answers 410 here; the cycle-14 stalled
+  // case cannot tell, because its 409 comes from the
+  // pre-check.
+  await check('(C15 C14-1) invite claim refused past pre-checks is 409, token stays valid', async () => {
+    const bearer = (key: string) => ({ Authorization: `Bearer ${key}` });
+    const inviter = await createMuse(sessionA, csrfA, `probe-c15inv-${TAG}`);
+    const acceptor = await createMuse(sessionB, csrfB, `probe-c15acc-${TAG}`);
+    const third = await createMuse(sessionB, csrfB, `probe-c15third-${TAG}`);
+    const inv = await req('POST', '/api/invites', { headers: bearer(inviter.key) });
+    assert.equal(inv.status, 201, `c15 invite: ${inv.status}: ${inv.text}`);
+    const token = json(inv).invite_token as string;
+    const [museA, museB] = [inviter.id, acceptor.id].sort() as [string, string];
+    db.exec('BEGIN IMMEDIATE');
+    let committed = false;
+    try {
+      let redeemSettled = false;
+      const redeemPromise = req('POST', '/api/invites/accept', {
+        body: { token }, headers: bearer(acceptor.key),
+      }).then((r) => { redeemSettled = true; return r; });
+      // Same Low 1 bound as the revoke case above.
+      await sleep(2000);
+      assert.equal(redeemSettled, false, 'c15 redeem must still be parked before planting');
+      db.prepare(
+        'INSERT INTO friendships (id, muse_a, muse_b, created_at) VALUES (?, ?, ?, ?)',
+      ).run(`fs_${crypto.randomBytes(8).toString('hex')}`, museA, museB, Date.now());
+      db.exec('COMMIT');
+      committed = true;
+      const redeem = await redeemPromise;
+      assert.equal(redeem.status, 409,
+        `c15 parked redeem beside friendship: expected 409, got ${redeem.status}: ${redeem.text}`);
+    } finally {
+      if (!committed) { try { db.exec('ROLLBACK'); } catch { /* no tx */ } }
+    }
+    const inviteRow = dbGet<{ used_at: number | null }>(
+      'SELECT used_at FROM friend_invitations WHERE from_muse_id = ?', inviter.id);
+    assert.equal(inviteRow?.used_at, null, 'c15 token not consumed by refused claim');
+    const thirdRedeem = await req('POST', '/api/invites/accept', {
+      body: { token }, headers: bearer(third.key),
+    });
+    assert.equal(thirdRedeem.status, 201,
+      `c15 third redeem: expected 201, got ${thirdRedeem.status}: ${thirdRedeem.text}`);
   });
 
   // (N-4, cycle 10) Headerless registrations share one

@@ -24,7 +24,7 @@
 
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL, STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -1344,6 +1344,11 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
     STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL,
   ],
   [
+    'startup backfill statement timeout has no placeholders',
+    STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL,
+    STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL,
+  ],
+  [
     'accept stale-key gate translates in order',
     `UPDATE friend_requests SET status = 'accepted'
               WHERE id = ? AND status = 'pending'
@@ -1473,13 +1478,20 @@ for (const [name, input, expected] of cases) {
       built.ddlOps[0].sql === STARTUP_LOCK_TIMEOUT_SQL &&
       built.ddlOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
       JSON.stringify(built.ddlOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY])],
-    ['startup backfill: long advisory wait, advisory lock, then 500ms reset',
-      built.backfillOps[0].sql === STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL &&
-      built.backfillOps[1].sql === STARTUP_ADVISORY_LOCK_SQL &&
-      JSON.stringify(built.backfillOps[1].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY]) &&
-      built.backfillOps[2].sql === STARTUP_LOCK_TIMEOUT_SQL],
+    ['startup backfill: statement cap, long advisory wait, advisory lock, then 500ms reset',
+      built.backfillOps[0].sql === STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL &&
+      built.backfillOps[1].sql === STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL &&
+      built.backfillOps[2].sql === STARTUP_ADVISORY_LOCK_SQL &&
+      JSON.stringify(built.backfillOps[2].params) === JSON.stringify([STARTUP_ADVISORY_LOCK_KEY]) &&
+      built.backfillOps[3].sql === STARTUP_LOCK_TIMEOUT_SQL],
     ['startup backfill: no backfill statement before the 500ms reset',
-      built.backfillOps.slice(3).every((op) => op.sql !== STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL)],
+      built.backfillOps.slice(4).every((op) => op.sql !== STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL)],
+    // Cycle 15 C14-2: only the backfill transaction raises
+    // statement_timeout; the DDL transaction keeps the
+    // server cap (its lock waits are 500ms and its
+    // statements are expected fast under the drain rule).
+    ['startup ddl: statement_timeout is not raised',
+      built.ddlOps.every((op) => !/statement_timeout/i.test(op.sql))],
     ['startup ddl: version guard after the lock, before schema statements',
       built.ddlOps[2].sql === SCHEMA_VERSION_GUARD_SQL &&
       built.ddlOps[3].sql === schema[0] && built.ddlOps[4].sql === schema[1]],
@@ -1522,6 +1534,16 @@ for (const [name, input, expected] of cases) {
         const m = STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL.match(/'(\d+)s'/);
         return m !== null && Number(m[1]) >= 5 && Number(m[1]) < 30;
       })()],
+    // Cycle 15 C14-2: the backfill statement cap must
+    // exceed the 15s advisory wait it protects, or a
+    // queueing start is cancelled by its own cap.
+    // Re-audit cycle 15 Info 2: pin the value itself, not
+    // just cap > wait: 60s exceeds the 15s wait and the
+    // 30s default startup deadline (see lib/db.ts), and a
+    // smaller cap must fail here, not pass quietly.
+    ['startup backfill statement cap is 60s, above wait and deadline',
+      STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL ===
+        "SET LOCAL statement_timeout = '60s'"],
   ];
   for (const [name, ok] of checks) {
     if (ok) { passed++; console.log(`PASS ${name}`); }
