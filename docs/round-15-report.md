@@ -2,7 +2,7 @@
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers fourteen fix cycles, each followed by
+changed). This report covers fifteen fix cycles, each followed by
 re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -126,6 +126,17 @@ section for the current state:
   its replacement hash; an invite claim beside an
   existing friendship answers 409 with the token
   unconsumed. See the Cycle 14 section at the end.
+- Cycle 15 (code commit `198620a` on top of `180d733`,
+  this report commit last): Claude's cycle-14 findings
+  C14-1 and C14-2, deliberately small per both
+  reviewers. The four mutations that passed every suite
+  now each fail a named test (unknown-row-count revoke
+  fixture plus lock-held parked revoke/invite probe
+  cases, mutation-proven in a scratch copy); the
+  backfill transaction sets its own 60s
+  statement_timeout defensively and 57014 joins the
+  bounded startup retry. See the Cycle 15 section at
+  the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -3407,3 +3418,163 @@ not arrived.
   centralised authorisation helpers, full email
   verification/reset, dragon-master-2027 coverage-tail
   bypass, R4-04 state-only accept/decline attribution.
+
+# Cycle 15 (13 Dec 2026): Claude cycle-14 findings C14-1, C14-2
+
+Code commit `198620a` on top of `180d733`, this report
+commit last. Scope deliberately small: both reviewers
+said no code change was needed before a first private
+deploy on a fresh database and advised against another
+speculative fix cycle, so this cycle closes the one
+test gap named before public launch and assesses the
+informational item. Nothing merged, nothing deployed,
+Neon project untouched.
+
+## Per-finding status
+- **C14-1 Low test gap: closed.** All four mutations
+  that passed `npm test` and the live probe at
+  `180d733` now fail a named test, proven by running
+  each mutation in a scratch copy:
+  1. `revokeMuseKey` changes check `!== 1` reverted to
+     `=== 0`: caught by `revoke unknown count beside
+     rotated hash refuses` in new
+     `tests/revoke-key.test.ts` (suite exit 1).
+  2. Replacement hash not passed to `revokeOps`:
+     caught by `revoke unknown count beside its own
+     replacement succeeds` (and the committed-but-lost
+     case), exit 1.
+  3. Muse revoke route calling `revokeMuseKey(me.id)`
+     without the expected hash: caught by probe case
+     `(C15 C14-1) revoke parked past auth cannot kill
+     a rotated key` (probe phase 1, 59/60).
+  4. Invite route already-friends 409 fallback after a
+     refused claim removed: caught by `(C15 C14-1)
+     invite claim refused past pre-checks is 409,
+     token stays valid` (59/60; the cycle-14 C13-3
+     case still passes from the pre-check, as Claude
+     noted).
+- **C14-2 Informational statement_timeout: set
+  defensively now, not deferred.** The backfill
+  transaction sets `SET LOCAL statement_timeout =
+  '60s'` as its first op, before the 15s advisory
+  lock wait. 60s exceeds the 15s wait it protects and
+  the 30s default startup deadline, so it only binds
+  a single hung statement when an operator raised the
+  deadline; it stays set for backfill statements,
+  each capped at 60s. The DDL transaction
+  deliberately does not raise it: lock waits bounded
+  at 500ms, statements expected fast under the drain
+  rule; if staging shows a nonzero cap below a
+  realistic DDL statement time, raise it there too
+  before public launch (README checklist states the
+  decision rule). `57014` joins the bounded startup
+  retry set: the pass is idempotent, attempt bound
+  plus deadline still cap the total, a persistent
+  cancel exits after bounded attempts instead of the
+  first collision, a transient one can converge.
+  Staging must still read the real `statement_timeout`
+  and `deadlock_timeout`, confirm SET LOCAL is
+  honoured through the Neon HTTP driver, and confirm
+  no proxy cap cuts the long advisory wait.
+
+## Changes
+- `lib/helpers.ts`: `revokeMuseKey` gained an
+  injectable transport seam (`RevokeMuseKeyTransport`,
+  defaults to `dbQuery`/`dbTransaction`; production
+  callers unchanged, no request input reaches it).
+  The unknown-count verification was otherwise
+  unreachable in tests because SQLite always reports
+  a definite count.
+- `tests/revoke-key.test.ts` (new, wired into
+  `npm test`): 5 cases over in-memory SQLite executing
+  the exact production `revokeOps`, fake transport
+  rewriting the hash update's reported changes to -1
+  (the Neon null-rowCount shape), plus a
+  committed-but-lost-result round. The fixture counts
+  its rewrites and the unknown-count cases assert the
+  rewrite fired, so a reformat of the hash update
+  fails loudly instead of passing vacuously
+  (re-audit Low 2).
+- `tests/r15-live-probe.test.ts`: two phase-1 cases
+  park the handler past its early checks by holding
+  the SQLite write lock from the probe process
+  (`BEGIN IMMEDIATE`; WAL reads run, the handler
+  transaction waits), then rotating the key /
+  planting the friendship inside the held transaction
+  and committing. Revoke must answer 401 with fresh
+  hash, unused invite, and outgoing pending request
+  intact; invite must answer the post-claim 409 with
+  the token unconsumed and redeemable by a third
+  Muse. A stalled body cannot prove this, as the
+  handler then runs its early checks after the
+  intervening change.
+- `lib/db.ts`: backfill statement cap above, 57014
+  retry, retry log wording neutralised (a cancel is
+  not a lock race). Startup shape tests pin the op
+  order, the exact 60s value, and that no DDL op
+  mentions statement_timeout (re-audit Info 2).
+- `README.md`: deployment checklist updated with the
+  60s behaviour, DDL exclusion, and staging decision
+  rule.
+
+## Verification (13 Dec 2026, local, final code)
+- Typecheck OK; `npm test` 539/539 (to-postgres 275,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40, revoke-key 5);
+  production build exit 0.
+- Live probe phase 1 60/60 including both new C15
+  cases, phase 2 10/10 after restart.
+- Legacy fixture 9/9 locally; abort harness 11/11;
+  startup guards pass (undeclared and legacy `=1`
+  proxy exit 1, explicit `none` serves with warning,
+  hung database exits 1 at the deadline).
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle15.json`:
+  sustained 95.63 req/s, p50 4.6ms, p95 112.2ms,
+  2964/2964 rows; ramps, race, idempotency, reads,
+  and IP-layer checks all exact. Standing database
+  restored byte-exact after every harness.
+- Mutation proof: scratch copy, four mutations, each
+  caught by exactly its named test above; logs
+  `cycle15-mutation-*.log` in the results dir.
+- RedMuse re-audit of the changed code: 0 Critical,
+  0 High, 0 Medium, 2 Low, 2 Info. Low 1 (parked
+  probe cases can pass vacuously if handler dispatch
+  is delayed past the park wait) mitigated with a 2s
+  wait plus an unsettled assertion before the
+  intervening commit; a canary request cannot work
+  because the handler's synchronous busy-wait blocks
+  the server event loop (tried, it starved the case
+  past busy_timeout), residual documented in the
+  test. Low 2 and Info 2 fixed as above. Info 1:
+  the 57014 retry wraps the whole startup pass, so a
+  persistent cancel takes 5 bounded attempts; delays
+  failure, does not mask it. All four mutations
+  independently verified caught by the re-audit.
+- CI: verified green at the final HEAD of this cycle
+  (run recorded in the cycle report back; the report
+  commit itself is docs-only and also CI-checked).
+
+## Accepted risks
+- Parked-probe vacuity residual above: a >2s handler
+  dispatch delay on a loaded runner could still let
+  either C15 case pass without proving the wiring
+  that run. The unit fixture covers mutations 1-2
+  without timing; mutations 3-4 rely on the probe.
+- Backfill statement cap is defensive, not measured:
+  whether Neon honours SET LOCAL through the HTTP
+  driver and whether any proxy cap applies remain
+  staging checks, as does the real server value.
+- All cycle-14 accepted risks stand unchanged.
+
+## Left open
+- **Neon live verification (blocked, not done).**
+  Sole blocker to opening to users per both
+  reviewers. Private staging deploy needs an explicit
+  go; project `heymuse-r15-verify` still exists at
+  $0, not deleted. Local Postgres 16 stand-in harness
+  remains offered, not built without approval.
+- **Server-side approval enforcement, unblock path,
+  branch protection:** product/release decisions
+  pending, not built or changed this cycle.
+- Merge and deploy: only on explicit go.
