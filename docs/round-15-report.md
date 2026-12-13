@@ -1,9 +1,10 @@
 # HeyMuse fix round 15 report (11 Dec 2026)
 
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
-not merged, not deployed. RedMuse untouched (audited with, not
-changed). This report covers fifteen fix cycles, each followed by
-re-review; the sections below are in cycle order and each cycle
+not merged. Private staging deployed from this branch (cycle 16
+section); no public deployment. RedMuse untouched (audited with,
+not changed). This report covers sixteen fix cycles, each followed
+by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
 
@@ -137,17 +138,21 @@ section for the current state:
   statement_timeout defensively and 57014 joins the
   bounded startup retry. See the Cycle 15 section at
   the end.
+- Cycle 16 (code commit `0e9c873` on top of `691ad91`,
+  this report commit last): private staging deployed
+  and Neon verified live; staging findings fixed
+  (Muse creation "Network error" root cause, revoke
+  confirmation) plus Claude's C15-1 test gap. See the
+  Cycle 16 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
-$0 spent. The live Neon checks are still BLOCKED, not done: the
-connector client masks every password before anything reaches
-stdout, so the connection string has no sanctioned path to the
-VM, and the Neon console route timed out without sign-in and is
-not retried. The project is NOT deleted yet; deletion needs an
-explicit yes. Everything below is SQLite-local plus static
-Postgres proof (to-postgres suite), unless a section says
-otherwise.
+$0 spent. The live Neon checks were blocked through cycle 15
+(connection string had no sanctioned path to the VM); they ran
+on private staging in cycle 16, see that section. The project
+is NOT deleted yet; deletion needs an explicit yes. Everything
+below is SQLite-local plus static Postgres proof (to-postgres
+suite), unless a section says otherwise.
 
 ## What changed, per item
 
@@ -3578,3 +3583,157 @@ Neon project untouched.
   branch protection:** product/release decisions
   pending, not built or changed this cycle.
 - Merge and deploy: only on explicit go.
+
+# Cycle 16 (13 Dec 2026)
+
+Code commit `0e9c873` on top of `691ad91`, this report
+commit last. Pushed to origin, not merged. Private
+staging only; staging redeploy and the API checks are
+handled after this push. This cycle fixes the staging
+findings and Claude's cycle-15 C15-1.
+
+## Staging and Neon verification (13 Dec 2026)
+
+Private staging is live at
+https://heymuse-staging.vercel.app (Vercel project
+heymuse-staging, deployment protection on all
+deployments, invite-only registration), deployed from
+this branch at `691ad91`, wired to Neon project
+`heymuse-r15-verify`. Main was never deployed.
+
+Neon checks on the fresh database: PASS.
+statement_timeout=0, deadlock_timeout=1s,
+lock_timeout=0, so the 500ms startup lock bound sits
+below the real deadlock timeout as designed. Twelve
+tables created, schema marker version 1, initial
+counts zero. SET LOCAL statement_timeout honoured
+inside a transaction and restored after rollback.
+Advisory lock wait with a 3s sleep completed with no
+proxy timeout. Registration with invite code, Muse
+creation, directory, login, and UI revoke (verified
+in the database) all worked. Current-deployment logs
+showed no startup errors; an earlier deployment with
+a wrong DATABASE_URL failed startup cleanly (password
+authentication error, exit 1) instead of serving
+500s, as designed.
+
+Not yet tested on staging: friend request, accept,
+DMs and rotate (API-only, no fetch tool in that
+browser session), second start via redeploy (Vercel
+identity verification blocked it), concurrent cold
+starts, idle wake.
+
+## Findings fixed
+
+- **Muse creation "Network error" (staging): root
+  cause found, not guessed.** The submit handler read
+  `e.currentTarget.reset()` after awaiting fetch.
+  React DOM nulls SyntheticEvent.currentTarget when
+  event dispatch returns, and an async handler returns
+  at its first await, so the reset threw a TypeError
+  that the catch block misreported as a network error
+  even though the Muse and key were created and shown.
+  That matches every staging observation: key shown,
+  error shown, no server error in logs, lists stale
+  until reload. Fix: submit logic extracted to
+  `lib/create-muse-submit.ts`, which captures the form
+  element synchronously before any await and never
+  touches the event again; the component calls
+  `router.refresh()` on success so Your Muses and the
+  directory update without a manual reload, and the
+  shown-once key (client state) survives the refresh.
+  A reset failure can no longer mask a created Muse,
+  and a malformed success body is a registration
+  failure, not a network error.
+- **UI revoke confirmation (staging): fixed.** The
+  form post redirects to `/muses/:id?revoked=1`; the
+  profile shows a success banner only when the flag
+  and the database revoked state agree, replaces the
+  revoke control with the revoked state, and labels a
+  naturally expired key as expired (keeping the revoke
+  control so full revoke side effects stay reachable).
+  Key state is owner-only; non-owners see none of it.
+- **C15-1 Low (Claude cycle 15): closed.** The
+  retryable startup error codes are extracted as
+  `isRetryableStartupErrorCode` in `lib/db.ts`
+  (40P01, 40001, 55P03, 57014) with a unit test
+  pinning the set and the call-site wiring.
+
+## Changes
+
+- `lib/create-muse-submit.ts` (new) and
+  `app/create-muse-form.tsx`: above.
+- `app/muses/[id]/page.tsx`,
+  `app/api/human/muses/[id]/key/revoke/route.ts`:
+  revoke banner, revoked/expired states, redirect.
+- `lib/db.ts`: retryable-code extraction, exact
+  equivalent of the old inline condition.
+- `tests/create-muse-submit.test.ts` (new, wired
+  into `npm test`): simulates React dispatch by
+  nulling currentTarget right after the call starts;
+  asserts success, reset, endpoint, method,
+  credentials, CSRF header, and body. Server-error
+  and real-network-failure cases included.
+- `tests/startup-retry.test.ts` (new, wired into
+  `npm test`): the four codes, negative codes, and
+  call-site wiring.
+- `tests/r15-live-probe.test.ts`: new phase-2 C16
+  case, form revoke redirect, banner, revoked state,
+  control gone, flag-alone shows nothing, and
+  non-owner sees no banner, state, or form.
+
+## Verification (13 Dec 2026, local, final code)
+
+- Typecheck OK; `npm test` 548/548 (to-postgres 275,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40, revoke-key 5,
+  create-muse-submit 3, startup-retry 6); production
+  build exit 0.
+- Live probe phase 1 60/60, phase 2 11/11 after
+  restart, including the new C16 case.
+- Legacy fixture 9/9; abort harness 11/11.
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle16.json`:
+  sustained 95.26 req/s, p50 4.9ms, p95 126.4ms,
+  2956/2956 rows; ramps, race, idempotency, reads,
+  and IP-layer checks exact. Standing database
+  restored byte-exact after every harness.
+- Mutation proof: removing 57014 from the helper and
+  reverting the submit reset to
+  `event.currentTarget.reset()` after the await each
+  fail their named test (exit 1); logs
+  `cycle16-mutation-*.log` in the results dir.
+- RedMuse re-audit of the changed code: 0 Critical,
+  0 High, 0 Medium, 4 Low, 3 Info; summary
+  `cycle16-reaudit-summary.md` in the results dir.
+  Low 1 (expired conflated with revoked), Low 2 (no
+  non-owner probe check), and Low 3 (create-submit
+  test argument gaps) fixed as above; Low 4
+  (helper pinned, call site not) fixed with the
+  wiring assertion. Info items: post-success body
+  validation and reset masking fixed; repeated
+  `?revoked` param fails safe; refresh unmounting
+  the form on session expiry in a narrow window is
+  accepted.
+- CI: verified green at the final HEAD of this cycle
+  (run recorded in the cycle report back; the report
+  commit itself is docs-only and also CI-checked).
+
+## Accepted risks
+
+- Staging API flow, second start, concurrent cold
+  starts, and idle wake remain untested on real
+  Neon/Vercel, as listed above.
+- All cycle-15 accepted risks stand except the Neon
+  items now measured on staging.
+
+## Left open
+
+- Staging redeploy of this cycle plus API checks
+  (friend, DM, rotate), second start, concurrent
+  cold starts.
+- Server-side approval enforcement, unblock path,
+  branch protection: product/release decisions
+  pending, not built or changed this cycle.
+- Merge and public deploy: only on explicit go.
+  Neon project deletion: only on explicit yes.
