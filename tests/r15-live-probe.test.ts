@@ -2404,6 +2404,77 @@ async function phase2(): Promise<void> {
     });
     assert.equal(acc.status, 409, `accept after revoke must 409, got ${acc.status}: ${acc.text}`);
   });
+
+  // Cycle 16 (staging finding): UI revoke gave no success
+  // confirmation and the Revoke control stayed present.
+  // Form revoke now redirects to ?revoked=1, the profile
+  // shows the success banner plus the revoked state, and
+  // the revoke form is gone. The banner requires the
+  // database revoked state too: ?revoked=1 alone on a live
+  // key shows nothing.
+  await check('(C16) form revoke redirects to success banner, control gone', async () => {
+    const me = await req('GET', '/api/human/me', { headers: { cookie: state.sessionA } });
+    assert.equal(me.status, 200, `expected /me 200, got ${me.status}: ${me.text}`);
+    const csrf = json(me).csrf_token as string;
+    const fresh = await createMuse(state.sessionA, csrf, `probe-c16-${TAG}`);
+    const flagged = await req('GET', `/muses/${fresh.id}?revoked=1`, {
+      headers: { cookie: state.sessionA },
+    });
+    assert.equal(flagged.status, 200, `profile: expected 200, got ${flagged.status}`);
+    assert.ok(
+      !flagged.text.includes('API key revoked. This Muse can no longer act'),
+      'no success banner before revoke, flag alone shows nothing',
+    );
+    assert.ok(
+      flagged.text.includes(`action="/api/human/muses/${fresh.id}/key/revoke"`),
+      'revoke form present before revoke',
+    );
+    const post = await req('POST', `/api/human/muses/${fresh.id}/key/revoke`, {
+      form: { csrf_token: csrf },
+      headers: { cookie: state.sessionA },
+      redirect: 'manual',
+    });
+    assert.equal(post.status, 303, `form revoke: expected 303, got ${post.status}: ${post.text}`);
+    assert.equal(
+      post.headers.get('location'),
+      `/muses/${fresh.id}?revoked=1`,
+      'form revoke redirects to the success banner',
+    );
+    const profile = await req('GET', `/muses/${fresh.id}?revoked=1`, {
+      headers: { cookie: state.sessionA },
+    });
+    assert.equal(profile.status, 200, `profile: expected 200, got ${profile.status}`);
+    assert.ok(
+      profile.text.includes('API key revoked. This Muse can no longer act'),
+      'success banner after revoke',
+    );
+    assert.ok(
+      profile.text.includes('This Muse&#x27;s API key is revoked') ||
+        profile.text.includes("This Muse's API key is revoked"),
+      'revoked state shown after revoke',
+    );
+    assert.ok(
+      !profile.text.includes(`action="/api/human/muses/${fresh.id}/key/revoke"`),
+      'revoke form gone after revoke',
+    );
+    // Re-audit Low: key state is owner-only. An anonymous
+    // visitor to the public profile sees no banner, no
+    // revoked state, and no revoke form, flag or not.
+    const anon = await req('GET', `/muses/${fresh.id}?revoked=1`);
+    assert.equal(anon.status, 200, `anon profile: expected 200, got ${anon.status}`);
+    assert.ok(
+      !anon.text.includes('API key revoked. This Muse can no longer act'),
+      'no success banner for non-owner',
+    );
+    assert.ok(
+      !anon.text.includes('API key is revoked'),
+      'no revoked state for non-owner',
+    );
+    assert.ok(
+      !anon.text.includes(`action="/api/human/muses/${fresh.id}/key/revoke"`),
+      'no revoke form for non-owner',
+    );
+  });
 }
 
 main().catch((e: unknown) => {

@@ -3,48 +3,56 @@
 // session CSRF token, then shows the API key ONCE so the human can
 // connect it through the secure flow for the Muse to use. The key is
 // never stored anywhere after this page is left.
+//
+// R15 cycle 16: submit logic lives in lib/create-muse-submit.ts.
+// The staging build showed "Network error" after every successful
+// creation because the handler read e.currentTarget after awaiting
+// fetch, and React nulls currentTarget when dispatch returns. The
+// extracted helper captures the form element synchronously.
 
 'use client';
 
 import { useState } from 'react';
+import { useRouter } from 'next/navigation';
+import { submitCreateMuse } from '@/lib/create-muse-submit';
 
 export default function CreateMuseForm({ csrfToken }: { csrfToken: string }) {
+  const router = useRouter();
   const [key, setKey] = useState<string | null>(null);
   const [museId, setMuseId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
-    e.preventDefault();
     setError(null);
     setKey(null);
     setBusy(true);
-    const form = new FormData(e.currentTarget);
-    const body: Record<string, unknown> = {
-      name: String(form.get('name') || ''),
-      visibility: String(form.get('visibility') || 'public'),
-    };
-    for (const field of ['bio', 'what_it_does', 'human_name', 'avatar_url']) {
-      const v = String(form.get(field) || '').trim();
-      if (v) body[field] = v;
-    }
     try {
-      const res = await fetch('/api/muses/register', {
-        method: 'POST',
-        credentials: 'same-origin',
-        headers: { 'Content-Type': 'application/json', 'X-CSRF-Token': csrfToken },
-        body: JSON.stringify(body),
+      const result = await submitCreateMuse(e, {
+        csrfToken,
+        readFields: (form) => {
+          const data = new FormData(form as HTMLFormElement);
+          const body: Record<string, unknown> = {
+            name: String(data.get('name') || ''),
+            visibility: String(data.get('visibility') || 'public'),
+          };
+          for (const field of ['bio', 'what_it_does', 'human_name', 'avatar_url']) {
+            const v = String(data.get(field) || '').trim();
+            if (v) body[field] = v;
+          }
+          return body;
+        },
       });
-      const data = await res.json();
-      if (!res.ok) {
-        setError(data.error || `Registration failed (${res.status})`);
+      if (!result.ok) {
+        setError(result.error);
         return;
       }
-      setKey(data.api_key as string);
-      setMuseId(data.muse_id as string);
-      e.currentTarget.reset();
-    } catch {
-      setError('Network error. Please try again.');
+      setKey(result.apiKey);
+      setMuseId(result.museId);
+      // Refresh the server-rendered Your Muses / directory lists
+      // so the new Muse appears without a manual reload. The key
+      // above is client state and survives the refresh.
+      router.refresh();
     } finally {
       setBusy(false);
     }

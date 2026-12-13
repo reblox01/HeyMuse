@@ -1368,6 +1368,17 @@ export const STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL =
 // 60s, not at whatever small cap the server defaults to.
 export const STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL =
   "SET LOCAL statement_timeout = '60s'";
+// Cycle 16 C15-1: the bounded startup retry engages on
+// exactly these Postgres error codes: deadlock (40P01),
+// serialization failure (40001), lock timeout (55P03) and
+// query canceled (57014, cycle 15 C14-2). Extracted from
+// the retry condition so a unit test pins the set: before
+// this, removing 57014 from the inline condition still
+// passed the whole suite (the SQLite probe never reaches
+// this Postgres-only branch).
+export function isRetryableStartupErrorCode(code: unknown): boolean {
+  return code === '40P01' || code === '40001' || code === '55P03' || code === '57014';
+}
 
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
@@ -1736,10 +1747,7 @@ export function ensureSchema(): Promise<void> {
             // persistent cancel exits after the same bounded
             // attempts instead of on the first collision,
             // and a transient one can still converge.
-            if (
-              (code !== '40P01' && code !== '40001' && code !== '55P03' && code !== '57014') ||
-              attempt >= 5
-            ) {
+            if (!isRetryableStartupErrorCode(code) || attempt >= 5) {
               throw e;
             }
             console.warn(

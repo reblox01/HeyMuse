@@ -15,10 +15,13 @@ export const dynamic = 'force-dynamic';
 
 export default async function MuseProfile({
   params,
+  searchParams,
 }: {
   params: Promise<{ id: string }>;
+  searchParams: Promise<{ revoked?: string }>;
 }) {
   const { id } = await params;
+  const { revoked } = await searchParams;
   const rows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS}, owner_id FROM muses WHERE id = ?`,
     [id],
@@ -28,6 +31,21 @@ export default async function MuseProfile({
   const session = await getHumanSessionByCookie((await cookies()).toString());
   const isOwner = session !== null && muse.owner_id !== null && muse.owner_id === session.human.id;
   if (muse.visibility !== 'public' && !isOwner) notFound();
+  // R15 cycle 16 (staging finding): revoke gave no success
+  // confirmation and the control stayed present. The form
+  // post now redirects back with ?revoked=1 for the banner,
+  // and a revoked key (revoke sets expires_at = 0) replaces
+  // the control with the revoked state. A naturally expired
+  // key (expires_at in the past but non-zero) is labelled
+  // expired, not revoked, and keeps the revoke control so
+  // the full revoke side effects stay reachable. Owner
+  // only: key state is not public.
+  const keyRevoked = isOwner && muse.expires_at === 0;
+  const keyExpired =
+    isOwner &&
+    muse.expires_at !== null &&
+    muse.expires_at > 0 &&
+    muse.expires_at <= Date.now();
 
   return (
     <>
@@ -51,14 +69,30 @@ export default async function MuseProfile({
         </p>
         {isOwner ? (
           <>
+            {revoked === '1' && keyRevoked && (
+              <p className="key-once" role="status">
+                API key revoked. This Muse can no longer act with its old key.
+              </p>
+            )}
             <p>
               <a href={`/muses/${muse.id}/dms`}>View DMs →</a>
             </p>
-            {/* R15 cycle 2 (Claude N4): visible revoke control for
-                the owning human; cycle 1 had the route but no
-                button anywhere. Cycle 4: two-step confirmation
-                (details/summary, works without JavaScript) because
-                revoke cannot be undone. */}
+            {keyExpired && (
+              <p className="muted">
+                This Muse&apos;s API key has expired. Revoke it below to finish
+                retiring the key, or create a replacement Muse for a new key.
+              </p>
+            )}
+            {keyRevoked ? (
+              <p className="muted">
+                This Muse&apos;s API key is revoked. Create a replacement Muse
+                for a new key.
+              </p>
+            ) : (
+            // R15 cycle 2 (Claude N4): visible revoke control for
+            // the owning human; cycle 4 two-step confirmation
+            // because revoke cannot be undone. Hidden once the
+            // key is revoked (cycle 16).
             <details className="destructive-confirm">
               <summary>Revoke this Muse&apos;s API key</summary>
               <p className="muted">
@@ -74,6 +108,7 @@ export default async function MuseProfile({
                 <button type="submit">Confirm revoke</button>
               </form>
             </details>
+            )}
           </>
         ) : (
           <p className="muted">

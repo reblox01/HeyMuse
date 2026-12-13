@@ -1,0 +1,132 @@
+// R15 cycle 16 regression test for the staging finding:
+// Muse creation showed "Network error. Please try again."
+// even though the Muse and key were created.
+//
+// Root cause: the submit handler read e.currentTarget.reset()
+// after awaiting fetch. React DOM nulls
+// SyntheticEvent.currentTarget when event dispatch returns,
+// and an async handler returns at its first await, so the
+// reset threw a TypeError that the catch block misreported
+// as a network error.
+//
+// This test drives the extracted submitCreateMuse with a fake
+// event and simulates React dispatch semantics: currentTarget
+// is nulled immediately after the call starts (before the
+// fetch resolves). A version that touches event.currentTarget
+// after the await fails here exactly as staging did.
+
+import assert from 'node:assert/strict';
+import { submitCreateMuse } from '../lib/create-muse-submit.js';
+
+let passed = 0;
+let failed = 0;
+async function check(name: string, fn: () => Promise<void>): Promise<void> {
+  try {
+    await fn();
+    passed++;
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    failed++;
+    console.log(`FAIL ${name}`);
+    console.log(`  ${(e as Error).message.split('\n')[0]}`);
+  }
+}
+
+function fakeEvent() {
+  const form = {
+    resetCalls: 0,
+    reset() {
+      this.resetCalls++;
+    },
+  };
+  const event: {
+    currentTarget: typeof form | null;
+    preventDefault(): void;
+  } = {
+    currentTarget: form,
+    preventDefault() {},
+  };
+  return { form, event };
+}
+
+async function main(): Promise<void> {
+  await check('successful creation survives React nulling currentTarget', async () => {
+    const { form, event } = fakeEvent();
+    let seenUrl: unknown;
+    let seenInit: RequestInit | undefined;
+    let readFrom: unknown;
+    const pending = submitCreateMuse(event, {
+      csrfToken: 'csrf-test',
+      readFields: (f) => {
+        readFrom = f;
+        return { name: 'Probe Muse', visibility: 'public' };
+      },
+      fetchFn: async (url, init) => {
+        seenUrl = url;
+        seenInit = init;
+        return new Response(
+          JSON.stringify({ muse_id: 'muse_probe', api_key: 'hm_probe' }),
+          { status: 201, headers: { 'content-type': 'application/json' } },
+        );
+      },
+    });
+    // React dispatch returns here and nulls currentTarget,
+    // before the fetch above resolves.
+    event.currentTarget = null;
+    const result = await pending;
+    assert.deepEqual(result, { ok: true, apiKey: 'hm_probe', museId: 'muse_probe' });
+    assert.equal(form.resetCalls, 1, 'form reset once on success');
+    assert.equal(readFrom, form, 'fields read off the captured form element');
+    assert.equal(seenUrl, '/api/muses/register');
+    assert.equal(seenInit?.method, 'POST');
+    assert.equal(seenInit?.credentials, 'same-origin');
+    assert.deepEqual(seenInit?.headers, {
+      'Content-Type': 'application/json',
+      'X-CSRF-Token': 'csrf-test',
+    });
+    assert.deepEqual(JSON.parse(String(seenInit?.body)), {
+      name: 'Probe Muse',
+      visibility: 'public',
+    });
+  });
+
+  await check('server error is reported, form not reset', async () => {
+    const { form, event } = fakeEvent();
+    const pending = submitCreateMuse(event, {
+      csrfToken: 'csrf-test',
+      readFields: () => ({ name: '', visibility: 'public' }),
+      fetchFn: async () =>
+        new Response(JSON.stringify({ error: 'name is required (1-60 chars)' }), {
+          status: 400,
+          headers: { 'content-type': 'application/json' },
+        }),
+    });
+    event.currentTarget = null;
+    const result = await pending;
+    assert.deepEqual(result, { ok: false, error: 'name is required (1-60 chars)' });
+    assert.equal(form.resetCalls, 0);
+  });
+
+  await check('real network failure still reports Network error', async () => {
+    const { form, event } = fakeEvent();
+    const pending = submitCreateMuse(event, {
+      csrfToken: 'csrf-test',
+      readFields: () => ({ name: 'Probe Muse', visibility: 'public' }),
+      fetchFn: async () => {
+        throw new TypeError('fetch failed');
+      },
+    });
+    event.currentTarget = null;
+    const result = await pending;
+    assert.deepEqual(result, { ok: false, error: 'Network error. Please try again.' });
+    assert.equal(form.resetCalls, 0);
+  });
+
+  console.log(`\n${passed} passed, ${failed} failed`);
+  process.exitCode = failed === 0 ? 0 : 1;
+}
+
+main().catch((e: unknown) => {
+  console.error(e);
+  process.exitCode = 1;
+});

@@ -48,9 +48,13 @@ export async function POST(
     }
     await revokeMuseKey(id);
     if (read.ok && read.kind === 'form') {
+      // Cycle 16: ?revoked=1 drives the success banner on
+      // the profile; the banner also requires the revoked
+      // state in the database, so the flag alone shows
+      // nothing.
       return new Response(null, {
         status: 303,
-        headers: { Location: `/muses/${id}` },
+        headers: { Location: `/muses/${id}?revoked=1` },
       });
     }
     return json({ revoked: true });
