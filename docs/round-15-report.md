@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers eighteen fix cycles, each followed
+not changed). This report covers nineteen fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -164,6 +164,15 @@ section for the current state:
   now each fail a named test; the accept 409 wording no
   longer claims a pending request was already decided
   (N-5). See the Cycle 18 section at the end.
+- Cycle 19 (code commits `1bfa23f`, `6390d59`, `71ffad9`
+  on top of `81bfb10`, this report commit last): GPT
+  F-18-01 / Claude F6 fail-closed bypass cleanup in a new
+  staging runner with fake-CLI unit tests, Claude F2/F3
+  409 wording fixes, F4 sibling-mutation tests, and a
+  fresh auditable 23/23 lifecycle proof on the exact
+  deployed commit `71ffad9`. F5 (secret in argv) is
+  documented as a connector-CLI limitation, not fixed.
+  See the Cycle 19 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -4059,3 +4068,165 @@ in the loadtest results dir.
   pending, not built or changed this cycle.
 - Merge and public deploy: only on explicit go.
   Neon project deletion: only on explicit yes.
+
+# Cycle 19 (14 Dec 2026)
+
+Code commits `1bfa23f`, `6390d59`, and `71ffad9` on top of
+`81bfb10`, this report commit last. Pushed to origin, not
+merged. Private staging auto-deployed each commit (production
+target of heymuse-staging, READY, deployment protection on;
+unauthenticated curl answers 302 to SSO). No public
+deployment. This cycle closes GPT F-18-01 and Claude F2, F3,
+F4, and F6, documents F5 as a connector limitation, and
+replaces the cycle 17 staging summary with an auditable
+proof on the exact deployed commit.
+
+## Findings fixed
+
+- **F-18-01 Medium / F6 Low: fail-closed bypass cleanup.**
+  New runner `scripts/cycle19-staging-api-run.py` plus
+  lifecycle `scripts/cycle19-staging-api-lifecycle.py`.
+  Ours is identified by the run's unique note in the
+  generate response bypass map; every other entry is
+  pre-existing and never touched (verified on the real
+  project: get_project returns a trimmed view with no
+  protectionBypass field, while generate/revoke responses
+  carry the full map, including a pre-existing isEnvVar
+  entry from cycle 17). Revoke is confirmed only when the
+  call exits 0, its structured response parses without the
+  secret or an error, the response map is back to exactly
+  the pre-existing set, and a re-list does not show the
+  secret. Any unconfirmed revoke exits 10 even when the
+  lifecycle passed, with recovery info preserved in a 0600
+  file outside the temp dir (path printed, secret never
+  printed). The same rule covers candidate cleanup and
+  generate timeout/unparseable/nonzero after possible
+  creation; when nothing identifiable is found the run
+  fails closed with recovery info keyed by the note
+  instead of assuming nothing was created. The runner
+  asserts EXPECTED_COMMIT against the deployment metadata
+  before generating, records deployment id/commit,
+  protection state, Neon project, schema version, and both
+  script sha256 hashes, and refuses to generate when the
+  unauthenticated negative control is not gated.
+  Fake-CLI unit tests (`scripts/test-cycle19-staging-runner.py`,
+  wired into `npm test`, 14 cases): success, revoke
+  nonzero, revoke exit 0 but still listed, revoke response
+  unparseable, generate unparseable after creation,
+  generate timeout after creation, multiple candidates,
+  pre-existing preserved (including blind list view),
+  lifecycle failure with and without confirmed cleanup.
+- **F5 Low: bypass secret in argv, documented not fixed.**
+  Verified 14 Dec 2026 that /opt/hatch/bin/vercel call-tool
+  accepts arguments only as --arguments-json in argv: help
+  shows no stdin/file/env input, and --arguments-json -,
+  --arguments-json @file, stdin, ARGUMENTS_JSON, and
+  --arguments-file were all tested and do not work on this
+  binary. Only the single revoke call carries a secret in
+  argv, for its duration; generate, list, and deployment
+  calls carry none, and the secret is never printed, logged,
+  or written outside 0600 files. Closing this needs an
+  arguments-file/stdin input in the connector CLI.
+- **F2 Low: connector 409 wording.** client.py no longer
+  prefixes every 409 with duplicate or already decided; it
+  answers conflict with current state plus the server
+  detail. CONNECTOR.md and README updated to match.
+- **F3 Low: OpenAPI accept 409.** The description now
+  states the three real variants, including the deliberate
+  already-decided wording for a still-pending request with
+  a block between the pair, so the doc no longer
+  contradicts the route.
+- **F4 Low: sibling mutations.** dbRun and dbTransaction
+  gained injectable Neon seams (production callers pass
+  nothing) and behavioural tests pin the request statement
+  cap in dbRun itself and the dbTransaction default with
+  opts omitted. The revoke-route wiring pins now strip
+  comments before string checks and require the
+  RevokeIncompleteError branch before the dbErrorResponse
+  fallback, and dbErrorResponse's own incomplete-revoke
+  branch is driven behaviourally.
+
+## Re-audit
+
+RedMuse re-audit of the cycle-19 diff (dev-audit Phase 1
+code pass; no external layers, no AI/LLM/mobile/edge
+surface in the diff): 0 Critical, 0 High, 0 Medium, 2 Low,
+3 Info. One Low fixed during audit (discovery union and
+fail-closed generate failure, above); the F5 argv Low is
+accepted and documented. Info: error-shape check narrowed
+to top levels, Neon seams are same-trust-boundary server
+code, recovery files contain the secret by design at 0600.
+RedMuse itself was not changed; improvement ideas are noted
+in the cycle-19 audit summary in the loadtest results dir
+(a cleanup fail-closed checklist item for harnesses that
+create live credentials, and an explicit argv-exposure
+check with verified-absence evidence).
+
+## Verification (14 Dec 2026, local, final code)
+
+- Typecheck OK; `npm test` 602/602 (to-postgres 284,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40, revoke-key 5,
+  create-muse-submit 12, startup-retry 17,
+  db-error-response 11, staging-runner 14); production
+  build exit 0.
+- Live probe phase 1 60/60, phase 2 12/12 after restart.
+  Legacy fixture 9/9; abort harness 11/11.
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle19.json`:
+  sustained 97.42 req/s, p50 3.3ms, p95 68.0ms, 3000/3000
+  rows; ramp DB rows exact at every level
+  (100/500/1000/2000/4000, lost 0); race 60 rows exact
+  with 140 x 429; idempotency, reads, and IP-layer checks
+  exact. Standing database restored byte-exact after every
+  harness (md5 verified).
+- Mutation proof in a scratch copy, each fails its named
+  test (exit 1): runner ignoring the revoke result,
+  dbRun without the request cap, dbTransaction default
+  statementTimeout none, human revoke branch commented
+  out with pinned strings left in the comment, early
+  return dbErrorResponse(e) before the human revoke
+  branch, and early return inside dbErrorResponse before
+  its RevokeIncompleteError branch. Logs
+  `cycle19-mutation-*.log` in the results dir.
+- CI green at each code commit, verified head SHA:
+  `1bfa23f` run 49350575922, `6390d59` run 49351432459,
+  `71ffad9` run 49351998239
+  (https://github.com/reblox01/HeyMuse/actions/runs/49351998239).
+  Staging READY at `71ffad9`, deployment
+  `dpl_5r75VvZ8XpUHeJxkN7ug52RcsEr1`, protection on
+  (ssoProtection enabled, deploymentType all;
+  unauthenticated 302).
+
+## Staging API proof: fresh 23/23 on exact deployed commit
+
+The lifecycle ran against https://heymuse-staging.vercel.app
+deployment `dpl_5r75VvZ8XpUHeJxkN7ug52RcsEr1` at commit
+`71ffad96a8d99e1051cdbd6c6592d57fd3415d66`, asserted by the
+runner before generating the bypass, warmup first, 180s
+per-request timeout, curl through the egress proxy. Result:
+23 passed, 0 failed, runner exit 0, timestamped transcript
+with per-check status, duration, and x-vercel-id. Bypass
+revoked with structured confirmation, response map back to
+the 1 pre-existing entry, secret files deleted, no recovery
+file, runtime error logs empty for the deployment. Full
+record, script hashes, and raw transcript:
+`docs/staging-api-proof-cycle19-2026-12-14.md`. Two earlier
+attempts the same evening failed closed and are recorded
+there (candidate misidentification, then a 302 bypass
+handshake on the first CSRF mint); no proof was claimed
+from either.
+
+## Left open
+
+- F5 secret-in-argv on the revoke call, pending a
+  connector CLI arguments-file/stdin input.
+- Concurrent cold starts on staging, idle wake timing,
+  schema upgrade of an existing staging database.
+- Server-side approval enforcement, unblock path, branch
+  protection: product/release decisions pending, not built
+  or changed this cycle.
+- Merge and public deploy: only on explicit go. Neon
+  project deletion: only on explicit yes. The staging
+  database now holds cycle 17 and cycle 19 test accounts;
+  do not promote it to production.
