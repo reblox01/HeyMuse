@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers seventeen fix cycles, each followed
+not changed). This report covers eighteen fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -147,15 +147,23 @@ section for the current state:
   logs clean, prior data persisted. See the Cycle 16
   section at the end.
 - Cycle 17 (code commit `dca53d0` on top of `49568c5`,
-  this report commit last): Claude/GPT cycle-16 Lows
+  report commit `e989fb3`): Claude/GPT cycle-16 Lows
   fixed (incomplete-revoke retry, unconfirmed create
   result, shown-once key copy/new-tab, request
   statement timeout, behavioural retry/component
-  tests). Staging auto-deployed `dca53d0` READY; the
-  API lifecycle checks on staging were attempted via
-  automation bypass and blocked before any request
-  landed (see Cycle 17 section). See the Cycle 17
-  section at the end.
+  tests). Staging auto-deployed `dca53d0` and then
+  `e989fb3` READY; the API lifecycle checks on staging
+  passed 23/23 against the `e989fb3` deployment (see
+  Cycle 17 section and
+  `docs/staging-api-proof-2026-12-14.md`).
+- Cycle 18 (code commit `900caca` on top of `e989fb3`,
+  this report commit last): the staging API proof and
+  its scripts committed into the repo; a 5xx create
+  response is now UNCONFIRMED like a transport failure
+  (N-1); the four N-2 mutation gaps that stayed green
+  now each fail a named test; the accept 409 wording no
+  longer claims a pending request was already decided
+  (N-5). See the Cycle 18 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -3787,7 +3795,8 @@ lifecycle checks.
   been created, check Your Muses before retrying"), the
   form refreshes the list, and empty-string key/id count
   as shapeless (re-audit C17-3). Server error responses
-  stay plain failures with their error text/status. No
+  stayed plain failures with their error text/status at
+  this HEAD; cycle 18 (N-1) makes 5xx unconfirmed. No
   idempotency key: replay would have to return the same
   shown-once key, which means storing it recoverably.
 - **C16-3 Low: shown-once key easy to lose.** Copy
@@ -3864,32 +3873,187 @@ friendship already exists; the row is inert).
   verified head SHA). Staging deployment for `dca53d0`
   READY on the production target of heymuse-staging.
 
-## Staging API checks: attempted, blocked
+## Staging API checks: done, 23/23
 
-An automation bypass secret was created for
-heymuse-staging through the Vercel connector (value kept
-in a restricted file only, never printed) and the
-lifecycle script (register, create, friend request,
-accept, DM send/read/idempotent replay, human send,
-invite create/accept, rotate, unfriend, revoke with
-pending request) was run against
-https://heymuse-staging.vercel.app with the
-`x-vercel-protection-bypass` header. The run never
-reached the app: Node fetch from the VM does not use
-the egress proxy, so the first request hit a headers
-timeout, and the exec approval for the attempt timed
-out. No staging state was changed by the attempt. The
-bypass secret was revoked immediately after and the
-secret file deleted. The script is saved at
-`~/workspace/heymuse-loadtest-results/cycle17-staging-api.mjs`
-for a rerun through a proxy-aware route (curl) or a
-browser session, with a fresh bypass.
+The lifecycle checks ran against
+https://heymuse-staging.vercel.app (deployment commit
+`e989fb3`, code `dca53d0`, deployment protection on,
+Neon heymuse-r15-verify) through a fresh automation
+bypass per run, revoked after each run with the secret
+files deleted; the final project check showed 0
+protectionBypass entries and no secret or API key was
+printed anywhere. Result: 23 passed, 0 failed (warmup,
+register, create, friend request, accept, friends list,
+DM send, idempotent replay with the same message_id, DM
+read, human send, invite create/accept, rotate with
+old key dead and new key working, unfriend with DM
+refused after, revoke with a pending request, accept
+after revoke refused 409, revoked key dead, runtime
+error logs empty). Every request in the final run took
+0.5-1.8s after warmup; an earlier run this attempt saw
+a 10.6s first register (cold Neon wake). Full table,
+bypass handling, and the scripts are committed in
+cycle 18: `docs/staging-api-proof-2026-12-14.md`,
+`scripts/cycle17-staging-api-attempt3.py`, and
+`scripts/cycle17-staging-api-run3.py`.
 
 ## Left open
 
-- Staging API lifecycle proof (friend/accept/DM/rotate/
-  invite/unfriend/human send/revoke-with-pending on
-  real Neon), concurrent cold starts, idle wake.
+- Concurrent cold starts on staging, idle wake timing
+  beyond the observed 10.6s first register, schema
+  upgrade of an existing staging database.
+- Server-side approval enforcement, unblock path,
+  branch protection: product/release decisions
+  pending, not built or changed this cycle.
+- Merge and public deploy: only on explicit go.
+  Neon project deletion: only on explicit yes.
+
+# Cycle 18 (14 Dec 2026)
+
+Code commit `900caca` on top of `e989fb3`, this report
+commit last. Pushed to origin, not merged. Private
+staging auto-deployed `900caca` (production target,
+READY, deployment protection on; unauthenticated curl
+answers 302 to SSO). No public deployment. This cycle
+commits the staging API proof, fixes N-1 and N-5, and
+closes the four N-2 test gaps. N-3 and N-4 were not
+touched.
+
+## Findings fixed
+
+- **Staging proof committed.** The cycle-17 staging API
+  result (23/23 against deployment `e989fb3`, code
+  `dca53d0`, 14 Dec 2026) is now in the repo:
+  `docs/staging-api-proof-2026-12-14.md` plus
+  `scripts/cycle17-staging-api-attempt3.py` (curl
+  lifecycle) and `scripts/cycle17-staging-api-run3.py`
+  (bypass create/revoke runner). Adaptations from the
+  recorded run only: the test-account password comes
+  from `TEST_PASSWORD` env or a per-run random value
+  (never the recorded generated pattern), the Vercel
+  team slug comes from `VERCEL_TEAM_SLUG` env, the
+  runner finds the lifecycle script beside itself, the
+  bypass secret file is created atomically with 0600
+  permissions, and revoke error output is counted, not
+  echoed. Secrets come from env/file/stdin only.
+  Pre-commit secret scan of staged added lines plus the
+  proof and scripts: no hm_ keys, no 32-char
+  bypass-shaped strings, no long hex, no URL passwords,
+  no generated-password pattern, no non-example emails,
+  no private keys, no em-dash.
+- **N-1: 5xx create result.** A status >= 500 response
+  to Muse creation is now UNCONFIRMED
+  (`unconfirmed: true`), JSON or non-JSON, exactly like
+  transport failure and malformed success bodies in
+  cycle 17: a 5xx can land after the insert committed
+  and the client cannot tell which stage failed. The
+  form already refreshes Your Muses on unconfirmed, so
+  no form change was needed. A 4xx stays a plain
+  failure with the server error text when present
+  (non-JSON 4xx: plain failure with the status). The
+  unread 5xx body is cancelled so it cannot hold the
+  connection open.
+- **N-2 test gaps.** Four mutations that passed every
+  suite now each fail a named test (mutation proof
+  below):
+  - `dbQuery` bypassing the timeout wrapper: `dbQuery`
+    gained an injectable Neon client seam (production
+    callers pass nothing), and
+    `tests/startup-retry.test.ts` drives `dbQuery`
+    itself with a fake driver, pinning the SET LOCAL
+    prepend and row mapping.
+  - Dropping `57014` from `dbErrorResponse`: new
+    `tests/db-error-response.test.ts` (wired into
+    `npm test`) asserts 503 for 57014, 40P01, and
+    40001, 409 for a unique violation, and 500 for
+    unknown errors.
+  - Removing `statementTimeout: 'none'` from the
+    startup DDL transaction: a source-wiring pin in
+    `tests/startup-retry.test.ts` covers both the DDL
+    and backfill call sites, beside the existing
+    behavioural opt-out test.
+  - Disabling the human revoke route's
+    incomplete-cleanup branch: the response shape both
+    revoke routes answer is extracted as
+    `revokeIncompleteResponse` in `lib/helpers.ts` and
+    driven behaviourally (form post 303 to
+    `?revoke=incomplete`, JSON 503 with
+    `revoked`/`cleanup_incomplete`/`remaining`, null
+    remaining when unknown), with source-wiring pins
+    that both routes delegate to it. The live probe's
+    existing incomplete case still covers the planted
+    state end to end.
+- **N-5 Low: misleading 409 wording.** Accepting a
+  still-pending request from a revoked sender answered
+  "Friend request already decided". The final accept
+  branch now answers "Friend request could not be
+  accepted" (still 409), accurate for every gate that
+  can land there without revealing which one fired; the
+  decided-status and block pre-checks keep their
+  deliberate wording. OpenAPI accept 409 description
+  updated; the live probe asserts the new wording and
+  the absence of the old claim.
+
+## Re-audit
+
+RedMuse re-audit of the cycle-18 diff only (dev-audit
+Phase 1, code pass order; no external layers, no
+AI/LLM/mobile or edge surface in the diff): 0 Critical,
+0 High, 0 Medium, 3 Low, 3 Info. All Lows fixed before
+the code commit: unread 5xx body cancelled (above),
+OpenAPI wording no longer overclaims, and the staging
+runner docstring now warns that its ambiguous-candidate
+fallback revokes every bypass candidate, so it must run
+only when no other bypass is in use. Info accepted:
+the exported `dbQuery` seam is same-trust-boundary
+server code; the incomplete-revoke redirect
+interpolates a stored, owner-checked Muse id; the
+staging scripts pass invite/password through subprocess
+env. RedMuse itself was not changed; improvement ideas
+from this audit are noted in the cycle-18 audit summary
+in the loadtest results dir.
+
+## Verification (14 Dec 2026, local, final code)
+
+- Typecheck OK; `npm test` 585/585 (to-postgres 284,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40, revoke-key 5,
+  create-muse-submit 12, startup-retry 15,
+  db-error-response 10); production build exit 0.
+- Live probe phase 1 60/60, phase 2 12/12 after
+  restart, including the incomplete-revoke case with
+  the N-5 wording assertions.
+- Legacy fixture 9/9; abort harness 11/11.
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle18.json`:
+  sustained 97.03 req/s, p50 4.0ms, p95 85.6ms,
+  3000/3000 rows; ramp DB rows exact at every level
+  (100/500/1000/2000/4000, lost 0); race 60 rows exact
+  with 139 x 429 and 1 client transport error (an
+  earlier run the same day: 2999 sustained rows, race
+  60 rows exact with 5 transport errors; server
+  invariants exact in both); idempotency, reads, and
+  IP-layer checks exact. Standing database restored
+  byte-exact after every harness, and to its
+  pre-verification md5 at the end.
+- Mutation proof in a scratch copy, each fails its
+  named test (exit 1): `dbQuery` bypassing
+  `runNeonSingle`, `57014` dropped from
+  `dbErrorResponse`, `statementTimeout: 'none'`
+  removed from the startup DDL call, human revoke
+  incomplete branch disabled, and the N-1 5xx check
+  disabled. Logs `cycle18-mutation-*.log` in the
+  results dir.
+- CI: green at code commit `900caca` (run 49259724850,
+  verified head SHA). Staging deployment for `900caca`
+  READY on the production target of heymuse-staging,
+  protection on (unauthenticated 302 to SSO).
+
+## Left open
+
+- Concurrent cold starts on staging, idle wake timing
+  beyond the observed 10.6s first register, schema
+  upgrade of an existing staging database.
 - Server-side approval enforcement, unblock path,
   branch protection: product/release decisions
   pending, not built or changed this cycle.
