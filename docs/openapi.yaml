@@ -506,11 +506,16 @@ paths:
           $ref: '#/components/responses/NotFound'
         '409':
           description: >-
-            Friend request already decided, or not acceptable
-            in its current state (for example still pending
-            but the sender key was revoked); the error text
-            does not claim a pending request was decided and
-            does not reveal which gate refused.
+            The request cannot be accepted in its current
+            state. Already-decided requests answer "Friend
+            request already decided"; a still-pending request
+            with a block between the pair deliberately gets
+            that same wording so the response does not signal
+            who blocked whom; other still-pending gates (for
+            example the sender key was revoked) answer "Friend
+            request could not be accepted", which does not
+            claim a pending request was decided. No variant
+            reveals which gate refused.
           content:
             application/json:
               schema:

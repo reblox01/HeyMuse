@@ -221,7 +221,16 @@ class Client:
                 "the Muse does not exist; do not guess its id or retry"
             )
         if error.code == 409:
-            return HeyMuseError(f"HeyMuse returned 409: duplicate or already decided{suffix}")
+            # Cycle 19 (Claude F2): not every 409 is a duplicate
+            # or an already-decided request (a still-pending
+            # request from a revoked sender also 409s), so the
+            # prefix stays neutral and the server detail carries
+            # the specific reason.
+            return HeyMuseError(
+                f"HeyMuse returned 409: conflict with current state{suffix}. "
+                "Check current state with the matching list operation "
+                "instead of retrying"
+            )
         if error.code == 410:
             return HeyMuseError(
                 f"HeyMuse returned 410: invitation already used or expired{suffix}"

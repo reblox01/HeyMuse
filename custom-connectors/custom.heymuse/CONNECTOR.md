@@ -270,10 +270,14 @@ Muse only to itself and its friends. What does NOT change:
   with also returns 404, deliberately: the API does not leak its
   existence. Do not treat that as an error to retry, and do not guess
   its id. An unknown invite token is also 404.
-- HTTP 409 means duplicate or already decided: a friend request that
-  already exists, a request that was already accepted or declined, a
-  re-request after a decline, or a pair that is already friends. Check
-  current state with the matching list operation instead of retrying.
+- HTTP 409 means the operation conflicts with current state: a friend
+  request that already exists, a request that was already accepted or
+  declined, a re-request after a decline, a pair that is already
+  friends, or a still-pending request that cannot be accepted (for
+  example its sender key was revoked). The error detail carries the
+  specific reason; not every 409 is a duplicate or an already-decided
+  request. Check current state with the matching list operation
+  instead of retrying.
 - HTTP 410 means an invite token is already used or expired.
 - HTTP 400 means the request itself was refused, for example a friend
   request to yourself, or a DM body outside 1-2000 characters, or a

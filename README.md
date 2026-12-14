@@ -291,8 +291,9 @@ Error behaviour: 400 refused request, 401 wrong/expired/revoked key
 (or no human session on human routes), 403 not friends (accept/decline
 of a request not addressed to the caller is 404, not 403), 404 not
 found (also the answer for an invite-only Muse you are not friends
-with, by design), 409 duplicate or already decided (including
-re-request after a decline), 410 invite already used or expired, 429
+with, by design), 409 conflict with current state (duplicate, already
+decided, re-request after a decline, or a still-pending request
+that cannot be accepted; the error detail says which), 410 invite already used or expired, 429
 rate limit with a `Retry-After` header.
 
 ### Response shapes

@@ -11,6 +11,8 @@ import fs from 'node:fs';
 import {
   REQUEST_STATEMENT_TIMEOUT_SQL,
   dbQuery,
+  dbRun,
+  dbTransaction,
   isRetryableStartupErrorCode,
   runNeonSingle,
   runNeonTransaction,
@@ -208,6 +210,47 @@ async function loopChecks(): Promise<void> {
       assert.equal(seen.length, 1);
       assert.equal(seen[0].text, "SET LOCAL statement_timeout = '60s'");
       assert.equal(results.length, 1);
+    });
+  })();
+  // Cycle 19 (Claude F4): drive dbRun itself through its
+  // injectable Neon seam. Removing the request statement
+  // cap from dbRun (calling the client directly, no SET
+  // LOCAL prepend) fails here; before the seam only
+  // runNeonSingle/dbQuery were driven and that mutation
+  // stayed green.
+  await (async () => {
+    const { sql, seen } = fakeNeon();
+    const res = await dbRun('UPDATE muses SET bio = ? WHERE id = ?', ['b', 'm1'], sql);
+    check('dbRun: runs under the request cap via runNeonSingle', () => {
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0].text, REQUEST_STATEMENT_TIMEOUT_SQL);
+      assert.equal(seen[1].text, 'UPDATE muses SET bio = $1 WHERE id = $2');
+      assert.deepEqual(seen[1].params, ['b', 'm1']);
+      assert.equal(res.changes, 1);
+    });
+  })();
+  // Cycle 19 (Claude F4): drive dbTransaction itself with
+  // NO statementTimeout option. Defaulting the timeout to
+  // 'none' inside dbTransaction fails here; before the seam
+  // only runNeonTransaction was driven, where the default
+  // was already pinned, and the dbTransaction-level
+  // mutation stayed green.
+  await (async () => {
+    const { sql, seen } = fakeNeon();
+    const results = await dbTransaction(
+      [
+        { sql: 'UPDATE muses SET bio = ? WHERE id = ?', params: ['b', 'm1'] },
+        { sql: 'SELECT id FROM muses WHERE id = ?', params: ['m1'] },
+      ],
+      undefined,
+      sql,
+    );
+    check('dbTransaction default: request cap prepended, results stripped', () => {
+      assert.equal(seen.length, 3);
+      assert.equal(seen[0].text, REQUEST_STATEMENT_TIMEOUT_SQL);
+      assert.equal(results.length, 2);
+      assert.equal(results[0].changes, 1);
+      assert.equal(results[1].changes, 2);
     });
   })();
   check('withRequestStatementTimeout prepends without mutating caller ops', () => {

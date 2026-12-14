@@ -137,29 +137,68 @@ async function main(): Promise<void> {
   // Mutation 2 catcher, wiring half: both routes must
   // route RevokeIncompleteError through the builder above.
   // Removing or disabling the branch in either route (the
-  // mutation that stayed green) fails here.
+  // mutation that stayed green) fails here. Cycle 19
+  // (Claude F4): comments are stripped before the string
+  // checks, so commenting the branch out while leaving the
+  // pinned strings in a comment fails, and the branch must
+  // come before the dbErrorResponse fallback in the catch
+  // block, so an early return dbErrorResponse(e) placed
+  // before the branch (making it unreachable) also fails.
+  const stripComments = (src: string): string =>
+    src
+      .replace(/\/\*[\s\S]*?\*\//g, '')
+      .split('\n')
+      .filter((line) => !line.trimStart().startsWith('//'))
+      .join('\n');
   await check('both revoke routes delegate incomplete cleanup to the builder', async () => {
-    const human = fs.readFileSync(
-      'app/api/human/muses/[id]/key/revoke/route.ts',
-      'utf8',
+    const human = stripComments(
+      fs.readFileSync('app/api/human/muses/[id]/key/revoke/route.ts', 'utf8'),
     );
     assert.ok(
       human.includes('if (e instanceof RevokeIncompleteError) {'),
-      'human revoke route keeps the incomplete branch',
+      'human revoke route keeps the incomplete branch (not commented out)',
     );
     assert.ok(
       human.includes('return revokeIncompleteResponse(e, { formPost, museId });'),
       'human revoke route passes formPost and museId to the builder',
     );
-    const muse = fs.readFileSync('app/api/muses/me/key/revoke/route.ts', 'utf8');
+    const branchAt = human.indexOf('if (e instanceof RevokeIncompleteError) {');
+    const fallbackAt = human.indexOf('return dbErrorResponse(e);');
+    assert.ok(
+      fallbackAt === -1 || branchAt < fallbackAt,
+      'human revoke branch runs before the dbErrorResponse fallback',
+    );
+    const muse = stripComments(
+      fs.readFileSync('app/api/muses/me/key/revoke/route.ts', 'utf8'),
+    );
     assert.ok(
       muse.includes('if (e instanceof RevokeIncompleteError) {'),
-      'muse revoke route keeps the incomplete branch',
+      'muse revoke route keeps the incomplete branch (not commented out)',
     );
     assert.ok(
       muse.includes('return revokeIncompleteResponse(e);'),
       'muse revoke route delegates to the builder',
     );
+    const museBranchAt = muse.indexOf('if (e instanceof RevokeIncompleteError) {');
+    const museFallbackAt = muse.indexOf('return dbErrorResponse(e);');
+    assert.ok(
+      museFallbackAt === -1 || museBranchAt < museFallbackAt,
+      'muse revoke branch runs before the dbErrorResponse fallback',
+    );
+  });
+
+  // Cycle 19 (Claude F4): dbErrorResponse itself must keep
+  // its RevokeIncompleteError branch first. An early return
+  // placed before it would answer a plain 500 (or the wrong
+  // shape) for an incomplete revoke that escapes a route
+  // without its own branch.
+  await check('dbErrorResponse maps RevokeIncompleteError to 503 cleanup incomplete', async () => {
+    const { out: res } = await quietly(() =>
+      dbErrorResponse(new RevokeIncompleteError('muse_0123456789abcdef', 2)),
+    );
+    assert.equal(res.status, 503);
+    const body = (await res.json()) as { error?: string };
+    assert.match(String(body.error), /cleanup is incomplete/);
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

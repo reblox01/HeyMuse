@@ -743,9 +743,18 @@ export async function dbQuery<T = any>(
  * updateLanded below); `changes !== 1 -> 409` alone answers a false
  * 409 for a write that landed.
  */
-export async function dbRun(sqlText: string, params: any[] = []): Promise<{ changes: number }> {
-  if (usingNeon()) {
-    const res = await runNeonSingle(getNeon(), sqlText, params);
+export async function dbRun(
+  sqlText: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  params: any[] = [],
+  neonClient?: NeonClient,
+): Promise<{ changes: number }> {
+  // Cycle 19 (Claude F4): injectable Neon seam like dbQuery's,
+  // so a test drives dbRun itself and pins the request
+  // statement cap; removing the cap from dbRun passed every
+  // suite before. Production callers pass nothing.
+  if (neonClient !== undefined || usingNeon()) {
+    const res = await runNeonSingle(neonClient ?? getNeon(), sqlText, params);
     return { changes: typeof res.rowCount === 'number' ? res.rowCount : -1 };
   }
   const info = getSqlite().prepare(sqlText).run(...params);
@@ -918,9 +927,16 @@ export type TxOpResult = {
 export async function dbTransaction(
   ops: TxOp[],
   opts: { statementTimeout?: 'request' | 'none' } = {},
+  // Cycle 19 (Claude F4): injectable Neon seam so a test
+  // drives dbTransaction itself, with opts omitted, and
+  // pins the default request statement cap; defaulting
+  // the timeout to 'none' in the opts default above
+  // passed every suite before. Production callers pass
+  // nothing.
+  neonClient?: NeonClient,
 ): Promise<TxOpResult[]> {
-  if (usingNeon()) {
-    return runNeonTransaction(getNeon(), ops, opts);
+  if (neonClient !== undefined || usingNeon()) {
+    return runNeonTransaction(neonClient ?? getNeon(), ops, opts);
   }
   const db = getSqlite();
   // L11: BEGIN IMMEDIATE runs INSIDE the try, so a SQLITE_BUSY failure
