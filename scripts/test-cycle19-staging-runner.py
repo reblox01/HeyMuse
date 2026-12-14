@@ -49,7 +49,7 @@ if name == "get_project":
     project = {"id": "prj_fake", "name": "heymuse-staging",
           "ssoProtection": {"enabled": True, "deploymentType": "all"},
           "passwordProtection": {"enabled": False, "deploymentType": None}}
-    if mode != "list_blind":
+    if mode not in ("list_blind", "ok_pre_blind"):
         project["protectionBypass"] = {s: {"note": n} for s, n in state["bypasses"].items()}
     emit(project)
 elif name == "get_deployment":
@@ -253,6 +253,14 @@ def main():
           r["rc"] == 10 and len(r["recovery_files"]) == 1
           and r["secret"] not in r["out"],
           f"rc={r['rc']}")
+
+    r = run_scenario("ok_pre_blind",
+                     pre_existing={pre_secret: "cycle17 bypass env rotation fake"})
+    check("blind list view with pre-existing entry: only ours revoked, pre-existing kept",
+          r["rc"] == 0
+          and r["bypasses"] == {pre_secret: "cycle17 bypass env rotation fake"}
+          and pre_secret not in r["out"] and r["secret"] not in r["out"],
+          f"rc={r['rc']} bypasses={len(r['bypasses'])}")
 
     print(f"\n{passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

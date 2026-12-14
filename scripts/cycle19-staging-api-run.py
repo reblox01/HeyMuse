@@ -6,9 +6,12 @@ project, runs the 23-check lifecycle script against it, then
 revokes the bypass and verifies the revocation before exiting.
 
 Fail-closed rules (GPT F-18-01 / Claude F6):
-- The pre-run bypass set is recorded first (get_project). Only
-  entries that appear after generate are ever used or revoked;
-  pre-existing bypasses are never touched.
+- Ours is identified by this run's unique note in the
+  generate response bypass map; every other entry in that map
+  is pre-existing and is never used or revoked. (Verified on
+  the real project: get_project returns a trimmed view with
+  no protectionBypass field, while generate/revoke responses
+  carry the full map.)
 - Revoke is confirmed only when ALL of these hold: the revoke
   call exits 0, its structured response parses and does not
   contain the secret or an error, and a fresh get_project
@@ -23,11 +26,11 @@ Fail-closed rules (GPT F-18-01 / Claude F6):
   dir is kept and its path printed instead.
 - The same rule covers candidate cleanup and generate failures
   after a bypass may have been created, including a timeout
-  during generate: new entries are discovered by re-listing
-  and diffing against the pre-run set, then revoked and
-  verified the same way. If discovery itself fails, recovery
-  info is preserved (note, project, timestamp) and the run
-  exits 10.
+  during generate: entries carrying this run's note are
+  revoked and verified the same way, and when none can be
+  identified the run fails closed with recovery info keyed
+  by the note (exit 10) instead of assuming nothing was
+  created.
 
 Exit codes: 0 lifecycle passed and cleanup confirmed;
 lifecycle exit code when it failed but cleanup is confirmed;
@@ -258,13 +261,17 @@ def write_recovery(secrets_with_notes, reason, lifecycle_rc):
         return None
 
 
-def revoke_and_verify(secret, note, pre_run, tmpdir, label, allowed_extra=()):
+def revoke_and_verify(secret, note, base, tmpdir, label, allowed_extra=()):
     """Revoke one bypass and confirm it. Confirmed only when the
     revoke call exits 0, its structured response parses without
-    the secret or an error, and a re-list shows the secret gone
-    with the bypass set back to exactly pre_run. One retry when
-    the first attempt leaves the secret listed. Returns True
-    only when confirmed."""
+    the secret or an error, the response bypass map is back to
+    exactly the pre-existing set (base, when known) plus any
+    candidates this cleanup has not revoked yet, and a
+    get_project re-list does not show the secret (that list
+    view is blind to bypass entries on the real project, so an
+    empty list is recorded but the revoke response map is the
+    state proof). One retry when the first attempt leaves the
+    secret listed. Returns True only when confirmed."""
     for attempt in (1, 2):
         res = call_tool(
             "update_project_protection_bypass",
@@ -272,42 +279,47 @@ def revoke_and_verify(secret, note, pre_run, tmpdir, label, allowed_extra=()):
              "requestBody": {"revoke": {"secret": secret, "regenerate": False}}},
             tmpdir, f"revoke-{label}-{attempt}",
         )
+        response_entries = bypass_entries(res.parsed) if res.parse_ok else {}
         response_clean = (
             not res.timed_out and res.returncode == 0 and res.parse_ok
-            and secret not in bypass_entries(res.parsed)
+            and secret not in response_entries
             and not has_error_shape(res.parsed)
         )
         log(f"bypass revoke ({label} attempt {attempt}): exit={res.returncode} "
             f"parse_ok={res.parse_ok} timeout={res.timed_out} "
-            f"response_clean={response_clean} stderr_bytes={res.stderr_bytes}")
+            f"response_clean={response_clean} "
+            f"response_bypass_count={len(response_entries)} "
+            f"stderr_bytes={res.stderr_bytes}")
         entries, _ = list_bypasses(tmpdir, f"after-revoke-{label}-{attempt}")
         if entries is None:
             log(f"bypass re-list after revoke ({label}): unconfirmed")
             return False
-        log(f"bypass count after revoke ({label} attempt {attempt}): "
-            f"{len(entries)} (pre-run {len(pre_run)})")
-        # This secret gone, pre-existing entries untouched, and
-        # nothing present beyond pre-run plus candidates this
-        # cleanup has not revoked yet.
-        state_clean = (
-            secret not in entries
-            and set(pre_run) <= set(entries)
-            and set(entries) <= set(pre_run) | set(allowed_extra)
+        log(f"bypass list-view count after revoke ({label} attempt {attempt}): "
+            f"{len(entries)}")
+        map_clean = secret not in response_entries and (
+            base is None
+            or (set(base) <= set(response_entries)
+                and set(response_entries) <= set(base) | set(allowed_extra))
         )
+        list_clean = secret not in entries and (
+            not entries or base is None
+            or set(entries) <= set(base) | set(allowed_extra)
+        )
+        state_clean = map_clean and list_clean
         if response_clean and state_clean:
             return True
         if state_clean:
             # State is clean but the revoke response itself was
             # not structured confirmation. Fail closed: the
             # caller preserves recovery info and exits 10.
-            log(f"bypass revoke ({label}): list clean but response unconfirmed")
+            log(f"bypass revoke ({label}): state clean but response unconfirmed")
             return False
         if attempt == 1:
             log(f"bypass revoke ({label}): still listed, retrying once")
     return False
 
 
-def cleanup_new_entries(new_entries, pre_run, tmpdir, label, reason, lifecycle_rc):
+def cleanup_new_entries(new_entries, base, tmpdir, label, reason, lifecycle_rc):
     """Revoke every new entry fail-closed. Returns True when all
     confirmed gone; otherwise preserves recovery info for the
     unconfirmed ones and returns False."""
@@ -315,7 +327,7 @@ def cleanup_new_entries(new_entries, pre_run, tmpdir, label, reason, lifecycle_r
     ordered = sorted(new_entries.items(), key=lambda kv: str(kv[1]))
     for i, (secret, note) in enumerate(ordered):
         remaining = [s for s, _ in ordered[i + 1:]]
-        if not revoke_and_verify(secret, note, pre_run, tmpdir, f"{label}{i}",
+        if not revoke_and_verify(secret, note, base, tmpdir, f"{label}{i}",
                                  allowed_extra=remaining):
             unconfirmed.append((secret, note))
     if unconfirmed:
@@ -328,15 +340,6 @@ def cleanup_new_entries(new_entries, pre_run, tmpdir, label, reason, lifecycle_r
                 "temp dir will be kept")
         return False
     return True
-
-
-def discover_new_entries(pre_run, tmpdir, label):
-    """Re-list and diff against pre_run. Returns the new entries
-    dict, or None when discovery cannot be confirmed."""
-    entries, _ = list_bypasses(tmpdir, label)
-    if entries is None:
-        return None
-    return {s: n for s, n in entries.items() if s not in pre_run}
 
 
 def main():
@@ -369,7 +372,7 @@ def main():
         if pre_run is None:
             log("pre-run bypass list unconfirmed; refusing to generate")
             return EXIT_CLEANUP_UNCONFIRMED
-        log(f"bypass count pre-run: {len(pre_run)}")
+        log(f"bypass list-view count pre-run: {len(pre_run)}")
         sso = project.get("ssoProtection") if isinstance(project, dict) else None
         log(f"ssoProtection={json.dumps(sso)}")
         log(f"passwordProtection={json.dumps(project.get('passwordProtection'))}")
@@ -420,68 +423,64 @@ def main():
         log(f"bypass generate: exit={gen.returncode} parse_ok={gen.parse_ok} "
             f"timeout={gen.timed_out} stderr_bytes={gen.stderr_bytes}")
         generate_failed = gen.timed_out or gen.returncode != 0 or not gen.parse_ok
-
-        # Source of truth is a fresh re-list diffed against the
-        # pre-run set, whatever generate claimed. This covers a
-        # timeout or unparseable response after creation.
-        new_entries = discover_new_entries(pre_run, tmpdir, "after-generate")
-        # Eventual consistency / a generate that lands after a
-        # timeout: re-discover a few times before concluding.
-        for _ in range(2):
-            if new_entries:
-                break
-            time.sleep(float(os.environ.get("DISCOVERY_RETRY_SLEEP", "3")))
-            new_entries = discover_new_entries(pre_run, tmpdir, "after-generate-retry")
-        if new_entries is None:
-            path = write_recovery([], "generate outcome unknown, discovery failed", None)
-            log(f"CLEANUP UNCONFIRMED: could not discover bypasses after generate; "
-                f"recovery info at {path}")
-            keep_tmpdir = path is None
-            return EXIT_CLEANUP_UNCONFIRMED
-        # Union in whatever the generate response itself
-        # carried: if the get_project list view does not
-        # expose bypass entries, the diff alone would miss a
-        # created bypass and leave it live.
         gen_entries = bypass_entries(gen.parsed) if gen.parse_ok else {}
-        for secret_key, secret_note in gen_entries.items():
-            if secret_key not in pre_run:
-                new_entries.setdefault(secret_key, secret_note)
-        log(f"new bypass entries after generate: {len(new_entries)}")
+        # Identification is by this run's unique note in the
+        # generate response bypass map. Verified on the real
+        # project 14 Dec 2026: get_project returns a trimmed
+        # view with no protectionBypass field at all, while
+        # generate/revoke responses carry the full map,
+        # including pre-existing entries (an isEnvVar bypass
+        # from cycle 17). Entries without our note are
+        # pre-existing and are never used or revoked; they
+        # form the base set the revoke response map must
+        # return to.
+        ours = {k: n for k, n in gen_entries.items() if n == NOTE}
+        pre_existing = {k: n for k, n in gen_entries.items() if n != NOTE}
+        log(f"generate response bypass entries: {len(gen_entries)} "
+            f"(ours by note: {len(ours)}, pre-existing: {len(pre_existing)})")
 
-        if generate_failed and not new_entries:
-            # Generate failed, timed out, or answered
-            # unparseably, and discovery found nothing. That
-            # cannot prove nothing was created (the list view
-            # may not expose bypasses), so fail closed with
-            # recovery info keyed by the note.
+        if generate_failed:
+            # Secondary discovery: a list view that does expose
+            # entries may show ours by note after a timeout or
+            # unparseable generate response.
+            listed, _ = list_bypasses(tmpdir, "after-generate-failed")
+            if listed:
+                for k, n in listed.items():
+                    if n == NOTE:
+                        ours.setdefault(k, n)
+            if not ours:
+                # Nothing identifiable. That cannot prove
+                # nothing was created (the list view may be
+                # blind), so fail closed with recovery info
+                # keyed by the note for manual revocation.
+                path = write_recovery(
+                    [], "generate failed and no bypass with this run's note "
+                        "could be identified", None)
+                log(f"CLEANUP UNCONFIRMED: generate outcome unknown; "
+                    f"recovery info at {path}")
+                keep_tmpdir = path is None
+                return EXIT_CLEANUP_UNCONFIRMED
+            base = pre_existing if gen_entries else None
+            ok = cleanup_new_entries(
+                ours, base, tmpdir, "generate-failed",
+                "generate failed after possible creation", None)
+            return 3 if ok else EXIT_CLEANUP_UNCONFIRMED
+        if len(ours) != 1:
+            if ours:
+                ok = cleanup_new_entries(
+                    ours, pre_existing, tmpdir, "candidate",
+                    f"expected exactly one bypass with this run's note, "
+                    f"found {len(ours)}", None)
+                return 4 if ok else EXIT_CLEANUP_UNCONFIRMED
             path = write_recovery(
-                [], "generate failed and no new bypass could be discovered", None)
-            log(f"CLEANUP UNCONFIRMED: generate outcome unknown; "
+                [], "generate succeeded but no bypass carries this run's note",
+                None)
+            log(f"CLEANUP UNCONFIRMED: no bypass identified by note; "
                 f"recovery info at {path}")
             keep_tmpdir = path is None
             return EXIT_CLEANUP_UNCONFIRMED
-        if generate_failed:
-            ok = cleanup_new_entries(
-                new_entries, pre_run, tmpdir, "generate-failed",
-                "generate failed after possible creation", None)
-            keep_tmpdir = not ok and not os.environ.get("RECOVERY_DIR")
-            return 3 if ok else EXIT_CLEANUP_UNCONFIRMED
-        if len(new_entries) != 1:
-            ok = cleanup_new_entries(
-                new_entries, pre_run, tmpdir, "candidate",
-                f"expected exactly one new bypass, found {len(new_entries)}", None)
-            return 4 if ok else EXIT_CLEANUP_UNCONFIRMED
-        secret, note = next(iter(new_entries.items()))
-        gen_confirms = gen_entries.get(secret) == NOTE
-        if note is not None and note != NOTE and not gen_confirms:
-            log("new bypass note does not match this run; refusing to use it, "
-                "revoking it fail-closed")
-            ok = cleanup_new_entries(
-                new_entries, pre_run, tmpdir, "note-mismatch",
-                "new bypass note mismatch", None)
-            return 4 if ok else EXIT_CLEANUP_UNCONFIRMED
-        log(f"bypass identified by pre-run diff (list note match={note == NOTE}, "
-            f"generate response confirms={gen_confirms})")
+        secret, note = next(iter(ours.items()))
+        log("bypass identified by unique note in generate response map")
 
         secret_file = os.path.join(tmpdir, "bypass-secret")
         fd = os.open(secret_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
@@ -512,18 +511,25 @@ def main():
         log(f"lifecycle exit={lifecycle_rc}")
 
         ok = cleanup_new_entries(
-            {secret: note}, pre_run, tmpdir, "main",
+            {secret: note}, pre_existing, tmpdir, "main",
             "main revoke unconfirmed", lifecycle_rc)
         if not ok:
             return EXIT_CLEANUP_UNCONFIRMED
         entries, _ = list_bypasses(tmpdir, "final")
-        if entries is None or set(entries) != set(pre_run):
+        if entries is None or secret in entries or (
+            entries and set(entries) != set(pre_existing)
+        ):
             path = write_recovery(
-                [(secret, note)], "final bypass list does not match pre-run", lifecycle_rc)
+                [(secret, note)], "final bypass list does not match pre-existing set",
+                lifecycle_rc)
             log(f"CLEANUP UNCONFIRMED: final list mismatch; recovery info at {path}")
             keep_tmpdir = path is None
             return EXIT_CLEANUP_UNCONFIRMED
-        log(f"bypass count final: {len(entries)} (pre-run {len(pre_run)}), cleanup confirmed")
+        log(f"bypass cleanup confirmed: revoke map back to "
+            f"{len(pre_existing)} pre-existing entr"
+            f"{'y' if len(pre_existing) == 1 else 'ies'}, "
+            f"list-view count final {len(entries)} "
+            f"(pre-run list-view {len(pre_run)})")
         return lifecycle_rc if lifecycle_rc is not None else 1
     finally:
         if keep_tmpdir or RECOVERY_WRITE_FAILED:
