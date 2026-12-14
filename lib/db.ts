@@ -602,12 +602,122 @@ export function usingNeon(): boolean {
   return Boolean(process.env.DATABASE_URL);
 }
 
+/**
+ * R15 cycle 17 (Claude cycle-16 C16-4, Low): normal
+ * requests carried no database time limit. Staging Neon
+ * reported statement_timeout=0 and lock_timeout=0, and the
+ * app set limits only inside the startup transactions, so
+ * a stuck lock or runaway statement on a normal request
+ * hung until the platform cut the function off. Every Neon
+ * statement the app runs now executes inside a transaction
+ * whose first statement is this SET LOCAL, capping each
+ * following statement (lock waits included) at 15s; a
+ * breach answers 57014, which dbErrorResponse maps as a
+ * server error the caller can retry, instead of a hang.
+ * SET LOCAL is transaction-scoped, so nothing leaks into
+ * the pooled connection for the next request, and no
+ * role-level setting has to be provisioned (or kept in
+ * sync) outside the app. Exceptions, deliberate: the
+ * startup transactions pass statementTimeout: 'none' --
+ * the DDL pass keeps no statement cap (a large index
+ * rebuild may legitimately run long; its lock waits are
+ * already bounded at 500ms) and the backfill pass sets
+ * its own 60s cap first (cycle 15 C14-2), which a 15s
+ * prepend would not break but would obscure. SQLite is
+ * unchanged: busy_timeout already bounds its lock waits.
+ */
+export const REQUEST_STATEMENT_TIMEOUT_SQL =
+  "SET LOCAL statement_timeout = '15s'";
+
+/** Prepend the request statement cap to a transaction's
+ * ops. Exported for direct test execution. */
+export function withRequestStatementTimeout(ops: TxOp[]): TxOp[] {
+  return [{ sql: REQUEST_STATEMENT_TIMEOUT_SQL }, ...ops];
+}
+
+// The Neon client shape the runners below use, so tests can
+// drive them with a fake driver and pin the timeout wiring
+// behaviourally (cycle 17 C16-5) instead of by source text.
+// eslint-disable-next-line @typescript-eslint/no-explicit-any
+export type NeonClient = any;
+
+/**
+ * Run ONE Neon statement under the request statement cap:
+ * a two-statement transaction (SET LOCAL, then the
+ * statement), returning the statement's own full result.
+ * One HTTP request either way; the cap is the only change.
+ */
+export async function runNeonSingle(
+  sql: NeonClient,
+  sqlText: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  params: any[] = [],
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+): Promise<any> {
+  const results = await sql.transaction(
+    [sql(REQUEST_STATEMENT_TIMEOUT_SQL, []), sql(toPostgres(sqlText), params)],
+    { fullResults: true },
+  );
+  if (!Array.isArray(results) || results.length !== 2) {
+    throw new Error(
+      `runNeonSingle: Neon returned ${Array.isArray(results) ? results.length : 'a non-array'} result(s) for 2 statements; refusing to map them`,
+    );
+  }
+  return results[1];
+}
+
+/**
+ * Run a Neon transaction under the request statement cap
+ * (unless the caller opts out, startup only), returning
+ * one result per caller op: the SET LOCAL result is
+ * stripped, so caller indexing is unchanged.
+ */
+export async function runNeonTransaction(
+  sql: NeonClient,
+  ops: TxOp[],
+  opts: { statementTimeout?: 'request' | 'none' } = {},
+): Promise<TxOpResult[]> {
+  const capped = opts.statementTimeout !== 'none';
+  const effectiveOps = capped ? withRequestStatementTimeout(ops) : ops;
+  const queries = effectiveOps.map((op) => sql(toPostgres(op.sql), op.params ?? []));
+  const results = await sql.transaction(queries, { fullResults: true });
+  // L9: the driver is trusted to return one result per op, but callers
+  // index results[i] blindly, so verify the shape here instead of
+  // letting a short/long result list silently misalign the ops.
+  if (!Array.isArray(results) || results.length !== effectiveOps.length) {
+    throw new Error(
+      `dbTransaction: Neon returned ${Array.isArray(results) ? results.length : 'a non-array'} result(s) for ${effectiveOps.length} op(s); refusing to map them to ops`,
+    );
+  }
+  const callerResults = capped ? results.slice(1) : results;
+  return callerResults.map(
+    (r: { rowCount?: number; rows?: Record<string, unknown>[] }, idx: number) => {
+      if (r === null || r === undefined || typeof r !== 'object') {
+        throw new Error(`dbTransaction: Neon result ${idx} is not an object`);
+      }
+      if (typeof r.rowCount !== 'number' && !Array.isArray(r.rows)) {
+        throw new Error(
+          `dbTransaction: Neon result ${idx} has neither a numeric rowCount nor rows`,
+        );
+      }
+      return {
+        // -1 means "rowCount unknown on Neon", NOT "zero rows changed".
+        // Callers that depend on the affected-row count (e.g. a lost
+        // race detected via changes === 0) must verify the resulting
+        // state instead of trusting changes when it is -1.
+        changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
+        rows: Array.isArray(r.rows) ? r.rows : [],
+      };
+    },
+  );
+}
+
 /** Run a SELECT-style query, return rows as plain objects. */
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 export async function dbQuery<T = any>(sqlText: string, params: any[] = []): Promise<T[]> {
   if (usingNeon()) {
-    const rows = await getNeon()(toPostgres(sqlText), params);
-    return rows as T[];
+    const res = await runNeonSingle(getNeon(), sqlText, params);
+    return (res.rows ?? []) as T[];
   }
   return getSqlite().prepare(sqlText).all(...params) as T[];
 }
@@ -624,7 +734,7 @@ export async function dbQuery<T = any>(sqlText: string, params: any[] = []): Pro
  */
 export async function dbRun(sqlText: string, params: any[] = []): Promise<{ changes: number }> {
   if (usingNeon()) {
-    const res = await getNeon()(toPostgres(sqlText), params, { fullResults: true });
+    const res = await runNeonSingle(getNeon(), sqlText, params);
     return { changes: typeof res.rowCount === 'number' ? res.rowCount : -1 };
   }
   const info = getSqlite().prepare(sqlText).run(...params);
@@ -794,39 +904,12 @@ export type TxOpResult = {
  * L11: if the lock still cannot be taken, dbTransaction() throws
  * SqliteBusyError; routes should map it to 503 via isSqliteBusy().
  */
-export async function dbTransaction(ops: TxOp[]): Promise<TxOpResult[]> {
+export async function dbTransaction(
+  ops: TxOp[],
+  opts: { statementTimeout?: 'request' | 'none' } = {},
+): Promise<TxOpResult[]> {
   if (usingNeon()) {
-    const sql = getNeon();
-    const queries = ops.map((op) => sql(toPostgres(op.sql), op.params ?? []));
-    const results = await sql.transaction(queries, { fullResults: true });
-    // L9: the driver is trusted to return one result per op, but callers
-    // index results[i] blindly, so verify the shape here instead of
-    // letting a short/long result list silently misalign the ops.
-    if (!Array.isArray(results) || results.length !== ops.length) {
-      throw new Error(
-        `dbTransaction: Neon returned ${Array.isArray(results) ? results.length : 'a non-array'} result(s) for ${ops.length} op(s); refusing to map them to ops`,
-      );
-    }
-    return results.map(
-      (r: { rowCount?: number; rows?: Record<string, unknown>[] }, idx: number) => {
-        if (r === null || r === undefined || typeof r !== 'object') {
-          throw new Error(`dbTransaction: Neon result ${idx} is not an object`);
-        }
-        if (typeof r.rowCount !== 'number' && !Array.isArray(r.rows)) {
-          throw new Error(
-            `dbTransaction: Neon result ${idx} has neither a numeric rowCount nor rows`,
-          );
-        }
-        return {
-          // -1 means "rowCount unknown on Neon", NOT "zero rows changed".
-          // Callers that depend on the affected-row count (e.g. a lost
-          // race detected via changes === 0) must verify the resulting
-          // state instead of trusting changes when it is -1.
-          changes: typeof r.rowCount === 'number' ? r.rowCount : -1,
-          rows: Array.isArray(r.rows) ? r.rows : [],
-        };
-      },
-    );
+    return runNeonTransaction(getNeon(), ops, opts);
   }
   const db = getSqlite();
   // L11: BEGIN IMMEDIATE runs INSIDE the try, so a SQLITE_BUSY failure
@@ -1380,6 +1463,38 @@ export function isRetryableStartupErrorCode(code: unknown): boolean {
   return code === '40P01' || code === '40001' || code === '55P03' || code === '57014';
 }
 
+/**
+ * R15 cycle 17 (Claude cycle-16 C16-5, Info): the bounded
+ * startup retry loop, extracted from ensureSchema so a
+ * test drives the real loop (attempt bound, backoff,
+ * non-retryable passthrough) instead of pinning its source
+ * text. Behaviour is the cycle-11/12/15 loop unchanged:
+ * at most 5 attempts, retrying only
+ * isRetryableStartupErrorCode failures, 250ms * attempt
+ * between tries. `sleep` is injectable for tests.
+ */
+export async function runStartupPassWithRetry<T>(
+  pass: (attempt: number) => Promise<T>,
+  sleep: (ms: number) => Promise<void> = (ms) =>
+    new Promise((resolve) => setTimeout(resolve, ms)),
+): Promise<T> {
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await pass(attempt);
+    } catch (e) {
+      const code = (e as { code?: unknown } | null)?.code;
+      if (!isRetryableStartupErrorCode(code) || attempt >= 5) {
+        throw e;
+      }
+      console.warn(
+        `[heymuse-startup] startup pass attempt ${attempt} ` +
+          `failed with a retryable error (${code}); retrying`,
+      );
+      await sleep(250 * attempt);
+    }
+  }
+}
+
 const POSTGRES_STARTUP_DDL_OPS: TxOp[] = [
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS conversation_key TEXT' },
   { sql: 'ALTER TABLE idempotency_keys ADD COLUMN IF NOT EXISTS body_hash TEXT' },
@@ -1690,75 +1805,62 @@ export function ensureSchema(): Promise<void> {
         // still runs every start. lock_timeout failures
         // (55P03) retry like deadlocks.
         const built = buildPostgresStartupOps(statements);
-        for (let attempt = 1; ; attempt++) {
-          try {
-            const storedVersion = await readSchemaVersion();
-            if (storedVersion < SCHEMA_VERSION) {
-              try {
-                await dbTransaction(built.ddlOps);
-              } catch (e) {
-                // Re-audit M-1: the in-transaction guard
-                // found the marker already current (a
-                // concurrent start migrated first). The
-                // DDL transaction rolled back before any
-                // schema statement; proceed to backfills.
-                const code = (e as { code?: unknown } | null)?.code;
-                const msg = String(
-                  (e as { message?: unknown } | null)?.message ?? '',
-                );
-                if (
-                  code !== 'P0001' ||
-                  !msg.includes(SCHEMA_ALREADY_CURRENT_MESSAGE)
-                ) {
-                  throw e;
-                }
-                console.warn(
-                  '[heymuse-startup] schema already current ' +
-                    '(concurrent start applied the DDL); ' +
-                    'skipping DDL',
-                );
+        // Cycle 17 C16-5: the bounded retry loop is
+        // runStartupPassWithRetry above (behaviour-tested);
+        // this pass is one attempt. The version marker is
+        // re-read on every attempt (cycle 12), and 57014
+        // joins the retry set (cycle 15 C14-2).
+        await runStartupPassWithRetry(async () => {
+          const storedVersion = await readSchemaVersion();
+          if (storedVersion < SCHEMA_VERSION) {
+            try {
+              await dbTransaction(built.ddlOps, { statementTimeout: 'none' });
+            } catch (e) {
+              // Re-audit M-1: the in-transaction guard
+              // found the marker already current (a
+              // concurrent start migrated first). The
+              // DDL transaction rolled back before any
+              // schema statement; proceed to backfills.
+              const code = (e as { code?: unknown } | null)?.code;
+              const msg = String(
+                (e as { message?: unknown } | null)?.message ?? '',
+              );
+              if (
+                code !== 'P0001' ||
+                !msg.includes(SCHEMA_ALREADY_CURRENT_MESSAGE)
+              ) {
+                throw e;
               }
-            } else if (storedVersion > SCHEMA_VERSION) {
               console.warn(
-                `[heymuse-startup] database schema version ` +
-                  `${storedVersion} is newer than this code ` +
-                  `(${SCHEMA_VERSION}); skipping DDL (rollback). ` +
-                  'The backfill pass still runs.',
+                '[heymuse-startup] schema already current ' +
+                  '(concurrent start applied the DDL); ' +
+                  'skipping DDL',
               );
             }
-            const results = await dbTransaction(built.backfillOps);
-            logLegacyDeclineCandidates(
-              results[built.legacyCandidatesIndex].rows as unknown as LegacyDeclineCandidate[],
-            );
-            logCleanupVictims(
-              results[built.cleanupVictimsIndex].rows as unknown as CleanupVictim[],
-              results[built.cleanupDeleteIndex].changes,
-            );
-            return;
-          } catch (e) {
-            const code = (e as { code?: unknown } | null)?.code;
-            // Cycle 15 C14-2: 57014 (query_canceled) joins
-            // the bounded retry. The backfill transaction
-            // sets its own statement_timeout, so a cancel
-            // now means a proxy/driver cap, an admin cancel,
-            // or a statement that hit the 60s cap; the pass
-            // is idempotent and the attempt bound plus the
-            // startup deadline still cap the total, so a
-            // persistent cancel exits after the same bounded
-            // attempts instead of on the first collision,
-            // and a transient one can still converge.
-            if (!isRetryableStartupErrorCode(code) || attempt >= 5) {
-              throw e;
-            }
+          } else if (storedVersion > SCHEMA_VERSION) {
             console.warn(
-              `[heymuse-startup] startup pass attempt ${attempt} ` +
-                `failed with a retryable error (${code}); retrying`,
-            );
-            await new Promise((resolve) =>
-              setTimeout(resolve, 250 * attempt),
+              `[heymuse-startup] database schema version ` +
+                `${storedVersion} is newer than this code ` +
+                `(${SCHEMA_VERSION}); skipping DDL (rollback). ` +
+                'The backfill pass still runs.',
             );
           }
-        }
+          const results = await dbTransaction(built.backfillOps, {
+            statementTimeout: 'none',
+          });
+          logLegacyDeclineCandidates(
+            results[built.legacyCandidatesIndex].rows as unknown as LegacyDeclineCandidate[],
+          );
+          logCleanupVictims(
+            results[built.cleanupVictimsIndex].rows as unknown as CleanupVictim[],
+            results[built.cleanupDeleteIndex].changes,
+          );
+        });
+        // Cycle 17 re-audit C17-1: the Neon pass is the whole
+        // startup; without this return every Neon cold start
+        // fell through into the SQLite block below and reran
+        // the backfills unlocked under the request cap.
+        return;
       }
       // SQLite, same split as Postgres (cycle 12 N-1): DDL
       // only when the marker is behind, backfills every

@@ -143,7 +143,14 @@ HeyMuse is not deployed yet. Before any public deployment:
   and no proxy cap cuts the request off, and, if the
   server cap is nonzero and below a realistic DDL
   statement time, raise it in the DDL transaction too
-  before public launch. A
+  before public launch. Normal requests need no
+  role-level cap provisioned: every Neon statement runs
+  inside a transaction whose first statement is
+  `SET LOCAL statement_timeout = '15s'` (cycle 17), so a
+  stuck lock or runaway statement on the request path is
+  cancelled at 15s and answered 503 instead of hanging
+  until the platform cuts the function off; the startup
+  transactions above are the deliberate exceptions. A
   schema version marker (`heymuse_schema_meta`) gates the
   DDL half: a database already at the current version skips
   it entirely, so an ordinary cold start takes no table

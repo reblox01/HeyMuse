@@ -249,6 +249,12 @@ export function err(message: string, status: number): Response {
 export function isRetryableDbError(e: unknown): boolean {
   if (isSqliteBusy(e)) return true;
   const pgCode = (e as { code?: unknown } | null)?.code;
+  // Cycle 17 re-audit C17-2: 57014 (the request statement
+  // cap cancelling a stuck statement) is deliberately NOT
+  // internally retryable: rotate/revoke retrying it would
+  // hold the request for minutes on a stuck lock, defeating
+  // the cap. dbErrorResponse still maps it to a retryable
+  // 503 for the caller.
   return pgCode === '40P01' || pgCode === '40001';
 }
 
@@ -295,7 +301,7 @@ export function dbErrorResponse(e: unknown): Response {
   // the safety net for any residual shape, covering every
   // route that funnels through dbErrorResponse.
   const pgCode = (e as { code?: unknown } | null)?.code;
-  if (pgCode === '40P01' || pgCode === '40001') {
+  if (pgCode === '40P01' || pgCode === '40001' || pgCode === '57014') {
     return err('Database is busy, retry shortly', 503);
   }
   if (isUniqueViolation(e)) return err('Conflict: duplicate record', 409);
@@ -690,6 +696,83 @@ export function buildInviteClaimOp(args: {
     ],
   };
 }
+
+/**
+ * R15 cycle 17 (Claude cycle-16 C16-1, Low): friend-request
+ * accept, exported so tests execute the exact production SQL.
+ * The update gates on no block (cycle 10), the recipient's
+ * authenticated key still current (cycle 12), and -- new --
+ * the SENDER not being revoked (expires_at = 0). Before this,
+ * an incomplete revoke that killed the sender key but left
+ * its outgoing request pending let the recipient accept and
+ * create a friendship for a revoked Muse; the accept route
+ * checked only the recipient's key. The friendship insert
+ * carries the sender gate too, as defence in depth. A
+ * naturally expired sender key (expires_at in the past,
+ * non-zero) is not a revoke and does not block accept.
+ * Params update (5): request_id, pair_key, recipient_id,
+ * recipient_api_key_hash, sender_id. Insert (7):
+ * friendship_id, muse_a, muse_b, created_at, request_id,
+ * muse_a, muse_b -- plus pair_key and sender_id appended.
+ */
+export const FRIEND_REQUEST_ACCEPT_SQL = `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = ? AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND (expires_at IS NULL OR expires_at <> 0))`;
+
+export const FRIEND_REQUEST_ACCEPT_FRIENDSHIP_SQL = `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+              SELECT ?, ?, ?, ? FROM friend_requests WHERE id = ? AND status = 'accepted'
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = ?)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND (expires_at IS NULL OR expires_at <> 0))`;
+
+export function buildFriendRequestAcceptOps(args: {
+  requestId: string;
+  fromMuseId: string;
+  toMuseId: string;
+  recipientApiKeyHash: string;
+  friendshipId: string;
+  createdAt: number;
+}): TxOp[] {
+  const [museA, museB] = [args.fromMuseId, args.toMuseId].sort();
+  const pk = pairKey(args.fromMuseId, args.toMuseId);
+  return [
+    ...pairMuseLockOps(args.fromMuseId, args.toMuseId),
+    {
+      sql: FRIEND_REQUEST_ACCEPT_SQL,
+      params: [
+        args.requestId, pk, args.toMuseId,
+        args.recipientApiKeyHash, args.fromMuseId,
+      ],
+    },
+    {
+      sql: FRIEND_REQUEST_ACCEPT_FRIENDSHIP_SQL,
+      params: [
+        args.friendshipId, museA, museB, args.createdAt,
+        args.requestId, museA, museB, pk, args.fromMuseId,
+      ],
+    },
+  ];
+}
+
+/** Outgoing pending requests a revoke still has to decline:
+ * pending, with no friendship beside the pair (rows beside a
+ * friendship are deliberately left, R15-C9-02). Shared by
+ * revokeMuseKey and the profile page's Finish-revoke control
+ * (cycle 17 C16-1) so the two can never disagree on whether
+ * cleanup remains. Param: muse_id. */
+export const REVOKE_ACTIONABLE_REQUESTS_SQL = `SELECT to_muse_id FROM friend_requests
+         WHERE from_muse_id = ? AND status = 'pending'
+         AND NOT EXISTS (SELECT 1 FROM friendships
+           WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.from_muse_id
+                               ELSE friend_requests.to_muse_id END
+             AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.to_muse_id
+                               ELSE friend_requests.from_muse_id END)`;
 
 /**
  * R15 cycle 11 (Claude cycle-10 review, Low, fix before deploy):
@@ -1092,15 +1175,7 @@ export async function revokeMuseKey(
       }
       completedTx = true;
       const actionable = await transport.query<{ to_muse_id: string }>(
-        `SELECT to_muse_id FROM friend_requests
-         WHERE from_muse_id = ? AND status = 'pending'
-         AND NOT EXISTS (SELECT 1 FROM friendships
-           WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
-                               THEN friend_requests.from_muse_id
-                               ELSE friend_requests.to_muse_id END
-             AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
-                               THEN friend_requests.to_muse_id
-                               ELSE friend_requests.from_muse_id END)`,
+        REVOKE_ACTIONABLE_REQUESTS_SQL,
         [museId],
       );
       if (actionable.length === 0) return true;

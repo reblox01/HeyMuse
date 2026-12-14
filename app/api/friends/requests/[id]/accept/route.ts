@@ -8,8 +8,7 @@ import {
   isBlocked,
   json,
   newId,
-  pairKey,
-  pairMuseLockOps,
+  buildFriendRequestAcceptOps,
   publicMuse,
   type MuseRow,
 } from '@/lib/helpers';
@@ -115,66 +114,23 @@ export async function POST(
   const createdAt = Date.now();
   let results;
   try {
-    results = await dbTransaction([
-      // R15 cycle 3 (GPT R15-C2-01): pair lock first. The request
-      // row lock alone did not serialise this accept against an
-      // unfriend (the unfriend DELETE runs before its request
-      // UPDATE, so it could miss this accept's uncommitted
-      // friendship row and still commit the block). Cycle 11:
-      // both muse rows next (pairMuseLockOps), so the request
-      // update below never precedes a wait on a muse row held
-      // by a rotate/revoke that is waiting on this request row.
-      ...pairMuseLockOps(fr.from_muse_id, fr.to_muse_id),
-      {
-        // R15 cycle 10 (Claude cycle-9 N-1, Low, latent): the
-        // UPDATE is gated on no block for the pair, matching
-        // the INSERT below. Before this, success was computed
-        // from the UPDATE rowcount alone while the INSERT was
-        // block-gated, so a block beside a pending row could
-        // flip the request to 'accepted', insert no
-        // friendship, and still answer 200. The isBlocked
-        // pre-check above already refuses the planted shape
-        // and every block writer takes the pair lock, so the
-        // false 200 was not constructible from normal paths;
-        // the gate makes the transaction itself sound
-        // regardless of what the pre-check saw.
-        // R15 cycle 12 (Claude cycle-11 N-2): also gated on
-        // the authenticated key still being current. This
-        // transaction waited on the muse-row locks, so a
-        // rotate/revoke may have committed after auth; without
-        // the gate the accept completed under a dead key. The
-        // friendship INSERT below only fires on this UPDATE's
-        // accepted status, so gating here gates both writes.
-        sql: `UPDATE friend_requests SET status = 'accepted'
-              WHERE id = ? AND status = 'pending'
-              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
-              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
-        params: [
-          id, pairKey(fr.from_muse_id, fr.to_muse_id),
-          me.id, me.api_key_hash,
-        ],
-      },
-      {
-        // R15 cycle 2 (Claude N1): also gated on no block existing
-        // for the pair, as defence in depth behind the isBlocked
-        // pre-check. The unfriend transaction declines pending
-        // rows in the same transaction that writes the block, so a
-        // block beside a still-pending request should not occur;
-        // if it ever does (legacy data, manual edit), the gate
-        // stops the friendship row even when the UPDATE above
-        // flipped the request to 'accepted'.
-        sql: `INSERT INTO friendships (id, muse_a, muse_b, created_at)
-              SELECT ?, ?, ?, ? FROM friend_requests WHERE id = ? AND status = 'accepted'
-              AND NOT EXISTS
-                (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
-              AND NOT EXISTS
-                (SELECT 1 FROM blocks WHERE pair_key = ?)`,
-        params: [
-          friendshipId, museA, museB, createdAt, id, museA, museB,
-          pairKey(fr.from_muse_id, fr.to_muse_id),
-        ],
-      },
-    ]);
+    // Cycle 17 C16-1: the transaction is built in
+    // lib/helpers.ts (buildFriendRequestAcceptOps) so tests
+    // execute the exact SQL: pair + both muse locks first
+    // (cycles 3/11), accept update gated on no block
+    // (cycle 10), recipient key still current (cycle 12),
+    // and sender not revoked (cycle 17); friendship insert
+    // gated the same way.
+    results = await dbTransaction(
+      buildFriendRequestAcceptOps({
+        requestId: id,
+        fromMuseId: fr.from_muse_id,
+        toMuseId: fr.to_muse_id,
+        recipientApiKeyHash: me.api_key_hash,
+        friendshipId,
+        createdAt,
+      }),
+    );
   } catch (e) {
     return dbErrorResponse(e);
   }

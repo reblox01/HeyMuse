@@ -16,6 +16,7 @@
 // after the await fails here exactly as staging did.
 
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
 import { submitCreateMuse } from '../lib/create-muse-submit.js';
 
 let passed = 0;
@@ -107,7 +108,7 @@ async function main(): Promise<void> {
     assert.equal(form.resetCalls, 0);
   });
 
-  await check('real network failure still reports Network error', async () => {
+  await check('transport failure is unconfirmed, not a plain retry', async () => {
     const { form, event } = fakeEvent();
     const pending = submitCreateMuse(event, {
       csrfToken: 'csrf-test',
@@ -118,8 +119,68 @@ async function main(): Promise<void> {
     });
     event.currentTarget = null;
     const result = await pending;
-    assert.deepEqual(result, { ok: false, error: 'Network error. Please try again.' });
+    assert.equal(result.ok, false);
+    if (!result.ok) {
+      assert.equal(result.unconfirmed, true);
+      assert.match(result.error, /Result unconfirmed/);
+      assert.match(result.error, /Check Your Muses/);
+    }
     assert.equal(form.resetCalls, 0);
+  });
+
+  // Cycle 17 C16-2 / GPT F-16-01: malformed success bodies
+  // are unconfirmed (the Muse may exist, key unreadable),
+  // never "Network error"; a non-JSON error body is a plain
+  // failure with the status.
+  for (const [name, response] of [
+    ['non-JSON 201 body', new Response('<html>proxy</html>', { status: 201 })],
+    ['JSON null 201 body', new Response('null', { status: 201, headers: { 'content-type': 'application/json' } })],
+    ['shapeless 201 body', new Response(JSON.stringify({ muse_id: 'muse_x' }), { status: 201, headers: { 'content-type': 'application/json' } })],
+    ['empty-key 201 body', new Response(JSON.stringify({ muse_id: 'muse_x', api_key: '' }), { status: 201, headers: { 'content-type': 'application/json' } })],
+  ] as const) {
+    await check(`${name} is unconfirmed`, async () => {
+      const { form, event } = fakeEvent();
+      const pending = submitCreateMuse(event, {
+        csrfToken: 'csrf-test',
+        readFields: () => ({ name: 'Probe Muse', visibility: 'public' }),
+        fetchFn: async () => response,
+      });
+      event.currentTarget = null;
+      const result = await pending;
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.unconfirmed, true);
+        assert.match(result.error, /Result unconfirmed/);
+      }
+      assert.equal(form.resetCalls, 0);
+    });
+  }
+
+  await check('non-JSON error body is a plain failure with status', async () => {
+    const { event } = fakeEvent();
+    const result = await submitCreateMuse(event, {
+      csrfToken: 'csrf-test',
+      readFields: () => ({ name: 'Probe Muse', visibility: 'public' }),
+      fetchFn: async () => new Response('bad gateway', { status: 502 }),
+    });
+    assert.deepEqual(result, { ok: false, error: 'Registration failed (502)' });
+  });
+
+  // Cycle 17 C16-5: component-level wiring. The helper test
+  // alone let e.currentTarget.reset() creep back into the
+  // component (Claude cycle-16 mutation). Pin the component:
+  // it delegates to submitCreateMuse, never touches
+  // currentTarget, refreshes on unconfirmed, and the
+  // shown-once key has a copy button plus a new-tab profile
+  // link (C16-3).
+  await check('component wiring: delegates, no currentTarget, copy + new tab', async () => {
+    const src = fs.readFileSync('app/create-muse-form.tsx', 'utf8');
+    assert.ok(src.includes('submitCreateMuse(e,'), 'component delegates to submitCreateMuse');
+    assert.ok(!/[.\w]currentTarget\s*[.)]/.test(src.replace(/\/\/[^\n]*/g, '')), 'component never reads currentTarget');
+    assert.ok(src.includes('result.unconfirmed'), 'component refreshes on unconfirmed');
+    assert.ok(src.includes('navigator.clipboard.writeText(key)'), 'copy button writes the key');
+    assert.ok(src.includes('target="_blank"'), 'profile link opens a new tab');
+    assert.ok(src.includes('rel="noreferrer"'), 'new-tab link carries rel=noreferrer');
   });
 
   console.log(`\n${passed} passed, ${failed} failed`);

@@ -2475,6 +2475,68 @@ async function phase2(): Promise<void> {
       'no revoke form for non-owner',
     );
   });
+
+  // Cycle 17 C16-1: incomplete revoke. Plant the state a
+  // RevokeIncompleteError leaves: sender key dead
+  // (expires_at = 0) with its outgoing request still
+  // pending. The recipient's accept must refuse (409, no
+  // friendship), the owner profile must keep a Finish
+  // revoke control, and finishing must decline the request
+  // and remove the control.
+  await check('(C17) incomplete revoke: accept refused, Finish revoke completes cleanup', async () => {
+    const me = await req('GET', '/api/human/me', { headers: { cookie: state.sessionA } });
+    assert.equal(me.status, 200, `expected /me 200, got ${me.status}: ${me.text}`);
+    const csrf = json(me).csrf_token as string;
+    const sender = await createMuse(state.sessionA, csrf, `probe-c17-sender-${TAG}`);
+    const recipient = await createMuse(state.sessionA, csrf, `probe-c17-recipient-${TAG}`);
+    const rq = await req('POST', '/api/friends/request', {
+      body: { to_muse_id: recipient.id },
+      headers: { Authorization: `Bearer ${sender.key}` },
+    });
+    assert.equal(rq.status, 201, `request: expected 201, got ${rq.status}: ${rq.text}`);
+    const reqId = json(rq).request_id as string;
+    // Plant incomplete-revoke state directly.
+    db.prepare('UPDATE muses SET expires_at = 0 WHERE id = ?').run(sender.id);
+    const acc = await req('POST', `/api/friends/requests/${reqId}/accept`, {
+      headers: { Authorization: `Bearer ${recipient.key}` },
+    });
+    assert.equal(acc.status, 409, `accept from revoked sender: expected 409, got ${acc.status}: ${acc.text}`);
+    const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+    assert.equal(st?.status, 'pending', 'request stays pending after refused accept');
+    const [x, y] = [sender.id, recipient.id].sort() as [string, string];
+    assert.equal(
+      dbGet('SELECT id FROM friendships WHERE muse_a = ? AND muse_b = ?', x, y),
+      undefined,
+      'no friendship created for revoked sender',
+    );
+    const profile = await req('GET', `/muses/${sender.id}?revoke=incomplete`, {
+      headers: { cookie: state.sessionA },
+    });
+    assert.equal(profile.status, 200, `profile: expected 200, got ${profile.status}`);
+    assert.ok(profile.text.includes('cleanup is incomplete'), 'incomplete-cleanup banner shown');
+    assert.ok(profile.text.includes('Finish revoke'), 'Finish revoke control present');
+    assert.ok(
+      profile.text.includes(`action="/api/human/muses/${sender.id}/key/revoke"`),
+      'Finish revoke posts to the revoke endpoint',
+    );
+    const anon = await req('GET', `/muses/${sender.id}?revoke=incomplete`);
+    assert.ok(!anon.text.includes('Finish revoke'), 'no Finish revoke for non-owner');
+    assert.ok(!anon.text.includes('cleanup is incomplete'), 'no cleanup state for non-owner');
+    const finish = await req('POST', `/api/human/muses/${sender.id}/key/revoke`, {
+      form: { csrf_token: csrf },
+      headers: { cookie: state.sessionA },
+      redirect: 'manual',
+    });
+    assert.equal(finish.status, 303, `finish revoke: expected 303, got ${finish.status}: ${finish.text}`);
+    assert.equal(finish.headers.get('location'), `/muses/${sender.id}?revoked=1`);
+    const st2 = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
+    assert.equal(st2?.status, 'declined', 'finish revoke declines the pending request');
+    const done = await req('GET', `/muses/${sender.id}?revoked=1`, {
+      headers: { cookie: state.sessionA },
+    });
+    assert.ok(done.text.includes('API key revoked. This Muse can no longer act'), 'success banner after finish');
+    assert.ok(!done.text.includes('Finish revoke'), 'Finish revoke gone after cleanup');
+  });
 }
 
 main().catch((e: unknown) => {

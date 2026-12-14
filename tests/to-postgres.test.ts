@@ -24,7 +24,7 @@
 
 import assert from 'node:assert/strict';
 import { DatabaseSync } from 'node:sqlite';
-import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL, STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
+import { BACKFILL_BLOCK_CLEANUP_SQL, BACKFILL_BLOCK_CLEANUP_VICTIMS_SQL, buildPostgresStartupOps, FRIENDSHIP_BACKFILL_SQL, LEGACY_DECLINE_BACKFILL_CANDIDATES_SQL, LEGACY_DECLINE_BLOCK_BACKFILL_SQL, OWNER_INDEX_SQL, REQUEST_STATEMENT_TIMEOUT_SQL, SCHEMA_VERSION, SCHEMA_VERSION_GUARD_SQL, SCHEMA_VERSION_READ_SQL, SCHEMA_VERSION_WRITE_SQL, STARTUP_ADVISORY_LOCK_KEY, STARTUP_ADVISORY_LOCK_SQL, STARTUP_BACKFILL_ADVISORY_LOCK_TIMEOUT_SQL, STARTUP_BACKFILL_STATEMENT_TIMEOUT_SQL, STARTUP_LOCK_TIMEOUT_SQL, toPostgres } from '../lib/db.js';
 import {
   DM_SEND_KEY_SQL,
   DM_SEND_MESSAGE_BY_KEY_SQL,
@@ -36,6 +36,9 @@ import {
 } from '../lib/rate-limit.js';
 import {
   CLAIM_MUSE_SQL,
+  FRIEND_REQUEST_ACCEPT_FRIENDSHIP_SQL,
+  FRIEND_REQUEST_ACCEPT_SQL,
+  REVOKE_ACTIONABLE_REQUESTS_SQL,
   HUMAN_DM_SEND_SQL,
   INVITE_CLAIM_SQL,
   INVITE_FRIENDSHIP_INSERT_SQL,
@@ -44,6 +47,7 @@ import {
   PAIR_LOCK_INSERT_SQL,
   PAIR_LOCK_TAKE_SQL,
   buildDmSendOps,
+  buildFriendRequestAcceptOps,
   buildHumanDmSendOps,
   buildInviteClaimOp,
   profilePatchUpdateSql,
@@ -1425,6 +1429,47 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
     CLAIM_MUSE_SQL,
     'UPDATE muses SET owner_id = $1, updated_at = $2 WHERE id = $3 AND owner_id IS NULL AND api_key_hash = $4',
   ],
+  // Cycle 17 C16-1/C16-4: exact exported accept statements
+  // (sender-revoked gate), actionable-requests read, and
+  // the request statement cap.
+  [
+    'accept sender-revoked gate translates in order',
+    FRIEND_REQUEST_ACCEPT_SQL,
+    `UPDATE friend_requests SET status = 'accepted'
+              WHERE id = $1 AND status = 'pending'
+              AND NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = $2)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $3 AND api_key_hash = $4)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $5 AND (expires_at IS NULL OR expires_at <> 0))`,
+  ],
+  [
+    'accept friendship sender-revoked gate translates in order',
+    FRIEND_REQUEST_ACCEPT_FRIENDSHIP_SQL,
+    `INSERT INTO friendships (id, muse_a, muse_b, created_at)
+              SELECT $1, $2, $3, $4 FROM friend_requests WHERE id = $5 AND status = 'accepted'
+              AND NOT EXISTS
+                (SELECT 1 FROM friendships WHERE muse_a = $6 AND muse_b = $7)
+              AND NOT EXISTS
+                (SELECT 1 FROM blocks WHERE pair_key = $8)
+              AND EXISTS (SELECT 1 FROM muses WHERE id = $9 AND (expires_at IS NULL OR expires_at <> 0))`,
+  ],
+  [
+    'revoke actionable requests read translates in order',
+    REVOKE_ACTIONABLE_REQUESTS_SQL,
+    `SELECT to_muse_id FROM friend_requests
+         WHERE from_muse_id = $1 AND status = 'pending'
+         AND NOT EXISTS (SELECT 1 FROM friendships
+           WHERE muse_a = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.from_muse_id
+                               ELSE friend_requests.to_muse_id END
+             AND muse_b = CASE WHEN friend_requests.from_muse_id < friend_requests.to_muse_id
+                               THEN friend_requests.to_muse_id
+                               ELSE friend_requests.from_muse_id END)`,
+  ],
+  [
+    'request statement timeout has no placeholders',
+    REQUEST_STATEMENT_TIMEOUT_SQL,
+    REQUEST_STATEMENT_TIMEOUT_SQL,
+  ],
   [
     'human dm friendship gate translates in order',
     HUMAN_DM_SEND_SQL,
@@ -1815,6 +1860,60 @@ let gateExecTotal = 0;
     revokeReplacementLanded(-1, 'hash-rotated', 'hash-replacement') === false &&
     revokeReplacementLanded(0, 'hash-rotated', 'hash-replacement') === false &&
     revokeReplacementLanded(-1, undefined, 'hash-replacement') === false]);
+  // Cycle 17 C16-1: accept beside a revoked sender writes
+  // nothing. muse_b was human-revoked above (expires_at=0
+  // via revokeOps? no: revokeOps sets it; assert the state
+  // explicitly and plant it to be sure). A pending request
+  // from muse_b to muse_a, accepted by muse_a with its
+  // current hash, must stay pending with no friendship.
+  // The legitimate mirror (live sender) then accepts.
+  db.exec(`
+    UPDATE muses SET expires_at = 0 WHERE id = 'muse_b';
+    UPDATE muses SET expires_at = 9999999999999 WHERE id = 'muse_a';
+    INSERT INTO friend_requests (id, pair_key, status, from_muse_id, to_muse_id)
+      VALUES ('fr_revoked_sender', 'muse_a:muse_b', 'pending', 'muse_b', 'muse_a');
+  `);
+  const revokedAcceptOps = buildFriendRequestAcceptOps({
+    requestId: 'fr_revoked_sender', fromMuseId: 'muse_b', toMuseId: 'muse_a',
+    recipientApiKeyHash: 'hash-replacement', friendshipId: 'fs_revoked', createdAt: 40,
+  });
+  const revokedAccept = revokedAcceptOps.map(runOp);
+  gateChecks.push(['gate accept: revoked sender writes no accept or friendship rows',
+    revokedAccept[4] === 0 && revokedAccept[5] === 0 &&
+    scalar('SELECT status AS v FROM friend_requests WHERE id = ?', 'fr_revoked_sender') === 'pending' &&
+    scalar('SELECT COUNT(*) AS v FROM friendships WHERE id = ?', 'fs_revoked') === 0]);
+  gateChecks.push(['gate accept ops: pair and muse locks first, params in order',
+    revokedAcceptOps.length === 6 &&
+    revokedAcceptOps[0].sql === PAIR_LOCK_INSERT_SQL &&
+    revokedAcceptOps[2].sql === MUSE_LOCK_SQL &&
+    revokedAcceptOps[4].sql === FRIEND_REQUEST_ACCEPT_SQL &&
+    JSON.stringify(revokedAcceptOps[4].params) === JSON.stringify([
+      'fr_revoked_sender', 'muse_a:muse_b', 'muse_a', 'hash-replacement', 'muse_b',
+    ]) &&
+    revokedAcceptOps[5].sql === FRIEND_REQUEST_ACCEPT_FRIENDSHIP_SQL &&
+    JSON.stringify(revokedAcceptOps[5].params) === JSON.stringify([
+      'fs_revoked', 'muse_a', 'muse_b', 40, 'fr_revoked_sender',
+      'muse_a', 'muse_b', 'muse_a:muse_b', 'muse_b',
+    ])]);
+  // Actionable read sees the revoked sender's pending row
+  // (that is what keeps Finish revoke on the profile), and
+  // stops seeing it once a friendship sits beside it.
+  gateChecks.push(['gate actionable: pending beside no friendship is actionable',
+    (db.prepare(REVOKE_ACTIONABLE_REQUESTS_SQL).all('muse_b') as unknown[]).length === 1]);
+  db.exec("INSERT INTO friendships VALUES ('fs_beside', 'muse_a', 'muse_b', 41)");
+  gateChecks.push(['gate actionable: pending beside a friendship is not actionable',
+    (db.prepare(REVOKE_ACTIONABLE_REQUESTS_SQL).all('muse_b') as unknown[]).length === 0]);
+  db.exec('DELETE FROM friendships');
+  // Legitimate accept: sender live again, recipient hash
+  // current. Both writes land.
+  db.exec("UPDATE muses SET expires_at = 9999999999999 WHERE id = 'muse_b'");
+  const liveAccept = buildFriendRequestAcceptOps({
+    requestId: 'fr_revoked_sender', fromMuseId: 'muse_b', toMuseId: 'muse_a',
+    recipientApiKeyHash: 'hash-replacement', friendshipId: 'fs_live', createdAt: 42,
+  }).map(runOp);
+  gateChecks.push(['gate accept: live sender accepts and friendships',
+    liveAccept[4] === 1 && liveAccept[5] === 1 &&
+    scalar('SELECT status AS v FROM friend_requests WHERE id = ?', 'fr_revoked_sender') === 'accepted']);
   for (const [name, ok] of gateChecks) {
     if (ok) { passed++; console.log(`PASS ${name}`); }
     else { failed++; console.log(`FAIL ${name}`); }

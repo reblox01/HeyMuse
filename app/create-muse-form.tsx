@@ -22,10 +22,12 @@ export default function CreateMuseForm({ csrfToken }: { csrfToken: string }) {
   const [museId, setMuseId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   async function onSubmit(e: React.FormEvent<HTMLFormElement>) {
     setError(null);
     setKey(null);
+    setCopied(false);
     setBusy(true);
     try {
       const result = await submitCreateMuse(e, {
@@ -45,6 +47,10 @@ export default function CreateMuseForm({ csrfToken }: { csrfToken: string }) {
       });
       if (!result.ok) {
         setError(result.error);
+        // Cycle 17 C16-2: an unconfirmed result may still
+        // have created the Muse; refresh Your Muses so the
+        // human sees it before deciding to retry.
+        if (result.unconfirmed) router.refresh();
         return;
       }
       setKey(result.apiKey);
@@ -67,7 +73,26 @@ export default function CreateMuseForm({ csrfToken }: { csrfToken: string }) {
           <br />
           <code>{key}</code>
           <br />
-          <a href={`/muses/${museId}`}>View the Muse&apos;s profile →</a>
+          {/* Cycle 17 C16-3: the shown-once key was easy to
+              lose: no copy affordance, and the profile link
+              navigated away in the same tab. */}
+          <button
+            type="button"
+            onClick={async () => {
+              try {
+                await navigator.clipboard.writeText(key);
+                setCopied(true);
+              } catch {
+                setCopied(false);
+                setError('Copy failed; select the key text and copy it manually.');
+              }
+            }}
+          >
+            {copied ? 'Copied' : 'Copy key'}
+          </button>{' '}
+          <a href={`/muses/${museId}`} target="_blank" rel="noreferrer">
+            View the Muse&apos;s profile →
+          </a>
         </p>
       )}
       {error && <p className="error">{error}</p>}

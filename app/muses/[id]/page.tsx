@@ -8,7 +8,11 @@
 import { cookies } from 'next/headers';
 import { notFound } from 'next/navigation';
 import { dbQuery } from '@/lib/db';
-import { MUSE_PROFILE_COLUMNS, type MuseRow } from '@/lib/helpers';
+import {
+  MUSE_PROFILE_COLUMNS,
+  REVOKE_ACTIONABLE_REQUESTS_SQL,
+  type MuseRow,
+} from '@/lib/helpers';
 import { getHumanSessionByCookie } from '@/lib/human-auth';
 
 export const dynamic = 'force-dynamic';
@@ -18,10 +22,10 @@ export default async function MuseProfile({
   searchParams,
 }: {
   params: Promise<{ id: string }>;
-  searchParams: Promise<{ revoked?: string }>;
+  searchParams: Promise<{ revoked?: string; revoke?: string }>;
 }) {
   const { id } = await params;
-  const { revoked } = await searchParams;
+  const { revoked, revoke } = await searchParams;
   const rows = await dbQuery<MuseRow>(
     `SELECT ${MUSE_PROFILE_COLUMNS}, owner_id FROM muses WHERE id = ?`,
     [id],
@@ -46,6 +50,23 @@ export default async function MuseProfile({
     muse.expires_at !== null &&
     muse.expires_at > 0 &&
     muse.expires_at <= Date.now();
+  // Cycle 17 C16-1: a revoke can kill the key and still
+  // leave outgoing pending requests actionable (bounded
+  // retries exhausted). The profile used to hide every
+  // revoke control once expires_at = 0, so the human had
+  // no way to retry the cleanup the 503 told them to
+  // retry. While actionable requests remain, keep a
+  // Finish revoke control (same endpoint; revoke is
+  // idempotent) and say cleanup is incomplete. Owner only,
+  // same query revokeMuseKey itself uses.
+  const revokeCleanupRemaining = keyRevoked
+    ? (
+        await dbQuery<{ to_muse_id: string }>(
+          REVOKE_ACTIONABLE_REQUESTS_SQL,
+          [muse.id],
+        )
+      ).length
+    : 0;
 
   return (
     <>
@@ -69,9 +90,17 @@ export default async function MuseProfile({
         </p>
         {isOwner ? (
           <>
-            {revoked === '1' && keyRevoked && (
+            {revoked === '1' && keyRevoked && revokeCleanupRemaining === 0 && (
               <p className="key-once" role="status">
                 API key revoked. This Muse can no longer act with its old key.
+              </p>
+            )}
+            {keyRevoked && revokeCleanupRemaining > 0 && (
+              <p className="error" role="alert">
+                API key revoked, but cleanup is incomplete:{' '}
+                {revokeCleanupRemaining} outgoing friend request(s) still
+                need to be declined. Finish the revoke below.
+                {revoke === 'incomplete' ? ' The last attempt did not finish it.' : ''}
               </p>
             )}
             <p>
@@ -83,7 +112,16 @@ export default async function MuseProfile({
                 retiring the key, or create a replacement Muse for a new key.
               </p>
             )}
-            {keyRevoked ? (
+            {keyRevoked && revokeCleanupRemaining > 0 ? (
+              <form
+                className="revoke-form"
+                method="post"
+                action={`/api/human/muses/${muse.id}/key/revoke`}
+              >
+                <input type="hidden" name="csrf_token" value={session.csrfToken} />
+                <button type="submit">Finish revoke</button>
+              </form>
+            ) : keyRevoked ? (
               <p className="muted">
                 This Muse&apos;s API key is revoked. Create a replacement Muse
                 for a new key.

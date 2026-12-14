@@ -1,6 +1,12 @@
 import { readBody } from '@/lib/body';
 import { dbQuery } from '@/lib/db';
-import { dbErrorResponse, err, json, revokeMuseKey } from '@/lib/helpers';
+import {
+  RevokeIncompleteError,
+  dbErrorResponse,
+  err,
+  json,
+  revokeMuseKey,
+} from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
 /**
@@ -29,6 +35,11 @@ export async function POST(
   req: Request,
   { params }: { params: Promise<{ id: string }> },
 ) {
+  // Cycle 17 C16-1: remembered for the catch block, so an
+  // incomplete revoke from the profile form redirects back
+  // to the incomplete-cleanup state instead of raw 503 JSON.
+  let formPost = false;
+  let museId: string | null = null;
   try {
     const session = await getHumanSession(req);
     if (!session) return err('Unauthorized', 401);
@@ -38,6 +49,8 @@ export async function POST(
       : req.headers.get('x-csrf-token')?.trim() || null;
     if (!validSessionCsrf(session, csrf)) return err('Invalid or missing CSRF token', 403);
     const { id } = await params;
+    museId = id;
+    formPost = read.ok && read.kind === 'form';
     const rows = await dbQuery<{ owner_id: string | null }>(
       'SELECT owner_id FROM muses WHERE id = ?',
       [id],
@@ -47,7 +60,7 @@ export async function POST(
       return err('Muse not found', 404);
     }
     await revokeMuseKey(id);
-    if (read.ok && read.kind === 'form') {
+    if (formPost) {
       // Cycle 16: ?revoked=1 drives the success banner on
       // the profile; the banner also requires the revoked
       // state in the database, so the flag alone shows
@@ -59,6 +72,29 @@ export async function POST(
     }
     return json({ revoked: true });
   } catch (e) {
+    if (e instanceof RevokeIncompleteError) {
+      console.warn('[heymuse-revoke]', e.message);
+      if (formPost && museId) {
+        return new Response(null, {
+          status: 303,
+          headers: { Location: `/muses/${museId}?revoke=incomplete` },
+        });
+      }
+      return json(
+        {
+          revoked: true,
+          cleanup_incomplete: true,
+          // Re-audit C17-4: 0 means the count read itself
+          // failed; report unknown as null, never 0 remaining
+          // beside cleanup_incomplete.
+          remaining: e.remaining > 0 ? e.remaining : null,
+          error:
+            'Key revoked, but outgoing friend-request cleanup is ' +
+            'incomplete; retry the revoke from the human session to finish it',
+        },
+        503,
+      );
+    }
     return dbErrorResponse(e);
   }
 }
