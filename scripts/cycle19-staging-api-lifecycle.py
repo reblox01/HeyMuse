@@ -130,6 +130,14 @@ def cookie_of(resp, name):
 
 def register_human(email):
     csrf = req("GET", "/api/human/csrf")
+    # First bypassed request to a fresh deployment can answer
+    # 302 (protection bypass cookie handshake) instead of the
+    # CSRF payload; retry the mint, never the register POST.
+    for _ in range(3):
+        if csrf["status"] == 200:
+            break
+        time.sleep(2)
+        csrf = req("GET", "/api/human/csrf")
     token = (csrf["json"] or {}).get("csrf_token")
     r = req(
         "POST",
@@ -160,8 +168,9 @@ def warmup():
     for i in range(6):
         r = req("GET", "/api/directory")
         r2 = req("GET", "/")
-        print(f"{stamp()} WARMUP {i} directory={r['status']} home={r2['status']}", flush=True)
-        if r2["status"] == 200 and r2.get("elapsed", 99) < 5:
+        r3 = req("GET", "/api/human/csrf")
+        print(f"{stamp()} WARMUP {i} directory={r['status']} home={r2['status']} csrf={r3['status']}", flush=True)
+        if r2["status"] == 200 and r3["status"] == 200 and r2.get("elapsed", 99) < 5:
             return True
         time.sleep(5)
     return False
@@ -192,7 +201,8 @@ def main():
     check("accept by B1", acc["status"] == 200, f"status={acc['status']}")
     friends = req("GET", "/api/friends", headers=auth(b1["key"]))
     check("friends list contains A1",
-          friends["status"] == 200 and a1["id"] in json.dumps(friends["json"]),
+          friends["status"] == 200 and a1["id"] is not None
+          and a1["id"] in json.dumps(friends["json"]),
           f"status={friends['status']}")
 
     dm_headers = {**auth(a1["key"]), "Idempotency-Key": f"c19-{TAG}"}
