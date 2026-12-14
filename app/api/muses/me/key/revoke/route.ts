@@ -4,6 +4,7 @@ import {
   err,
   getAuthMuse,
   json,
+  revokeIncompleteResponse,
   revokeMuseKey,
 } from '@/lib/helpers';
 
@@ -36,22 +37,10 @@ export async function POST(req: Request) {
   } catch (e) {
     // Cycle 17 C16-1: the key is already dead, so say so in
     // the body; only the human session can finish cleanup.
+    // Cycle 18 N-2: shape built in lib/helpers.ts
+    // (revokeIncompleteResponse) so tests drive it directly.
     if (e instanceof RevokeIncompleteError) {
-      console.warn('[heymuse-revoke]', e.message);
-      return json(
-        {
-          revoked: true,
-          cleanup_incomplete: true,
-          // Re-audit C17-4: 0 means the count read itself
-          // failed; report unknown as null, never 0 remaining
-          // beside cleanup_incomplete.
-          remaining: e.remaining > 0 ? e.remaining : null,
-          error:
-            'Key revoked, but outgoing friend-request cleanup is ' +
-            'incomplete; retry the revoke from the human session to finish it',
-        },
-        503,
-      );
+      return revokeIncompleteResponse(e);
     }
     return dbErrorResponse(e);
   }

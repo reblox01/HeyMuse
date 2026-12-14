@@ -25,13 +25,22 @@
 // and unparseable/shapeless success are now reported as
 // UNCONFIRMED: the Muse may exist, its shown-once key
 // cannot be recovered, and the form refreshes the list so
-// the human checks before retrying. A server error response
-// (non-2xx) is still a plain failure: the route answers
-// errors before/without creating, and its JSON error text
-// is shown when present. No idempotency key: replaying a
-// creation would have to return the same shown-once key,
-// which means storing it recoverably; unconfirmed plus a
-// refreshed list is the honest contract instead.
+// the human checks before retrying. No idempotency key:
+// replaying a creation would have to return the same
+// shown-once key, which means storing it recoverably;
+// unconfirmed plus a refreshed list is the honest contract
+// instead.
+//
+// Cycle 18 (N-1): a 5xx response is UNCONFIRMED too, JSON
+// or not. Cycle 17 treated every non-2xx as a plain
+// failure on the theory that the route answers errors
+// before creating, but a 5xx can equally land after the
+// insert committed (a later statement, the response
+// serialisation, or a proxy between the route and the
+// browser), and the client cannot tell which stage
+// failed. Only a 4xx is a plain failure: the route
+// rejects those before creating, and its JSON error text
+// is shown when present.
 
 export interface CreateMuseFormElement {
   reset(): void;
@@ -85,14 +94,24 @@ export async function submitCreateMuse(
     // a plain "try again".
     return { ok: false, error: UNCONFIRMED_ERROR, unconfirmed: true };
   }
+  if (res.status >= 500) {
+    // Cycle 18 N-1: a server error may have landed after
+    // the insert committed, so creation is unconfirmed
+    // whatever the body says; the error text is not shown
+    // because it cannot prove nothing was created. The
+    // unread body is cancelled so it cannot hold the
+    // connection open.
+    res.body?.cancel().catch(() => {});
+    return { ok: false, error: UNCONFIRMED_ERROR, unconfirmed: true };
+  }
   let data: unknown;
   try {
     data = await res.json();
   } catch {
     // The server answered but the body is not JSON. On a
     // success status the Muse was created and the key is
-    // lost with the body; on an error status nothing was
-    // created and the status is the report.
+    // lost with the body; on a 4xx nothing was created and
+    // the status is the report. (5xx returned above.)
     return res.ok
       ? { ok: false, error: UNCONFIRMED_ERROR, unconfirmed: true }
       : { ok: false, error: `Registration failed (${res.status})` };

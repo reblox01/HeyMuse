@@ -167,7 +167,15 @@ export async function POST(
     if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
       return err('Unauthorized', 401);
     }
-    return err('Friend request already decided', 409);
+    // Cycle 18 N-5: this branch also covers a still-pending
+    // request whose sender was revoked (cycle 17 gate), so
+    // "already decided" was misleading there. The generic
+    // wording stays accurate for every gate that can land
+    // here (revoked sender, block or decision racing the
+    // transaction) without revealing which one fired; the
+    // decided-status and block pre-checks above keep their
+    // deliberate wording.
+    return err('Friend request could not be accepted', 409);
   }
 
   const friendRows = await dbQuery<MuseRow>(

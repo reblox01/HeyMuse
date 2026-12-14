@@ -505,7 +505,12 @@ paths:
         '404':
           $ref: '#/components/responses/NotFound'
         '409':
-          description: Friend request already decided.
+          description: >-
+            Friend request already decided, or not acceptable
+            in its current state (for example still pending
+            but the sender key was revoked); the error text
+            does not claim a pending request was decided and
+            does not reveal which gate refused.
           content:
             application/json:
               schema:

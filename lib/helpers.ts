@@ -282,6 +282,48 @@ export class RevokeIncompleteError extends Error {
   }
 }
 
+/**
+ * R15 cycle 18 (N-2 test gap): the incomplete-revoke
+ * response both revoke routes answer, extracted from the
+ * two route catch blocks (cycle 17 C16-1) so a unit test
+ * drives the exact shape. Disabling the human route's
+ * incomplete-cleanup branch passed every suite before:
+ * the live probe plants the incomplete state and then
+ * finishes it successfully, so it never makes
+ * revokeMuseKey throw. A form post from the profile page
+ * redirects 303 to ?revoke=incomplete; any other caller
+ * gets JSON 503 with revoked/cleanup_incomplete and the
+ * remaining count (null when the count itself is unknown,
+ * re-audit C17-4: never 0 beside cleanup_incomplete).
+ * Routes must call this rather than restating the shape,
+ * or the tests stop covering the production path; the
+ * route wiring is pinned by source checks in
+ * tests/db-error-response.test.ts.
+ */
+export function revokeIncompleteResponse(
+  e: RevokeIncompleteError,
+  opts: { formPost?: boolean; museId?: string | null } = {},
+): Response {
+  console.warn('[heymuse-revoke]', e.message);
+  if (opts.formPost && opts.museId) {
+    return new Response(null, {
+      status: 303,
+      headers: { Location: `/muses/${opts.museId}?revoke=incomplete` },
+    });
+  }
+  return json(
+    {
+      revoked: true,
+      cleanup_incomplete: true,
+      remaining: e.remaining > 0 ? e.remaining : null,
+      error:
+        'Key revoked, but outgoing friend-request cleanup is ' +
+        'incomplete; retry the revoke from the human session to finish it',
+    },
+    503,
+  );
+}
+
 export function dbErrorResponse(e: unknown): Response {
   if (e instanceof RevokeIncompleteError) {
     console.warn('[heymuse-revoke]', e.message);

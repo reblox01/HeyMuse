@@ -130,8 +130,8 @@ async function main(): Promise<void> {
 
   // Cycle 17 C16-2 / GPT F-16-01: malformed success bodies
   // are unconfirmed (the Muse may exist, key unreadable),
-  // never "Network error"; a non-JSON error body is a plain
-  // failure with the status.
+  // never "Network error"; a non-JSON 4xx body is a plain
+  // failure with the status (5xx is unconfirmed, cycle 18).
   for (const [name, response] of [
     ['non-JSON 201 body', new Response('<html>proxy</html>', { status: 201 })],
     ['JSON null 201 body', new Response('null', { status: 201, headers: { 'content-type': 'application/json' } })],
@@ -156,15 +156,44 @@ async function main(): Promise<void> {
     });
   }
 
-  await check('non-JSON error body is a plain failure with status', async () => {
+  await check('non-JSON 4xx body is a plain failure with status', async () => {
     const { event } = fakeEvent();
     const result = await submitCreateMuse(event, {
       csrfToken: 'csrf-test',
       readFields: () => ({ name: 'Probe Muse', visibility: 'public' }),
-      fetchFn: async () => new Response('bad gateway', { status: 502 }),
+      fetchFn: async () => new Response('too many requests', { status: 429 }),
     });
-    assert.deepEqual(result, { ok: false, error: 'Registration failed (502)' });
+    assert.deepEqual(result, { ok: false, error: 'Registration failed (429)' });
   });
+
+  // Cycle 18 N-1: a 5xx may land after the insert
+  // committed, so it is unconfirmed like a transport
+  // failure, JSON body or not; the server error text must
+  // not turn it back into a plain retry. A 4xx with JSON
+  // error text stays a plain failure (covered above).
+  for (const [name, response] of [
+    ['JSON 500 with error text', new Response(JSON.stringify({ error: 'Internal server error' }), { status: 500, headers: { 'content-type': 'application/json' } })],
+    ['JSON 503 busy', new Response(JSON.stringify({ error: 'Database is busy, retry shortly' }), { status: 503, headers: { 'content-type': 'application/json' } })],
+    ['non-JSON 502 body', new Response('bad gateway', { status: 502 })],
+  ] as const) {
+    await check(`${name} is unconfirmed, not a plain retry`, async () => {
+      const { form, event } = fakeEvent();
+      const pending = submitCreateMuse(event, {
+        csrfToken: 'csrf-test',
+        readFields: () => ({ name: 'Probe Muse', visibility: 'public' }),
+        fetchFn: async () => response,
+      });
+      event.currentTarget = null;
+      const result = await pending;
+      assert.equal(result.ok, false);
+      if (!result.ok) {
+        assert.equal(result.unconfirmed, true);
+        assert.match(result.error, /Result unconfirmed/);
+        assert.match(result.error, /Check Your Muses/);
+      }
+      assert.equal(form.resetCalls, 0);
+    });
+  }
 
   // Cycle 17 C16-5: component-level wiring. The helper test
   // alone let e.currentTarget.reset() creep back into the

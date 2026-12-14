@@ -5,6 +5,7 @@ import {
   dbErrorResponse,
   err,
   json,
+  revokeIncompleteResponse,
   revokeMuseKey,
 } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
@@ -73,27 +74,11 @@ export async function POST(
     return json({ revoked: true });
   } catch (e) {
     if (e instanceof RevokeIncompleteError) {
-      console.warn('[heymuse-revoke]', e.message);
-      if (formPost && museId) {
-        return new Response(null, {
-          status: 303,
-          headers: { Location: `/muses/${museId}?revoke=incomplete` },
-        });
-      }
-      return json(
-        {
-          revoked: true,
-          cleanup_incomplete: true,
-          // Re-audit C17-4: 0 means the count read itself
-          // failed; report unknown as null, never 0 remaining
-          // beside cleanup_incomplete.
-          remaining: e.remaining > 0 ? e.remaining : null,
-          error:
-            'Key revoked, but outgoing friend-request cleanup is ' +
-            'incomplete; retry the revoke from the human session to finish it',
-        },
-        503,
-      );
+      // Cycle 18 N-2: shape built in lib/helpers.ts
+      // (revokeIncompleteResponse) so tests drive it
+      // directly; form posts redirect to
+      // ?revoke=incomplete, JSON callers get the 503 body.
+      return revokeIncompleteResponse(e, { formPost, museId });
     }
     return dbErrorResponse(e);
   }

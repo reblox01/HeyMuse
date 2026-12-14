@@ -10,6 +10,7 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import {
   REQUEST_STATEMENT_TIMEOUT_SQL,
+  dbQuery,
   isRetryableStartupErrorCode,
   runNeonSingle,
   runNeonTransaction,
@@ -63,6 +64,26 @@ check('startup retry call site uses the extracted loop', () => {
   assert.ok(
     /\n        return;\n      \}/.test(neonBranch),
     'Neon startup branch returns before the SQLite block',
+  );
+});
+
+// Cycle 18 N-2: the startup DDL transaction must opt out
+// of the 15s request statement cap (a large index rebuild
+// may legitimately run long; lock waits stay bounded at
+// 500ms), and so must the backfill transaction (its own
+// 60s cap). Removing statementTimeout: 'none' from the
+// DDL call passed every suite before this pin, because
+// the opt-out behaviour was only driven on
+// runNeonTransaction directly, never at the call site.
+check('startup DDL and backfill transactions opt out of the request cap', () => {
+  const src = fs.readFileSync('lib/db.ts', 'utf8');
+  assert.ok(
+    src.includes("await dbTransaction(built.ddlOps, { statementTimeout: 'none' });"),
+    'startup DDL call passes statementTimeout none',
+  );
+  assert.ok(
+    /await dbTransaction\(built\.backfillOps, \{\s*statementTimeout: 'none',\s*\}\);/.test(src),
+    'startup backfill call passes statementTimeout none',
   );
 });
 
@@ -144,6 +165,22 @@ async function loopChecks(): Promise<void> {
       assert.equal(seen[1].text, 'SELECT * FROM muses WHERE id = $1');
       assert.deepEqual(seen[1].params, ['m1']);
       assert.equal(res.rowCount, 1);
+    });
+  })();
+  // Cycle 18 N-2: drive dbQuery itself through its
+  // injectable Neon seam. Bypassing runNeonSingle inside
+  // dbQuery (calling the client directly, no SET LOCAL
+  // prepend) fails here; before the seam only the runner
+  // was driven and that mutation stayed green.
+  await (async () => {
+    const { sql, seen } = fakeNeon();
+    const rows = await dbQuery('SELECT id FROM muses WHERE id = ?', ['m1'], sql);
+    check('dbQuery: runs under the request cap via runNeonSingle', () => {
+      assert.equal(seen.length, 2);
+      assert.equal(seen[0].text, REQUEST_STATEMENT_TIMEOUT_SQL);
+      assert.equal(seen[1].text, 'SELECT id FROM muses WHERE id = $1');
+      assert.deepEqual(seen[1].params, ['m1']);
+      assert.deepEqual(rows, [{ q: 'SELECT id FROM muses WHERE id = $1' }]);
     });
   })();
   await (async () => {

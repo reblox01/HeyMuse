@@ -2501,6 +2501,13 @@ async function phase2(): Promise<void> {
       headers: { Authorization: `Bearer ${recipient.key}` },
     });
     assert.equal(acc.status, 409, `accept from revoked sender: expected 409, got ${acc.status}: ${acc.text}`);
+    // Cycle 18 N-5: the request is still pending, so the
+    // refusal must not claim it was already decided.
+    assert.ok(
+      acc.text.includes('Friend request could not be accepted'),
+      `accept from revoked sender wording: ${acc.text}`,
+    );
+    assert.ok(!acc.text.includes('already decided'), 'no already-decided claim for a pending request');
     const st = dbGet<{ status: string }>('SELECT status FROM friend_requests WHERE id = ?', reqId);
     assert.equal(st?.status, 'pending', 'request stays pending after refused accept');
     const [x, y] = [sender.id, recipient.id].sort() as [string, string];

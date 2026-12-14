@@ -712,11 +712,22 @@ export async function runNeonTransaction(
   );
 }
 
-/** Run a SELECT-style query, return rows as plain objects. */
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
-export async function dbQuery<T = any>(sqlText: string, params: any[] = []): Promise<T[]> {
-  if (usingNeon()) {
-    const res = await runNeonSingle(getNeon(), sqlText, params);
+/** Run a SELECT-style query, return rows as plain objects.
+ * Cycle 18 (N-2 test gap): the optional Neon client is an
+ * injectable seam for tests, like revokeMuseKey's transport.
+ * The fake-driver tests drove runNeonSingle directly, so
+ * dbQuery bypassing the timeout wrapper entirely still
+ * passed every suite; with the seam a test drives dbQuery
+ * itself and pins the SET LOCAL prepend. Production
+ * callers pass nothing and get the real client. */
+export async function dbQuery<T = any>(
+  sqlText: string,
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  params: any[] = [],
+  neonClient?: NeonClient,
+): Promise<T[]> {
+  if (neonClient !== undefined || usingNeon()) {
+    const res = await runNeonSingle(neonClient ?? getNeon(), sqlText, params);
     return (res.rows ?? []) as T[];
   }
   return getSqlite().prepare(sqlText).all(...params) as T[];
