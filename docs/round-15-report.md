@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers sixteen fix cycles, each followed
+not changed). This report covers seventeen fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -139,11 +139,23 @@ section for the current state:
   bounded startup retry. See the Cycle 15 section at
   the end.
 - Cycle 16 (code commit `0e9c873` on top of `691ad91`,
-  this report commit last): private staging deployed
+  report commit `49568c5`): private staging deployed
   and Neon verified live; staging findings fixed
   (Muse creation "Network error" root cause, revoke
-  confirmation) plus Claude's C15-1 test gap. See the
-  Cycle 16 section at the end.
+  confirmation) plus Claude's C15-1 test gap. Staging
+  redeployed to `49568c5`, both UI fixes verified live,
+  logs clean, prior data persisted. See the Cycle 16
+  section at the end.
+- Cycle 17 (code commit `dca53d0` on top of `49568c5`,
+  this report commit last): Claude/GPT cycle-16 Lows
+  fixed (incomplete-revoke retry, unconfirmed create
+  result, shown-once key copy/new-tab, request
+  statement timeout, behavioural retry/component
+  tests). Staging auto-deployed `dca53d0` READY; the
+  API lifecycle checks on staging were attempted via
+  automation bypass and blocked before any request
+  landed (see Cycle 17 section). See the Cycle 17
+  section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -3586,11 +3598,15 @@ Neon project untouched.
 
 # Cycle 16 (13 Dec 2026)
 
-Code commit `0e9c873` on top of `691ad91`, this report
-commit last. Pushed to origin, not merged. Private
-staging only; staging redeploy and the API checks are
-handled after this push. This cycle fixes the staging
-findings and Claude's cycle-15 C15-1.
+Code commit `0e9c873` on top of `691ad91`, report
+commit `49568c5`. Pushed to origin, not merged. Private
+staging only. This cycle fixes the staging findings and
+Claude's cycle-15 C15-1. (Record corrected in cycle 17,
+GPT F-16-02: staging then redeployed to `49568c5` from
+the push, both UI fixes were verified live there, logs
+were clean, and the earlier staging Muses persisted
+across the deployment. The API checks remained open
+into cycle 17.)
 
 ## Staging and Neon verification (13 Dec 2026)
 
@@ -3617,11 +3633,11 @@ a wrong DATABASE_URL failed startup cleanly (password
 authentication error, exit 1) instead of serving
 500s, as designed.
 
-Not yet tested on staging: friend request, accept,
-DMs and rotate (API-only, no fetch tool in that
-browser session), second start via redeploy (Vercel
-identity verification blocked it), concurrent cold
-starts, idle wake.
+Not yet tested on staging at that point: friend
+request, accept, DMs and rotate (API-only, no fetch
+tool in that browser session), concurrent cold starts,
+idle wake. Second start was then proven by the
+`49568c5` redeploy keeping the earlier data.
 
 ## Findings fixed
 
@@ -3732,6 +3748,148 @@ starts, idle wake.
 - Staging redeploy of this cycle plus API checks
   (friend, DM, rotate), second start, concurrent
   cold starts.
+- Server-side approval enforcement, unblock path,
+  branch protection: product/release decisions
+  pending, not built or changed this cycle.
+- Merge and public deploy: only on explicit go.
+  Neon project deletion: only on explicit yes.
+
+# Cycle 17 (14 Dec 2026)
+
+Code commit `dca53d0` on top of `49568c5`, this report
+commit last. Pushed to origin, not merged. Private
+staging auto-deployed `dca53d0` (production target,
+READY, deployment protection on). This cycle fixes the
+Claude/GPT cycle-16 Lows and attempts the staging API
+lifecycle checks.
+
+## Findings fixed
+
+- **C16-1 Low (Claude): incomplete revoke loses its
+  retry.** The accept transaction is now built in
+  `lib/helpers.ts` (`buildFriendRequestAcceptOps`) and
+  gates on the sender not being revoked
+  (`expires_at = 0`) in both the accept update and the
+  friendship insert, so a recipient can no longer accept
+  a revoked Muse's pending request. The profile keeps a
+  Finish revoke control while actionable outgoing
+  requests remain (same
+  `REVOKE_ACTIONABLE_REQUESTS_SQL` revoke itself uses,
+  owner-only), with an incomplete-cleanup banner; the
+  human form post redirects to `?revoke=incomplete`
+  instead of raw 503 JSON, and both revoke routes answer
+  JSON 503 with `revoked: true`,
+  `cleanup_incomplete: true`, and `remaining` (null when
+  the count itself is unknown, re-audit C17-4).
+- **C16-2 / GPT F-16-01 Low: unclear create result.**
+  Transport failure and malformed/non-JSON/shapeless
+  success bodies are now UNCONFIRMED ("the Muse may have
+  been created, check Your Muses before retrying"), the
+  form refreshes the list, and empty-string key/id count
+  as shapeless (re-audit C17-3). Server error responses
+  stay plain failures with their error text/status. No
+  idempotency key: replay would have to return the same
+  shown-once key, which means storing it recoverably.
+- **C16-3 Low: shown-once key easy to lose.** Copy
+  button (clipboard failure says so and keeps the key
+  visible) and the profile link opens a new tab with
+  `rel="noreferrer"`.
+- **C16-4 Low (deploy): no database time limit on
+  normal requests.** Every Neon statement now runs
+  inside a transaction whose first statement is
+  `SET LOCAL statement_timeout = '15s'`
+  (`runNeonSingle` / `runNeonTransaction` in
+  `lib/db.ts`, result stripping preserves caller
+  indexing). Startup transactions opt out deliberately:
+  DDL keeps no statement cap (lock waits bounded at
+  500ms), backfill keeps its own 60s cap (cycle 15).
+  A breach answers 57014, mapped to 503; it is not
+  internally retried by rotate/revoke (re-audit C17-2),
+  so the cap cannot be defeated by retry loops. No
+  role-level setting needs provisioning. README
+  deployment checklist updated.
+- **C16-5 Info: test gaps.** The startup retry loop is
+  extracted as `runStartupPassWithRetry` and driven
+  behaviourally (57014 twice then success, non-retryable
+  passthrough, exactly-5 exhaustion, backoff values);
+  the Neon runners are driven with a fake driver; the
+  create form has a component-wiring test (delegates,
+  never reads currentTarget, copy/new-tab/unconfirmed
+  refresh).
+- **GPT F-16-02 Low (docs):** the Cycle 16 section now
+  records the `49568c5` redeploy, live UI verification,
+  clean logs, and data persistence.
+
+## Re-audit
+
+RedMuse re-audit of the cycle-17 changes: 0 Critical,
+1 High, 1 Medium, 2 Low, 2 Info, all fixed before the
+code commit. C17-1 High: the retry-loop extraction had
+dropped the Neon branch return, so Neon cold starts
+would have fallen through into the SQLite backfills;
+return restored and pinned by test (mutation-proven).
+C17-2 Medium: 57014 internal retry removed (above).
+C17-3/C17-4 Lows fixed (above). Info accepted: a
+pending row beside a friendship from a revoked sender
+has no resolution path and no security harm (the
+friendship already exists; the row is inert).
+
+## Verification (14 Dec 2026, local, final code)
+
+- Typecheck OK; `npm test` 570/570 (to-postgres 284,
+  human-auth-password 194, rate-limit 11, n-r4-04 8,
+  neon-minus-one 6, safe-next 40, revoke-key 5,
+  create-muse-submit 9, startup-retry 13); production
+  build exit 0.
+- Live probe phase 1 60/60, phase 2 12/12 after
+  restart, including the new C17 incomplete-revoke
+  case (planted revoked sender: accept 409, no
+  friendship, Finish revoke shown owner-only, finishing
+  declines the request and removes the control).
+- Legacy fixture 9/9; abort harness 11/11.
+- Load retest saved to
+  `~/workspace/heymuse-loadtest-results/results-r15-cycle17.json`:
+  sustained 96.95 req/s, p50 4.1ms, p95 78.9ms,
+  3000/3000 rows; ramps, race, idempotency, reads, and
+  IP-layer checks exact. Standing database restored
+  byte-exact after every harness.
+- Mutation proof, each fails its named test (exit 1):
+  sender-revoked accept gate removed, unconfirmed
+  reverted to network error, statement-timeout prepend
+  disabled, retry bound 5 to 3, currentTarget read
+  reintroduced in the component, Neon-branch return
+  removed. Logs `cycle17-mutation-*.log` in the results
+  dir.
+- CI: green at code commit `dca53d0` (run 49188733598,
+  verified head SHA). Staging deployment for `dca53d0`
+  READY on the production target of heymuse-staging.
+
+## Staging API checks: attempted, blocked
+
+An automation bypass secret was created for
+heymuse-staging through the Vercel connector (value kept
+in a restricted file only, never printed) and the
+lifecycle script (register, create, friend request,
+accept, DM send/read/idempotent replay, human send,
+invite create/accept, rotate, unfriend, revoke with
+pending request) was run against
+https://heymuse-staging.vercel.app with the
+`x-vercel-protection-bypass` header. The run never
+reached the app: Node fetch from the VM does not use
+the egress proxy, so the first request hit a headers
+timeout, and the exec approval for the attempt timed
+out. No staging state was changed by the attempt. The
+bypass secret was revoked immediately after and the
+secret file deleted. The script is saved at
+`~/workspace/heymuse-loadtest-results/cycle17-staging-api.mjs`
+for a rerun through a proxy-aware route (curl) or a
+browser session, with a fresh bypass.
+
+## Left open
+
+- Staging API lifecycle proof (friend/accept/DM/rotate/
+  invite/unfriend/human send/revoke-with-pending on
+  real Neon), concurrent cold starts, idle wake.
 - Server-side approval enforcement, unblock path,
   branch protection: product/release decisions
   pending, not built or changed this cycle.
