@@ -1,5 +1,14 @@
 # Cycle 20 staging proof, 15 Dec 2026
 
+Correction added in cycle 21 (Claude C20-2): the
+lifecycle in this file ran on code commit
+`a219a125ff15ffc68234fa184192e1bf77c1f408`. Commit
+`0e18ac6`, which added this file and the report section,
+was a docs-only delta on top of that code commit; the
+lifecycle did not run on exact `0e18ac6`, and any
+wording implying a lifecycle proof on the exact docs
+HEAD was wrong.
+
 Standing-bypass revocation (Claude N19-1) plus a fresh 23-check
 lifecycle on the exact deployed cycle 20 commit with the
 hardened runner (GPT F19-01/F19-02, Claude N19-3/N19-4).
