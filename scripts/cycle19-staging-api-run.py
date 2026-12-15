@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cycle 21 staging lifecycle runner with fail-closed bypass cleanup.
+"""Cycle 22 staging lifecycle runner with fail-closed bypass cleanup.
 
 Filenames keep their cycle 19 names (renaming would churn the
 package.json test wiring and the cycle 19 proof references for
-no safety gain); the logic is cycle 21.
+no safety gain); the logic is cycle 22.
 
 Creates a fresh Vercel automation bypass for the private staging
 project, runs the 23-check lifecycle script against it, then
@@ -11,7 +11,8 @@ revokes the bypass and verifies the revocation before exiting.
 
 Fail-closed rules (GPT F-18-01 / Claude F6, tightened cycle 20
 for GPT F19-01 / Claude N19-3, F19-02, N19-4, and cycle 21
-for GPT F20-01 / F20-02 and Claude C20-6):
+for GPT F20-01 / F20-02 and Claude C20-6, and cycle 22
+for GPT F21-01 / F21-02 / F21-03):
 - Ours is identified by this run's unique note in the
   generate response bypass map; every other entry in that map
   is pre-existing and is never used or revoked. (Verified on
@@ -64,23 +65,30 @@ for GPT F20-01 / F20-02 and Claude C20-6):
   deployment state must be READY and its target must be
   exactly production; ssoProtection.enabled must be true
   AND ssoProtection.deploymentType must be exactly "all"
-  (enabled with a narrower scope refuses); project identity
-  must match wherever the responses carry it (get_project
-  name, deployment name, deployment project id/name); and
-  the unauthenticated negative control must be provider-
-  specific, meaning a 302 redirect to vercel.com/sso-api
-  (or another vercel.com/sso path), or a 401/403 carrying a
-  genuinely provider-specific marker: a _vercel_sso cookie
-  in a Set-Cookie header (the real staging response sets
-  _vercel_sso_nonce and redirects to vercel.com/sso-api;
-  no x-vercel-protection header was present, so that
-  unverified name is not accepted), or an absolute
-  vercel.com/sso-api or vercel.com/sso URL in the headers
-  or body. Generic app-generated text such as "deployment
-  protection" or "Vercel Deployment Protection", a bare
-  _vercel_sso mention in body text, an app-level 302, a
-  302 to a non-SSO vercel.com path, or a bare 401/403 all
-  refuse.
+  (enabled with a narrower scope refuses); project and
+  deployment identity must be present and match exactly
+  (get_project name and id, deployment id, name and url,
+  deployment project name and id; missing identity refuses,
+  GPT F21-02); project/base must be the staging allowlist
+  unless ALLOW_NON_STAGING=1; and the unauthenticated
+  negative control must be the exact provider SSO shape
+  (GPT F21-01): a 302 whose single Location header and
+  curl redirect_url agree exactly on
+  https://vercel.com/sso-api (exact scheme, host and path;
+  /sso, /ssoevil and /sso-api-evil refuse, HTTP downgrade
+  refuses) with exactly the url and nonce query parameters,
+  url equal to the requested base URL and nonce 64
+  lowercase hex, plus corroborating provider headers: a
+  well-formed x-vercel-id, Server: Vercel, a fresh Date
+  (within 300s, stale markers refuse), and an exact
+  _vercel_sso_nonce Set-Cookie (48-char alphanumeric value,
+  Secure, HttpOnly, Path=/, SameSite=Lax, Max-Age). Body
+  and header URLs, generic deployment-protection text,
+  fake or prefix cookies, and every 401/403 refuse: the
+  cookie is corroboration, never an alternative branch.
+  A curl transport error (nonzero exit, timeout, partial
+  or malformed output) refuses even when the partial
+  response looks gated (GPT F21-03).
 - Interrupts (N19-4): SIGINT, SIGTERM, SIGHUP, and
   KeyboardInterrupt during the lifecycle, during generate,
   or after generate all attempt fail-closed revoke (or write
@@ -122,13 +130,18 @@ cycle 19.
 Env: VERCEL_TEAM_SLUG (required), VERCEL_PROJECT (default
 heymuse-staging), VERCEL_CLI (default /opt/hatch/bin/vercel),
 BASE (default https://heymuse-staging.vercel.app),
-EXPECTED_COMMIT (required, exact deployment commit),
-EXPECTED_BRANCH (default fix/round-15),
+ALLOW_NON_STAGING=1 (explicit override of the staging
+project/base allowlist), EXPECTED_COMMIT (required, exact
+deployment commit), EXPECTED_BRANCH (default fix/round-15),
 NEON_PROJECT (recorded in the transcript, operator-supplied),
-LIFECYCLE_SCRIPT, RECOVERY_DIR, TOOL_TIMEOUT (default 180).
+LIFECYCLE_SCRIPT, RECOVERY_DIR, TOOL_TIMEOUT (default 180;
+invalid, non-finite, or out-of-range values fall back to
+180 instead of crashing or hanging).
 """
 import contextlib
 import datetime
+import email.utils
+import math
 import hashlib
 import json
 import os
@@ -139,7 +152,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 VERCEL = os.environ.get("VERCEL_CLI", "/opt/hatch/bin/vercel")
 PROJECT = os.environ.get("VERCEL_PROJECT", "heymuse-staging")
@@ -147,8 +160,22 @@ SLUG = os.environ.get("VERCEL_TEAM_SLUG")
 BASE = os.environ.get("BASE", "https://heymuse-staging.vercel.app")
 EXPECTED_COMMIT = (os.environ.get("EXPECTED_COMMIT") or "").strip()
 EXPECTED_BRANCH = os.environ.get("EXPECTED_BRANCH", "fix/round-15").strip()
-TOOL_TIMEOUT = float(os.environ.get("TOOL_TIMEOUT", "180"))
-NOTE = f"cycle21 staging api checks {int(time.time())}"
+def parse_tool_timeout(value, default=180.0):
+    """Safe TOOL_TIMEOUT parsing: invalid, non-finite,
+    non-positive, or absurd values fall back to the
+    default instead of crashing the import or hanging a
+    tool call forever."""
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError):
+        return default
+    if not math.isfinite(parsed) or parsed <= 0 or parsed > 3600:
+        return default
+    return parsed
+
+
+TOOL_TIMEOUT = parse_tool_timeout(os.environ.get("TOOL_TIMEOUT", "180"))
+NOTE = f"cycle22 staging api checks {int(time.time())}"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIFECYCLE = os.environ.get(
     "LIFECYCLE_SCRIPT", os.path.join(HERE, "cycle19-staging-api-lifecycle.py")
@@ -171,48 +198,165 @@ RUN_STATE = {
     "recovery_written": False,
     "lifecycle_rc": None,
 }
-# F20-01: only provider-specific markers count. Generic text
-# such as "deployment protection" is app-forgeable and is
-# deliberately absent. The real staging negative control
-# (checked 15 Dec 2026) is a 302 with Location
-# https://vercel.com/sso-api?... and Set-Cookie
-# _vercel_sso_nonce; no x-vercel-protection header was
-# present, so that name is not accepted as a marker.
-_SSO_URL_RE = re.compile(
-    r"https?://vercel\.com/sso(?:-api)?(?:[/?#\"'\s<>]|$)", re.IGNORECASE
-)
+# F21-01: the cycle 21 marker was forgeable (any
+# vercel.com/sso* prefix, HTTP allowed, any _vercel_sso*
+# cookie name, SSO URLs in body or headers accepted as
+# 401/403 evidence, no freshness). Cycle 22 accepts only
+# the exact provider shape observed on real staging
+# (checked 15 Dec 2026): 302, Location
+# https://vercel.com/sso-api?url=<requested base URL>&
+# nonce=<64 lowercase hex>, Set-Cookie
+# _vercel_sso_nonce=<48 alnum>; Max-Age=3600; Path=/;
+# Secure; HttpOnly; SameSite=Lax, Server: Vercel,
+# X-Vercel-Id: iad1::<id>, fresh Date. Everything else
+# refuses, including 401/403 with any marker: body and
+# header URLs are not evidence, and the cookie only
+# corroborates the exact redirect. This is still a
+# sanity check beside the authoritative API-side guards
+# (ssoProtection scope, target, identity); it no longer
+# trusts app-forgeable wording, prefixes, or stale
+# replays.
+STAGING_PROJECT = "heymuse-staging"
+STAGING_BASE = "https://heymuse-staging.vercel.app"
+_MARKER_MAX_AGE_SECONDS = 300
+_X_VERCEL_ID_RE = re.compile(r"[a-z]{3}[0-9]::[A-Za-z0-9][A-Za-z0-9-]*")
+_NONCE_RE = re.compile(r"[0-9a-f]{64}")
+_COOKIE_VALUE_RE = re.compile(r"[A-Za-z0-9]{48}")
 
 
-def provider_protection_marker(headers_text, body_text):
-    """True only for a genuinely provider-specific Vercel
-    SSO marker: a _vercel_sso cookie set via a Set-Cookie
-    header, or an absolute vercel.com/sso-api or
-    vercel.com/sso URL in the headers or body. Generic
-    deployment-protection wording and bare _vercel_sso
-    mentions in body text do not count."""
-    for line in (headers_text or "").splitlines():
-        if ":" not in line:
+def staging_allowlist_ok(project, base, allow_non_staging=False):
+    """Project/base allowlist: exact staging pair unless
+    the operator explicitly overrides for non-staging."""
+    if allow_non_staging:
+        return True
+    return project == STAGING_PROJECT and \
+        (base or "").rstrip("/") == STAGING_BASE
+
+
+def _parse_header_block(headers_text):
+    """Parse the last HTTP header block (curl -D through
+    the egress proxy prepends a CONNECT block). Returns
+    (status_code_str, [(name_lower, value), ...]) or
+    (None, []) when malformed or partial."""
+    blocks = re.split(r"\r\n\r\n|\n\n", headers_text or "")
+    blocks = [b for b in blocks if b.strip()]
+    if not blocks:
+        return None, []
+    lines = blocks[-1].splitlines()
+    if not lines:
+        return None, []
+    m = re.fullmatch(r"HTTP/[0-9.]+ ([0-9]{3})(?: .*)?", lines[0].strip())
+    if not m:
+        return None, []
+    headers = []
+    for line in lines[1:]:
+        if not line.strip():
             continue
+        if line[:1] in (" ", "\t") or ":" not in line:
+            return None, []
         name, value = line.split(":", 1)
-        if name.strip().lower() == "set-cookie":
-            cookie_name = value.strip().split(";", 1)[0].split("=", 1)[0]
-            if cookie_name.strip().lower().startswith("_vercel_sso"):
-                return True
-    return bool(_SSO_URL_RE.search((headers_text or "") + "\n" + (body_text or "")))
+        headers.append((name.strip().lower(), value.strip()))
+    return m.group(1), headers
 
 
-def protection_gated(code, redirect_url, headers_text, body_text):
-    """Protection-specific negative control: 302 to a
-    vercel.com SSO path, or 401/403 with a provider marker."""
-    parsed = urlparse(redirect_url or "")
-    if code == "302":
-        return (
-            parsed.hostname == "vercel.com"
-            and parsed.path.startswith("/sso")
-        )
-    if code in ("401", "403"):
-        return provider_protection_marker(headers_text, body_text)
-    return False
+def _header_values(headers, name):
+    return [v for n, v in headers if n == name]
+
+
+def _exact_sso_cookie(headers):
+    """Exactly one Set-Cookie, the exact provider cookie:
+    name _vercel_sso_nonce (prefix tricks refuse), 48-char
+    alphanumeric value, Secure, HttpOnly, Path=/,
+    SameSite=Lax, and a positive Max-Age."""
+    cookies = _header_values(headers, "set-cookie")
+    if len(cookies) != 1:
+        return False
+    parts = [part.strip() for part in cookies[0].split(";")]
+    if "=" not in parts[0]:
+        return False
+    name, value = parts[0].split("=", 1)
+    if name != "_vercel_sso_nonce" or not _COOKIE_VALUE_RE.fullmatch(value):
+        return False
+    attrs = {}
+    for part in parts[1:]:
+        if not part:
+            return False
+        key, _, attr_value = part.partition("=")
+        key = key.strip().lower()
+        if key in attrs:
+            return False
+        attrs[key] = attr_value.strip()
+    if set(attrs) != {"max-age", "path", "secure", "httponly", "samesite"}:
+        return False
+    if attrs["path"] != "/" or attrs["samesite"].lower() != "lax":
+        return False
+    if attrs["secure"] != "" or attrs["httponly"] != "":
+        return False
+    return attrs["max-age"].isdigit() and 0 < int(attrs["max-age"]) <= 86400
+
+
+def provider_protection_marker(headers_text, body_text=None,
+                               redirect_url=None, base=None,
+                               now=None):
+    """True only for the exact, fresh provider SSO
+    redirect shape. body_text is accepted for call-site
+    compatibility and deliberately ignored: body or
+    header URLs are not evidence."""
+    status, headers = _parse_header_block(headers_text)
+    if status != "302":
+        return False
+    locations = _header_values(headers, "location")
+    if len(locations) != 1:
+        return False
+    location = locations[0]
+    if redirect_url is not None and redirect_url != location:
+        return False
+    parsed = urlparse(location)
+    if parsed.scheme != "https" or parsed.hostname != "vercel.com" \
+            or parsed.port is not None or parsed.username is not None \
+            or parsed.password is not None \
+            or parsed.path != "/sso-api" or parsed.fragment:
+        return False
+    query = parse_qs(parsed.query, keep_blank_values=True)
+    if set(query) != {"url", "nonce"} \
+            or len(query["url"]) != 1 or len(query["nonce"]) != 1:
+        return False
+    expected_url = (base or BASE).rstrip("/") + "/"
+    if query["url"][0] != expected_url:
+        return False
+    if not _NONCE_RE.fullmatch(query["nonce"][0]):
+        return False
+    ids = _header_values(headers, "x-vercel-id")
+    if len(ids) != 1 or not _X_VERCEL_ID_RE.fullmatch(ids[0]):
+        return False
+    servers = _header_values(headers, "server")
+    if len(servers) != 1 or servers[0].lower() != "vercel":
+        return False
+    dates = _header_values(headers, "date")
+    if len(dates) != 1:
+        return False
+    try:
+        date_value = email.utils.parsedate_to_datetime(dates[0])
+    except (TypeError, ValueError):
+        return False
+    if date_value is None or date_value.tzinfo is None:
+        return False
+    current = now if now is not None else time.time()
+    if abs(current - date_value.timestamp()) > _MARKER_MAX_AGE_SECONDS:
+        return False
+    return _exact_sso_cookie(headers)
+
+
+def protection_gated(code, redirect_url, headers_text, body_text=None,
+                     base=None, now=None):
+    """Protection-specific negative control: only the
+    exact fresh 302 SSO shape counts. 401/403 never do,
+    whatever marker they carry."""
+    if code != "302":
+        return False
+    return provider_protection_marker(
+        headers_text, body_text, redirect_url=redirect_url,
+        base=base, now=now)
 
 
 class RunnerInterrupted(Exception):
@@ -816,9 +960,16 @@ def run(tmpdir, invite):
             f"(got {sso.get('deploymentType')!r}); refusing to generate a bypass")
         return 6
     project_name = project.get("name") if isinstance(project, dict) else None
-    log(f"project name={project_name} id_present={bool(project.get('id')) if isinstance(project, dict) else False}")
-    if project_name is not None and project_name != PROJECT:
-        log(f"project name does not match {PROJECT!r}; refusing to generate")
+    project_id = project.get("id") if isinstance(project, dict) else None
+    log(f"project name={project_name} id_present={bool(project_id)}")
+    # F21-02: identity must be present and match, not
+    # conditional on the fields happening to be there.
+    if not isinstance(project_name, str) or project_name != PROJECT:
+        log(f"project name missing or does not match {PROJECT!r}; "
+            "refusing to generate")
+        return 5
+    if not isinstance(project_id, str) or not project_id:
+        log("project id missing; refusing to generate")
         return 5
 
     dep = call_tool(
@@ -859,22 +1010,30 @@ def run(tmpdir, invite):
         return 5
     dep_project = deployment.get("project") \
         if isinstance(deployment.get("project"), dict) else {}
-    project_id = project.get("id") if isinstance(project, dict) else None
     dep_project_id = dep_project.get("id") or deployment.get("projectId")
     log(f"deployment name={deployment.get('name')} "
         f"project_name={dep_project.get('name')} "
-        f"project_id_match="
-        f"{(dep_project_id == project_id) if (dep_project_id and project_id) else 'unavailable'}")
-    if deployment.get("name") is not None and deployment.get("name") != PROJECT:
-        log(f"deployment name does not match {PROJECT!r}; refusing to generate")
+        f"project_id_match={dep_project_id == project_id}")
+    # F21-02: every identity field must be present and
+    # match exactly; a missing field refuses.
+    if not isinstance(deployment.get("id"), str) or not deployment.get("id"):
+        log("deployment id missing; refusing to generate")
         return 5
-    if dep_project.get("name") is not None and dep_project.get("name") != PROJECT:
-        log(f"deployment project name does not match {PROJECT!r}; "
+    if not isinstance(deployment.get("url"), str) or not deployment.get("url"):
+        log("deployment url missing; refusing to generate")
+        return 5
+    if deployment.get("name") != PROJECT:
+        log(f"deployment name missing or does not match {PROJECT!r}; "
             "refusing to generate")
         return 5
-    if dep_project_id and project_id and dep_project_id != project_id:
-        log("deployment project id does not match get_project id; "
-            "refusing to generate")
+    if dep_project.get("name") != PROJECT:
+        log(f"deployment project name missing or does not match "
+            f"{PROJECT!r}; refusing to generate")
+        return 5
+    if not isinstance(dep_project_id, str) or not dep_project_id \
+            or dep_project_id != project_id:
+        log("deployment project id missing or does not match "
+            "get_project id; refusing to generate")
         return 5
 
     # Negative control: unauthenticated request must be gated
@@ -905,15 +1064,23 @@ def run(tmpdir, invite):
             headers_text = text
         else:
             body_text = text
-    protection_marker = provider_protection_marker(headers_text, body_text)
+    protection_marker = provider_protection_marker(
+        headers_text, body_text, redirect_url=redirect_url, base=BASE)
     redirect_path = urlparse(redirect_url).path or ""
     log(f"unauthenticated GET / status={code} "
         f"redirect_host={redirect_host or 'none'} "
         f"redirect_path={redirect_path or 'none'} "
-        f"provider_protection_marker={protection_marker}")
-    gated = protection_gated(code, redirect_url, headers_text, body_text)
-    if unauth.timed_out or not gated:
-        log("staging does not look protection-gated; refusing to generate a bypass")
+        f"provider_protection_marker={protection_marker} "
+        f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
+        f"stderr_bytes={len(unauth.stderr_bytes)}")
+    gated = protection_gated(code, redirect_url, headers_text, body_text,
+                             base=BASE)
+    # F21-03: a curl transport error (nonzero exit, partial
+    # response) fails closed even when the partial output
+    # looks gated.
+    if unauth.timed_out or unauth.returncode != 0 or not gated:
+        log("staging does not look protection-gated or curl failed; "
+            "refusing to generate a bypass")
         return 6
 
     if INTERRUPTED_SIGNUM is not None:
@@ -1058,13 +1225,19 @@ def main():
     if not EXPECTED_BRANCH:
         print("empty EXPECTED_BRANCH env")
         return 2
+    if not staging_allowlist_ok(
+            PROJECT, BASE,
+            allow_non_staging=os.environ.get("ALLOW_NON_STAGING") == "1"):
+        print("project/base outside the staging allowlist; "
+              "set ALLOW_NON_STAGING=1 to override explicitly")
+        return 2
     tmpdir = None
     try:
         invite = sys.stdin.readline().strip()
         if not invite:
             print("missing invite code on stdin")
             return 2
-        tmpdir = tempfile.mkdtemp(prefix="heymuse-c21-")
+        tmpdir = tempfile.mkdtemp(prefix="heymuse-c22-")
         os.chmod(tmpdir, 0o700)
         RUN_STATE["tmpdir"] = tmpdir
         return run(tmpdir, invite)

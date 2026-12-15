@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""Standing-bypass revoke and zero-verify procedure (C20-1).
+"""Standing-bypass revoke and zero-verify procedure (C20-1,
+hardened cycle 22).
 
 Committed replacement for the ad-hoc cycle 20 standing
 revocation, whose transcript had gaps (attempts that were
@@ -12,29 +13,47 @@ timeouts, unparseable responses, and interrupts. Secrets
 are never printed; entries are identified by note and
 count only.
 
+Default mode is list-only for standing entries (Claude
+cycle 22): the reveal lists standing entries by note and
+count, revokes only this run's temporary, and refuses to
+revoke standing entries, exiting 7, unless the operator
+passes --revoke-standing explicitly. Project/base must
+be the staging allowlist (heymuse-staging,
+https://heymuse-staging.vercel.app) unless the operator
+passes --allow-non-staging explicitly. See
+docs/staging-bypass-runbook.md.
+
 Procedure, fail-closed throughout, reusing the runner's
 exact-map logic (scripts/cycle19-staging-api-run.py):
 1. Pre-checks, refusing before any generate: get_project
    must parse with no error shape, ssoProtection.enabled
    true and deploymentType exactly "all", project name
-   matching where present, and the unauthenticated
-   negative control provider-specific (302 to
-   vercel.com/sso-api, or 401/403 with a _vercel_sso
-   cookie or absolute vercel.com/sso URL; generic
-   deployment-protection text refuses, F20-01).
+   and id present and matching (F21-02), and the
+   unauthenticated negative control the exact fresh
+   provider SSO shape (302 to exactly
+   https://vercel.com/sso-api bound to the base URL,
+   x-vercel-id, Server: Vercel, fresh Date, exact
+   _vercel_sso_nonce cookie; body/header URLs, fake
+   cookies, stale markers, 401/403, and curl transport
+   errors all refuse, F21-01/F21-03).
 2. Reveal: generate a temporary bypass with this run's
    unique note. The generate response must carry a present
    well-formed protectionBypass map; the map is the full
    entry set (get_project is blind to it). Every entry
    that is not this run's temporary is a standing entry.
-3. Revoke every standing entry first, then the temporary,
-   each confirmed only by the exact-map rule: exit 0, no
-   error shape, response map key set exactly the expected
-   remaining set, clean re-list. Every attempt, including
-   the one retry, is logged.
-4. Final verify: generate a fresh temporary; its map must
-   be exactly 1 entry, only the temporary. Revoke it;
-   the response map must be exactly 0.
+3. With --revoke-standing, revoke every standing entry
+   first, then the temporary, each confirmed only by the
+   exact-map rule: exit 0, no error shape, response map
+   key set exactly the expected remaining set, clean
+   re-list. Every attempt, including the one retry, is
+   logged. Without the flag, standing entries are listed
+   and left untouched; only the temporary is revoked and
+   the run exits 7 without claiming zero.
+4. Final verify (zero standing, or standing revoked):
+   generate a fresh temporary; its map must be exactly 1
+   entry, only the temporary. Revoke it; the response
+   map must be exactly 0. Standing entries appearing
+   here are likewise only revoked with the flag.
 5. Post-checks: get_project protection still on with
    deploymentType "all", negative control still gated.
    Only then log ZERO BYPASS ENTRIES CONFIRMED, exit 0.
@@ -49,23 +68,29 @@ when generate started but no secret was identified, and
 exit 10. A second signal during cleanup forces the same
 recovery path with no further revoke calls.
 
-Exit codes: 0 zero confirmed; 2 usage; 6 protection
-pre/post-check refused (no bypass created by the
-pre-check; the post-check runs after zero is proven, so a
-6 there means zero was proven but protection is not as
-required); 10 cleanup or verification unconfirmed.
+Exit codes: 0 zero confirmed; 2 usage (including
+project/base outside the staging allowlist without
+--allow-non-staging); 6 protection pre/post-check refused
+(no bypass created by the pre-check; the post-check runs
+after zero is proven, so a 6 there means zero was proven
+but protection is not as required); 7 standing entries
+present and listed but not revoked (default list-only
+mode; temporary revoked, zero not claimed); 10 cleanup
+or verification unconfirmed.
 
 Env: VERCEL_TEAM_SLUG (required), VERCEL_PROJECT (default
 heymuse-staging), VERCEL_CLI (default /opt/hatch/bin/vercel),
 BASE (default https://heymuse-staging.vercel.app),
-RECOVERY_DIR, TOOL_TIMEOUT (default 180). No invite code
-is needed or read.
+RECOVERY_DIR, TOOL_TIMEOUT (default 180; invalid values
+fall back to 180). Flags: --revoke-standing,
+--allow-non-staging. No invite code is needed or read.
 
 Residual F5, unchanged: the connector CLI accepts tool
 arguments only as --arguments-json in argv, so each revoke
 call carries its secret in argv for that one call. Nothing
 secret is printed or logged.
 """
+import argparse
 import datetime
 import hashlib
 import importlib.util
@@ -104,15 +129,13 @@ def load_runner():
     module.BASE = os.environ.get(
         "BASE", "https://heymuse-staging.vercel.app")
     module.VERCEL = os.environ.get("VERCEL_CLI", "/opt/hatch/bin/vercel")
-    try:
-        module.TOOL_TIMEOUT = float(os.environ.get("TOOL_TIMEOUT", "180"))
-    except ValueError:
-        module.TOOL_TIMEOUT = 180.0
+    module.TOOL_TIMEOUT = module.parse_tool_timeout(
+        os.environ.get("TOOL_TIMEOUT", "180"))
     return module
 
 
 R = load_runner()
-NOTE = f"cycle21 zero verify {int(time.time())}"
+NOTE = f"cycle22 zero verify {int(time.time())}"
 VERIFY_NOTE = NOTE + " final"
 # Known entries and cleanup obligation, for interrupt and
 # recovery handling. Secrets live here and in 0600 files
@@ -123,6 +146,8 @@ STATE = {
     "confirmed": set(),   # secrets confirmed revoked
     "generate_started": False,
     "recovery_written": False,
+    "revoke_standing": False,
+    "allow_non_staging": False,
 }
 
 
@@ -154,9 +179,13 @@ def protection_checks(tmpdir, label):
         log(f"protection check ({label}): ssoProtection.deploymentType "
             f"is not exactly 'all' (got {sso.get('deploymentType')!r})")
         return False
-    if project.get("name") is not None and project.get("name") != R.PROJECT:
-        log(f"protection check ({label}): project name does not match "
-            f"{R.PROJECT!r}")
+    # F21-02: identity present and matching, not conditional.
+    if project.get("name") != R.PROJECT:
+        log(f"protection check ({label}): project name missing or "
+            f"does not match {R.PROJECT!r}")
+        return False
+    if not isinstance(project.get("id"), str) or not project.get("id"):
+        log(f"protection check ({label}): project id missing")
         return False
     headers_path = os.path.join(tmpdir, f"unauth-headers-{label}")
     body_path = os.path.join(tmpdir, f"unauth-body-{label}")
@@ -185,14 +214,18 @@ def protection_checks(tmpdir, label):
             headers_text = text
         else:
             body_text = text
-    marker = R.provider_protection_marker(headers_text, body_text)
-    gated = R.protection_gated(code, redirect_url, headers_text, body_text)
+    marker = R.provider_protection_marker(
+        headers_text, body_text, redirect_url=redirect_url, base=R.BASE)
+    gated = R.protection_gated(code, redirect_url, headers_text,
+                               body_text, base=R.BASE)
     log(f"unauthenticated GET / ({label}) result: status={code} "
         f"redirect_host={parsed.hostname or 'none'} "
         f"redirect_path={parsed.path or 'none'} "
         f"provider_protection_marker={marker} gated={gated} "
-        f"timeout={unauth.timed_out}")
-    return gated and not unauth.timed_out
+        f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
+        f"stderr_bytes={len(unauth.stderr_bytes)}")
+    # F21-03: curl transport errors fail closed.
+    return gated and not unauth.timed_out and unauth.returncode == 0
 
 
 def generate_temp(tmpdir, note, label):
@@ -291,6 +324,28 @@ def revoke_all(tmpdir, entries, order_notes, label_prefix):
     return unconfirmed
 
 
+def revoke_ours_only(tmpdir, entries, our_note, label_prefix):
+    """Default list-only mode: revoke only entries carrying
+    this run's note, expected remaining keeping every
+    standing entry. Standing entries are never touched.
+    Returns the unconfirmed (secret, note) list among ours."""
+    remaining = dict(entries)
+    unconfirmed = []
+    ours = [(secret, note) for secret, note in entries.items()
+            if note == our_note]
+    for i, (secret, note) in enumerate(ours):
+        if secret in STATE["confirmed"]:
+            remaining.pop(secret, None)
+            continue
+        expected = {s for s in remaining if s != secret}
+        if revoke_entry(tmpdir, secret, note, expected,
+                        f"{label_prefix}{i}"):
+            remaining.pop(secret, None)
+        else:
+            unconfirmed.append((secret, note))
+    return unconfirmed
+
+
 def preserve_recovery(unconfirmed, reason):
     R.NOTE = NOTE
     path = R.write_recovery(unconfirmed, reason, None)
@@ -310,7 +365,9 @@ def unconfirmed_known():
 
 
 def run(tmpdir):
-    log(f"verify-zero start project={R.PROJECT} base={R.BASE} note={NOTE!r}")
+    log(f"verify-zero start project={R.PROJECT} base={R.BASE} note={NOTE!r} "
+        f"revoke_standing={STATE['revoke_standing']} "
+        f"allow_non_staging={STATE['allow_non_staging']}")
     log(f"verify-zero sha256={sha256_of(os.path.abspath(__file__))}")
     log(f"runner sha256={sha256_of(RUNNER_PATH)}")
     if not protection_checks(tmpdir, "pre"):
@@ -323,14 +380,24 @@ def run(tmpdir):
         unconfirmed = unconfirmed_known()
         if unconfirmed:
             # Base set unknown: attempt revoke of what was
-            # identified, but confirmation is impossible and
-            # recovery is preserved either way.
+            # identified (standing entries only with
+            # --revoke-standing), but confirmation is
+            # impossible and recovery is preserved either way.
             log("generate outcome unconfirmed; attempting revoke of "
                 "identified entries, recovery preserved regardless")
-            revoke_all(tmpdir, dict(unconfirmed),
-                       lambda n: 0 if n != NOTE else 1, "reveal-failed")
-            preserve_recovery(unconfirmed_known() or unconfirmed,
-                              "generate outcome unconfirmed")
+            if STATE["revoke_standing"]:
+                revoke_all(tmpdir, dict(unconfirmed),
+                           lambda n: 0 if n != NOTE else 1, "reveal-failed")
+            else:
+                revoke_ours_only(tmpdir, dict(unconfirmed), NOTE,
+                                 "reveal-failed")
+            # Recovery carries only entries this run may
+            # revoke; standing secrets are not copied into
+            # a recovery file in list-only mode.
+            preserve_recovery(
+                [(sec, n) for sec, n in unconfirmed_known()
+                 if n == NOTE or STATE["revoke_standing"]],
+                "generate outcome unconfirmed")
         else:
             preserve_recovery(
                 [], "generate outcome unconfirmed and no bypass with "
@@ -343,13 +410,35 @@ def run(tmpdir):
         f"standing_notes={sorted(str(n) for n in standing.values())}")
     if len(ours) != 1:
         log(f"expected exactly one temporary with this run's note, "
-            f"found {len(ours)}; revoking every revealed entry and "
-            f"failing closed")
-        unconfirmed = revoke_all(
-            tmpdir, entries, lambda n: 0 if n != NOTE else 1, "reveal")
-        preserve_recovery(unconfirmed or unconfirmed_known(),
+            f"found {len(ours)}; revoking "
+            f"{'every revealed entry' if STATE['revoke_standing'] else 'only this run entries'} "
+            f"and failing closed")
+        if STATE["revoke_standing"]:
+            unconfirmed = revoke_all(
+                tmpdir, entries, lambda n: 0 if n != NOTE else 1, "reveal")
+        else:
+            unconfirmed = revoke_ours_only(tmpdir, entries, NOTE, "reveal")
+        preserve_recovery(unconfirmed or
+                          [(sec, n) for sec, n in unconfirmed_known()
+                           if n == NOTE],
                           "temporary identification ambiguous")
         return 10
+    if standing and not STATE["revoke_standing"]:
+        # Default list-only: list standing, revoke only the
+        # temporary, refuse to revoke standing, claim no zero.
+        log(f"standing entries present ({len(standing)}) and "
+            f"--revoke-standing not given: list-only, refusing to "
+            f"revoke standing entries")
+        unconfirmed = revoke_ours_only(tmpdir, entries, NOTE, "reveal")
+        if unconfirmed:
+            preserve_recovery(unconfirmed,
+                              "temporary revoke unconfirmed in "
+                              "list-only mode")
+            return 10
+        log("STANDING BYPASS ENTRIES PRESENT: listed above, left "
+            "untouched; re-run with --revoke-standing to revoke "
+            "them; zero not claimed")
+        return 7
     unconfirmed = revoke_all(
         tmpdir, entries, lambda n: 0 if n != NOTE else 1, "reveal")
     if unconfirmed:
@@ -364,10 +453,16 @@ def run(tmpdir):
     if verify_entries is None:
         unconfirmed = unconfirmed_known()
         if unconfirmed:
-            revoke_all(tmpdir, dict(unconfirmed),
-                       lambda n: 0, "final-failed")
-        preserve_recovery(unconfirmed_known() or unconfirmed,
-                          "final verify generate outcome unconfirmed")
+            if STATE["revoke_standing"]:
+                revoke_all(tmpdir, dict(unconfirmed),
+                           lambda n: 0, "final-failed")
+            else:
+                revoke_ours_only(tmpdir, dict(unconfirmed),
+                                 VERIFY_NOTE, "final-failed")
+        preserve_recovery(
+            [(sec, n) for sec, n in unconfirmed_known()
+             if n == VERIFY_NOTE or STATE["revoke_standing"]],
+            "final verify generate outcome unconfirmed")
         return 10
     verify_ours = {s: n for s, n in verify_entries.items()
                    if n == VERIFY_NOTE}
@@ -375,12 +470,38 @@ def run(tmpdir):
         f"ours={len(verify_ours)} "
         f"other_notes={sorted(str(n) for s, n in verify_entries.items() if n != VERIFY_NOTE)}")
     if len(verify_entries) != 1 or len(verify_ours) != 1:
+        others = {s: n for s, n in verify_entries.items()
+                  if n != VERIFY_NOTE}
+        if others and len(verify_ours) == 1 \
+                and not STATE["revoke_standing"]:
+            log("final verify map has standing entries and "
+                "--revoke-standing not given: list-only, "
+                "revoking only the temporary")
+            unconfirmed = revoke_ours_only(
+                tmpdir, verify_entries, VERIFY_NOTE, "final")
+            if unconfirmed:
+                preserve_recovery(unconfirmed,
+                                  "final temporary revoke "
+                                  "unconfirmed in list-only mode")
+                return 10
+            log("STANDING BYPASS ENTRIES PRESENT: listed above, "
+                "left untouched; zero not claimed")
+            return 7
         log("final verify map is not exactly the temporary alone; "
-            "revoking every revealed entry and failing closed")
-        unconfirmed = revoke_all(
-            tmpdir, verify_entries, lambda n: 0, "final")
-        preserve_recovery(unconfirmed or unconfirmed_known(),
-                          "final verify map not exactly 1 temporary")
+            "revoking "
+            f"{'every revealed entry' if STATE['revoke_standing'] else 'only this run entries'} "
+            "and failing closed")
+        if STATE["revoke_standing"]:
+            unconfirmed = revoke_all(
+                tmpdir, verify_entries, lambda n: 0, "final")
+        else:
+            unconfirmed = revoke_ours_only(
+                tmpdir, verify_entries, VERIFY_NOTE, "final")
+        preserve_recovery(
+            unconfirmed or [(sec, n) for sec, n in unconfirmed_known()
+                            if n == VERIFY_NOTE
+                            or STATE["revoke_standing"]],
+            "final verify map not exactly 1 temporary")
         return 10
     secret, note = next(iter(verify_ours.items()))
     if not revoke_entry(tmpdir, secret, note, set(), "final-temp"):
@@ -402,7 +523,12 @@ def handle_interrupt(signum):
     log(f"interrupted by signal {signum}; preserving recovery info")
     if not STATE["generate_started"] and not STATE["known"]:
         return 128 + signum
-    unconfirmed = unconfirmed_known()
+    # Recovery preserves only entries this run may revoke:
+    # its own temporaries, plus standing entries only when
+    # --revoke-standing authorised touching them.
+    unconfirmed = [(sec, n) for sec, n in unconfirmed_known()
+                   if n in (NOTE, VERIFY_NOTE)
+                   or STATE["revoke_standing"]]
     try:
         preserve_recovery(
             unconfirmed,
@@ -417,10 +543,29 @@ def handle_interrupt(signum):
     return 10
 
 
-def main():
+def main(argv=None):
+    parser = argparse.ArgumentParser(
+        description="Standing-bypass list/revoke and zero-verify. "
+                    "Default is list-only for standing entries.")
+    parser.add_argument("--revoke-standing", action="store_true",
+                        help="revoke standing bypass entries "
+                             "(default: list only, exit 7)")
+    parser.add_argument("--allow-non-staging", action="store_true",
+                        help="allow project/base outside the "
+                             "staging allowlist")
+    args = parser.parse_args(argv)
+    STATE["revoke_standing"] = args.revoke_standing
+    STATE["allow_non_staging"] = args.allow_non_staging
     R.install_signal_handlers()
     if not R.SLUG:
         print("missing VERCEL_TEAM_SLUG env")
+        return 2
+    if not R.staging_allowlist_ok(
+            R.PROJECT, R.BASE,
+            allow_non_staging=args.allow_non_staging):
+        log("project/base outside the staging allowlist; "
+            "pass --allow-non-staging to override explicitly; "
+            "no tool call made")
         return 2
     tmpdir = None
     try:
@@ -441,9 +586,14 @@ def main():
     finally:
         if tmpdir:
             obligation = bool(STATE["known"] or STATE["generate_started"])
+            # Standing entries intentionally left in list-only
+            # mode are not a cleanup obligation.
+            ours_unconfirmed = [
+                (sec, n) for sec, n in unconfirmed_known()
+                if n in (NOTE, VERIFY_NOTE) or STATE["revoke_standing"]]
             keep = R.RECOVERY_WRITE_FAILED or (
                 obligation
-                and unconfirmed_known()
+                and ours_unconfirmed
                 and not STATE["recovery_written"]
             )
             if keep:

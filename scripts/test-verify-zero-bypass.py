@@ -1,17 +1,23 @@
 #!/usr/bin/env python3
-"""Unit tests for scripts/verify-zero-bypass.py (C20-1).
+"""Unit tests for scripts/verify-zero-bypass.py (C20-1,
+cycle 22 list-only default).
 
 Drives the real procedure as a subprocess against a fake
 Vercel connector CLI (state file) and a fake curl for the
 negative control. Scenarios: already zero (reveal temp,
-revoke to 0, final verify exactly 1 then 0), one standing
-entry revoked before the temporary, standing revoke
-unconfirmed (exit 10, recovery 0600, no final verify),
-generate map missing (exit 10, recovery), ssoProtection
-deploymentType not all and generic deployment-protection
-negative control (both refuse before generate). Every
-scenario asserts secrets never appear in stdout and the
-numbered log sequence is gap-free from 001.
+revoke to 0, final verify exactly 1 then 0), default
+list-only standing entry (listed, left untouched,
+temporary revoked, exit 7, no zero claim), standing
+entry revoked before the temporary only with
+--revoke-standing, standing revoke unconfirmed (exit 10,
+recovery 0600, no final verify), generate map missing
+(exit 10, recovery), ssoProtection deploymentType not
+all, generic/forged negative controls, curl transport
+error, missing project identity (all refuse before
+generate), project/base allowlist refusal and explicit
+--allow-non-staging override, safe TOOL_TIMEOUT parsing.
+Every scenario asserts secrets never appear in stdout
+and the numbered log sequence is gap-free from 001.
 
 Wired into npm test. Fake bypass values are built
 dynamically, never written as literals.
@@ -53,9 +59,13 @@ state.setdefault("calls", []).append(call)
 save(state)
 if name == "get_project":
     sso_type = os.environ.get("FAKE_SSO_TYPE", "all")
-    emit({"id": "prj_fake", "name": "heymuse-staging",
-          "ssoProtection": {"enabled": True, "deploymentType": sso_type},
-          "passwordProtection": {"enabled": False, "deploymentType": None}})
+    project = {"ssoProtection": {"enabled": True, "deploymentType": sso_type},
+          "passwordProtection": {"enabled": False, "deploymentType": None}}
+    if os.environ.get("FAKE_PROJECT_ID", "prj_fake") != "missing":
+        project["id"] = os.environ.get("FAKE_PROJECT_ID", "prj_fake")
+    if os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging") != "missing":
+        project["name"] = os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging")
+    emit(project)
 elif name == "update_project_protection_bypass":
     body = arguments["requestBody"]
     if "generate" in body:
@@ -81,26 +91,42 @@ else:
 '''
 
 FAKE_CURL = r'''
-import os, sys
+import email.utils, os, sys, time
+from urllib.parse import quote
 mode = os.environ.get("FAKE_CURL_MODE", "vercel302")
 args = sys.argv[1:]
 headers_path = args[args.index("-D") + 1] if "-D" in args else None
 body_path = args[args.index("-o") + 1] if "-o" in args else None
+BASE_URL = os.environ.get("BASE", "https://heymuse-staging.vercel.app").rstrip("/") + "/"
+def sso(path="/sso-api", scheme="https"):
+    return (f"{scheme}://vercel.com{path}?url={quote(BASE_URL, safe='')}"
+            f"&nonce={'a' * 64}")
+def hdrs(status, location=None, cookie=True, date_offset=0):
+    lines = [f"HTTP/2 {status}", "server: Vercel",
+             "x-vercel-id: iad1::fake1234-1797353914769-2fbed9b34d5d",
+             "date: " + email.utils.formatdate(time.time() + date_offset, usegmt=True)]
+    if location:
+        lines.append(f"location: {location}")
+    if cookie:
+        lines.append("set-cookie: _vercel_sso_nonce=" + "A" * 48 +
+                     "; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax")
+    return "\r\n".join(lines) + "\r\n\r\n"
 responses = {
-    "vercel302": ("302", "https://vercel.com/sso-api?nonce=redacted",
-                  "HTTP/2 302\r\nserver: Vercel\r\n"
-                  "location: https://vercel.com/sso-api?nonce=redacted\r\n"
-                  "set-cookie: _vercel_sso_nonce=fake; Path=/\r\n\r\n", ""),
-    "401_generic": ("401", "",
-                    "HTTP/2 401\r\nserver: Vercel\r\n\r\n",
-                    "Vercel Deployment Protection"),
+    "vercel302": ("302", sso(), hdrs(302, sso()), "", 0),
+    "401_generic": ("401", "", hdrs(401, cookie=False),
+                    "Vercel Deployment Protection", 0),
+    "302_ssoevil": ("302", sso("/ssoevil"), hdrs(302, sso("/ssoevil")), "", 0),
+    "302_http": ("302", sso(scheme="http"), hdrs(302, sso(scheme="http")), "", 0),
+    "302_stale": ("302", sso(), hdrs(302, sso(), date_offset=-3600), "", 0),
+    "curl_error": ("302", sso(), hdrs(302, sso()), "", 7),
 }
-code, redirect, headers, body = responses[mode]
+code, redirect, headers, body, curl_exit = responses[mode]
 if headers_path:
     open(headers_path, "w").write(headers)
 if body_path:
     open(body_path, "w").write(body)
 print(f"{code} {redirect}".strip())
+sys.exit(curl_exit)
 '''
 
 passed = 0
@@ -123,7 +149,7 @@ def gap_free(out):
 
 
 def run_scenario(mode="ok", standing=None, curl_mode="vercel302",
-                 extra_env=None):
+                 extra_env=None, args=()):
     td = tempfile.mkdtemp(prefix="c21-zero-test-")
     temp1 = "D" * 31 + "4"
     temp2 = "E" * 31 + "5"
@@ -154,7 +180,7 @@ def run_scenario(mode="ok", standing=None, curl_mode="vercel302",
     if extra_env:
         env.update(extra_env)
     proc = subprocess.run(
-        [sys.executable, SCRIPT], capture_output=True, text=True,
+        [sys.executable, SCRIPT, *args], capture_output=True, text=True,
         env=env, timeout=120,
     )
     final_state = json.load(open(state_path))
@@ -195,7 +221,22 @@ def main():
 
     standing_secret = "F" * 31 + "6"
     r = run_scenario(standing={standing_secret: "standing cycle17 fake"})
-    check("standing entry: revoked before temp, final verify 1 then 0, exit 0",
+    check("default list-only: standing listed, untouched, temp revoked, exit 7, no zero claim",
+          r["rc"] == 7
+          and r["bypasses"] == {standing_secret: "standing cycle17 fake"}
+          and "ZERO BYPASS ENTRIES CONFIRMED" not in r["out"]
+          and "STANDING BYPASS ENTRIES PRESENT" in r["out"]
+          and r["calls"].count("generate") == 1
+          and r["calls"].count("revoke") == 1
+          and not r["recovery_files"]
+          and standing_secret not in r["out"]
+          and r["temp1"] not in r["out"]
+          and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']} bypasses={len(r['bypasses'])}")
+
+    r = run_scenario(standing={standing_secret: "standing cycle17 fake"},
+                     args=("--revoke-standing",))
+    check("standing entry with --revoke-standing: revoked before temp, final verify 1 then 0, exit 0",
           r["rc"] == 0 and r["bypasses"] == {}
           and "ZERO BYPASS ENTRIES CONFIRMED" in r["out"]
           and r["calls"].count("generate") == 2
@@ -206,7 +247,8 @@ def main():
           f"rc={r['rc']} calls={r['calls']} bypasses={len(r['bypasses'])}")
 
     r = run_scenario(mode="standing_revoke_fail",
-                     standing={standing_secret: "standing cycle17 fake"})
+                     standing={standing_secret: "standing cycle17 fake"},
+                     args=("--revoke-standing",))
     check("standing revoke unconfirmed: exit 10, recovery 0600, temp still revoked, no final verify",
           r["rc"] == 10 and recovery_has(r, standing_secret)
           and r["bypasses"] == {standing_secret: "standing cycle17 fake"}
@@ -233,6 +275,62 @@ def main():
           r["rc"] == 6 and "generate" not in r["calls"]
           and r["bypasses"] == {} and gap_free(r["out"]),
           f"rc={r['rc']} calls={r['calls']}")
+
+    for curl_mode, label in (
+            ("302_ssoevil", "forged 302 /ssoevil"),
+            ("302_http", "forged 302 HTTP downgrade"),
+            ("302_stale", "forged 302 stale Date"),
+            ("curl_error", "curl transport error with perfect partial")):
+        r = run_scenario(curl_mode=curl_mode)
+        check(f"{label} negative control: exit 6, generate never called",
+              r["rc"] == 6 and "generate" not in r["calls"]
+              and r["bypasses"] == {} and gap_free(r["out"]),
+              f"rc={r['rc']} calls={r['calls']}")
+
+    for env, label in (
+            ({"FAKE_PROJECT_NAME": "missing"}, "project name missing"),
+            ({"FAKE_PROJECT_ID": "missing"}, "project id missing"),
+            ({"FAKE_PROJECT_NAME": "other-project"}, "project name mismatch")):
+        r = run_scenario(extra_env=env)
+        check(f"{label}: exit 6, generate never called",
+              r["rc"] == 6 and "generate" not in r["calls"]
+              and r["bypasses"] == {} and gap_free(r["out"]),
+              f"rc={r['rc']} calls={r['calls']}")
+
+    r = run_scenario(extra_env={"VERCEL_PROJECT": "other-project"})
+    check("non-staging project without override: exit 2, no tool calls",
+          r["rc"] == 2 and r["calls"] == [] and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']}")
+    r = run_scenario(extra_env={"BASE": "https://other-staging.vercel.app"})
+    check("non-staging base without override: exit 2, no tool calls",
+          r["rc"] == 2 and r["calls"] == [] and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']}")
+    r = run_scenario(
+        extra_env={"VERCEL_PROJECT": "other-project",
+                   "FAKE_PROJECT_NAME": "other-project",
+                   "BASE": "https://other-staging.vercel.app"},
+        args=("--allow-non-staging",))
+    check("non-staging with --allow-non-staging: zero confirmed, exit 0",
+          r["rc"] == 0 and r["bypasses"] == {}
+          and "ZERO BYPASS ENTRIES CONFIRMED" in r["out"]
+          and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']}")
+    r = run_scenario(
+        standing={standing_secret: "standing cycle17 fake"},
+        extra_env={"VERCEL_PROJECT": "other-project",
+                   "FAKE_PROJECT_NAME": "other-project",
+                   "BASE": "https://other-staging.vercel.app"},
+        args=("--allow-non-staging",))
+    check("non-staging override alone does not revoke standing: exit 7, untouched",
+          r["rc"] == 7
+          and r["bypasses"] == {standing_secret: "standing cycle17 fake"}
+          and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']}")
+
+    r = run_scenario(extra_env={"TOOL_TIMEOUT": "garbage"})
+    check("TOOL_TIMEOUT garbage: falls back, zero confirmed, exit 0",
+          r["rc"] == 0 and r["bypasses"] == {} and gap_free(r["out"]),
+          f"rc={r['rc']}")
 
     print(f"\n{passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

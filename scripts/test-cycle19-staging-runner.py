@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the cycle 21 staging runner fail-closed cleanup.
+"""Unit tests for the cycle 22 staging runner fail-closed cleanup.
 
 Drives the real runner (scripts/cycle19-staging-api-run.py,
 filename kept from cycle 19) as a subprocess against a fake
@@ -24,7 +24,19 @@ absolute vercel.com/sso URL markers accept, 302 to a
 non-SSO vercel.com path refuses, ssoProtection
 deploymentType not exactly all refuses, deployment target
 not production refuses, project/deployment name and id
-mismatches refuse), C20-6 nested error shape over an exact
+mismatches refuse), F21-01 forged markers (fake 302
+/ssoevil, /sso and /sso-api-evil prefixes, HTTP
+downgrade, fake/short/prefix cookies, body and header
+SSO URLs on 401/403, stale Date, missing/bad
+x-vercel-id, url-param mismatch, short nonce, extra
+query parameter, userinfo trick, Location/redirect
+mismatch; each refuses with generate never called),
+F21-03 curl transport errors (nonzero exit with a
+perfect-looking partial response, partial transfer),
+F21-02 missing identity (project name/id, deployment
+id/url/name, deployment project name/id/project),
+staging allowlist refusal and explicit override, safe
+TOOL_TIMEOUT parsing, C20-6 nested error shape over an exact
 map, and N19-4/F20-02 interrupts (SIGTERM/SIGINT/SIGHUP
 during lifecycle, SIGTERM during generate, single signal
 during cleanup revoke finishes with 128+signum, second
@@ -86,9 +98,11 @@ state.setdefault("calls", []).append(call)
 save(state)
 if name == "get_project":
     sso_env = os.environ.get("FAKE_SSO", "1")
-    project = {"id": os.environ.get("FAKE_PROJECT_ID", "prj_fake"),
-          "name": os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging"),
-          "passwordProtection": {"enabled": False, "deploymentType": None}}
+    project = {"passwordProtection": {"enabled": False, "deploymentType": None}}
+    if os.environ.get("FAKE_PROJECT_ID", "prj_fake") != "missing":
+        project["id"] = os.environ.get("FAKE_PROJECT_ID", "prj_fake")
+    if os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging") != "missing":
+        project["name"] = os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging")
     if sso_env != "missing":
         sso = {"enabled": sso_env == "1"}
         sso_type = os.environ.get("FAKE_SSO_TYPE", "all")
@@ -99,13 +113,22 @@ if name == "get_project":
         project["protectionBypass"] = {s: {"note": n} for s, n in state["bypasses"].items()}
     emit(project)
 elif name == "get_deployment":
-    deployment = {"id": "dpl_fake", "url": "heymuse-staging-fake.vercel.app",
-          "name": os.environ.get("FAKE_DEPLOY_NAME", "heymuse-staging"),
-          "project": {"id": os.environ.get("FAKE_DEPLOY_PROJECT_ID", "prj_fake"),
-                      "name": os.environ.get("FAKE_DEPLOY_PROJECT_NAME", "heymuse-staging")},
-          "readyState": os.environ.get("FAKE_DEPLOY_STATE", "READY"),
+    deployment = {"readyState": os.environ.get("FAKE_DEPLOY_STATE", "READY"),
           "meta": {"githubCommitSha": os.environ.get("FAKE_DEPLOY_COMMIT", "f" * 40),
                    "githubCommitRef": os.environ.get("FAKE_DEPLOY_BRANCH", "fix/round-15")}}
+    if os.environ.get("FAKE_DEPLOY_ID", "dpl_fake") != "missing":
+        deployment["id"] = os.environ.get("FAKE_DEPLOY_ID", "dpl_fake")
+    if os.environ.get("FAKE_DEPLOY_URL", "heymuse-staging-fake.vercel.app") != "missing":
+        deployment["url"] = os.environ.get("FAKE_DEPLOY_URL", "heymuse-staging-fake.vercel.app")
+    if os.environ.get("FAKE_DEPLOY_NAME", "heymuse-staging") != "missing":
+        deployment["name"] = os.environ.get("FAKE_DEPLOY_NAME", "heymuse-staging")
+    if os.environ.get("FAKE_DEPLOY_PROJECT", "present") != "missing":
+        dep_project = {}
+        if os.environ.get("FAKE_DEPLOY_PROJECT_ID", "prj_fake") != "missing":
+            dep_project["id"] = os.environ.get("FAKE_DEPLOY_PROJECT_ID", "prj_fake")
+        if os.environ.get("FAKE_DEPLOY_PROJECT_NAME", "heymuse-staging") != "missing":
+            dep_project["name"] = os.environ.get("FAKE_DEPLOY_PROJECT_NAME", "heymuse-staging")
+        deployment["project"] = dep_project
     target = os.environ.get("FAKE_DEPLOY_TARGET", "production")
     if target != "missing":
         deployment["target"] = target
@@ -210,49 +233,108 @@ sys.exit(int(os.environ.get("FAKE_LIFECYCLE_RC", "0")))
 '''
 
 FAKE_CURL = r'''
-import os, sys
+import email.utils, os, sys, time
 mode = os.environ.get("FAKE_CURL_MODE", "vercel302")
 args = sys.argv[1:]
 headers_path = args[args.index("-D") + 1] if "-D" in args else None
 body_path = args[args.index("-o") + 1] if "-o" in args else None
+BASE_URL = os.environ.get("BASE", "https://heymuse-staging.vercel.app").rstrip("/") + "/"
+from urllib.parse import quote
+NONCE = "a" * 64
+def sso_url(path="/sso-api", scheme="https", host="vercel.com",
+            url_param=None, nonce=NONCE, extra=""):
+    return (f"{scheme}://{host}{path}?url={quote(url_param or BASE_URL, safe='')}"
+            f"&nonce={nonce}{extra}")
+GOOD_COOKIE = ("_vercel_sso_nonce=" + "A" * 48 +
+               "; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax")
+def headers(status, location=None, cookie=GOOD_COOKIE, date_offset=0,
+            x_vercel_id="iad1::fake1234-1797353914769-2fbed9b34d5d",
+            server="Vercel", extra_lines=()):
+    lines = [f"HTTP/2 {status}"]
+    if location:
+        lines.append(f"location: {location}")
+    if cookie:
+        lines.append(f"set-cookie: {cookie}")
+    if server:
+        lines.append(f"server: {server}")
+    if x_vercel_id:
+        lines.append(f"x-vercel-id: {x_vercel_id}")
+    lines.append("date: " + email.utils.formatdate(
+        time.time() + date_offset, usegmt=True))
+    lines.extend(extra_lines)
+    return "\r\n".join(lines) + "\r\n\r\n"
+GOOD = sso_url()
+# mode -> (code, redirect, headers, body, curl_exit)
 responses = {
-    "vercel302": ("302", "https://vercel.com/sso-api?nonce=redacted",
-                  "HTTP/2 302\r\nserver: Vercel\r\n\r\n", ""),
+    "vercel302": ("302", GOOD, headers(302, GOOD), "", 0),
     "app302": ("302", "https://heymuse-staging.vercel.app/login",
-               "HTTP/2 302\r\nserver: Vercel\r\n\r\n", ""),
-    "401_nomarker": ("401", "",
-                     "HTTP/2 401\r\nserver: Vercel\r\n\r\n", "Unauthorized"),
-    "401_marker": ("401", "",
-                   "HTTP/2 401\r\nserver: Vercel\r\n\r\n",
-                   "Vercel Deployment Protection"),
-    "403_marker": ("403", "",
-                   "HTTP/2 403\r\nserver: Vercel\r\n\r\n",
-                   "Deployment Protection enabled"),
+               headers(302, "https://heymuse-staging.vercel.app/login"), "", 0),
+    "401_nomarker": ("401", "", headers(401), "Unauthorized", 0),
+    "401_marker": ("401", "", headers(401), "Vercel Deployment Protection", 0),
+    "403_marker": ("403", "", headers(403), "Deployment Protection enabled", 0),
     "401_generic_header": ("401", "",
-                   "HTTP/2 401\r\nserver: Vercel\r\nx-note: deployment protection\r\n\r\n",
-                   "Unauthorized"),
-    "401_sso_text": ("401", "",
-                   "HTTP/2 401\r\nserver: Vercel\r\n\r\n",
-                   "_vercel_sso deployment protection sso-api"),
-    "401_cookie": ("401", "",
-                   "HTTP/2 401\r\nserver: Vercel\r\nset-cookie: _vercel_sso_nonce=fake; Path=/\r\n\r\n",
-                   "Unauthorized"),
-    "403_sso_url_body": ("403", "",
-                   "HTTP/2 403\r\nserver: Vercel\r\n\r\n",
-                   '<a href="https://vercel.com/sso-api?nonce=fake">login</a>'),
-    "401_location_sso": ("401", "",
-                   "HTTP/2 401\r\nserver: Vercel\r\nlocation: https://vercel.com/sso-api?nonce=fake\r\n\r\n",
-                   "Unauthorized"),
+                   headers(401, extra_lines=["x-note: deployment protection"]),
+                   "Unauthorized", 0),
+    "401_sso_text": ("401", "", headers(401),
+                   "_vercel_sso deployment protection sso-api", 0),
+    "401_cookie": ("401", "", headers(401), "Unauthorized", 0),
+    "403_sso_url_body": ("403", "", headers(403),
+                   '<a href="https://vercel.com/sso-api?nonce=fake">login</a>', 0),
+    "401_location_sso": ("401", "", headers(401, GOOD), "Unauthorized", 0),
     "vercel302_nonsso": ("302", "https://vercel.com/login",
-                   "HTTP/2 302\r\nserver: Vercel\r\nlocation: https://vercel.com/login\r\n\r\n", ""),
-    "200": ("200", "", "HTTP/2 200\r\nserver: Vercel\r\n\r\n", "ok"),
+                   headers(302, "https://vercel.com/login"), "", 0),
+    "200": ("200", "", headers(200), "ok", 0),
+    # F21-01 forged markers: each must refuse.
+    "302_ssoevil": ("302", sso_url("/ssoevil"),
+                    headers(302, sso_url("/ssoevil")), "", 0),
+    "302_sso": ("302", sso_url("/sso"), headers(302, sso_url("/sso")), "", 0),
+    "302_sso_api_evil": ("302", sso_url("/sso-api-evil"),
+                    headers(302, sso_url("/sso-api-evil")), "", 0),
+    "302_http": ("302", sso_url(scheme="http"),
+                    headers(302, sso_url(scheme="http")), "", 0),
+    "302_fake_cookie_short": ("302", GOOD,
+                    headers(302, GOOD, cookie="_vercel_sso_nonce=fake; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax"), "", 0),
+    "302_fake_cookie_prefix": ("302", GOOD,
+                    headers(302, GOOD, cookie="_vercel_sso_evil=" + "A" * 48 + "; Max-Age=3600; Path=/; Secure; HttpOnly; SameSite=Lax"), "", 0),
+    "302_fake_cookie_noattrs": ("302", GOOD,
+                    headers(302, GOOD, cookie="_vercel_sso_nonce=" + "A" * 48), "", 0),
+    "302_no_cookie": ("302", GOOD, headers(302, GOOD, cookie=None), "", 0),
+    "302_stale_date": ("302", GOOD,
+                    headers(302, GOOD, date_offset=-3600), "", 0),
+    "302_future_date": ("302", GOOD,
+                    headers(302, GOOD, date_offset=3600), "", 0),
+    "302_no_x_vercel_id": ("302", GOOD,
+                    headers(302, GOOD, x_vercel_id=None), "", 0),
+    "302_bad_x_vercel_id": ("302", GOOD,
+                    headers(302, GOOD, x_vercel_id="forged"), "", 0),
+    "302_wrong_server": ("302", GOOD,
+                    headers(302, GOOD, server="nginx"), "", 0),
+    "302_url_mismatch": ("302", sso_url(url_param="https://other.vercel.app/"),
+                    headers(302, sso_url(url_param="https://other.vercel.app/")), "", 0),
+    "302_short_nonce": ("302", sso_url(nonce="abc123"),
+                    headers(302, sso_url(nonce="abc123")), "", 0),
+    "302_extra_param": ("302", sso_url(extra="&next=/evil"),
+                    headers(302, sso_url(extra="&next=/evil")), "", 0),
+    "302_userinfo": ("302", sso_url(host="vercel.com@evil.example"),
+                    headers(302, sso_url(host="vercel.com@evil.example")), "", 0),
+    "302_location_mismatch": ("302", GOOD,
+                    headers(302, sso_url(nonce="b" * 64)), "", 0),
+    "302_body_url_only": ("302", "https://heymuse-staging.vercel.app/login",
+                    headers(302, "https://heymuse-staging.vercel.app/login",
+                            cookie=None, x_vercel_id=None),
+                    f'<a href="{GOOD}">login</a>', 0),
+    # F21-03 curl transport errors with gated-looking output.
+    "curl_error_perfect": ("302", GOOD, headers(302, GOOD), "", 7),
+    "curl_partial": ("302", GOOD, headers(302, GOOD)[:40], "", 18),
+    "curl_timeout_partial": ("302", GOOD, headers(302, GOOD), "", 28),
 }
-code, redirect, headers, body = responses[mode]
+code, redirect, hdrs, body, curl_exit = responses[mode]
 if headers_path:
-    open(headers_path, "w").write(headers)
+    open(headers_path, "w").write(hdrs)
 if body_path:
     open(body_path, "w").write(body)
 print(f"{code} {redirect}".strip())
+sys.exit(curl_exit)
 '''
 
 passed = 0
@@ -591,27 +673,52 @@ def main():
           r["rc"] == 6 and no_generate(r),
           f"rc={r['rc']} calls={r['calls']}")
 
-    # F20-01: generic app-generated text must refuse, provider
-    # markers must accept. Refusals assert generate never called.
+    # F20-01/F21-01: generic text and every forged marker
+    # refuse; only the exact fresh SSO shape accepts (the
+    # success scenario above). Refusals assert generate
+    # was never called.
     for curl_mode, label in (
             ("401_marker", "401 generic 'Vercel Deployment Protection' body"),
             ("403_marker", "403 generic 'Deployment Protection' body"),
             ("401_generic_header", "401 generic deployment-protection header"),
             ("401_sso_text", "401 bare _vercel_sso/sso-api body text"),
-            ("vercel302_nonsso", "302 to non-SSO vercel.com path")):
+            ("401_cookie", "401 with exact _vercel_sso_nonce cookie"),
+            ("403_sso_url_body", "403 with SSO URL in body"),
+            ("401_location_sso", "401 with exact SSO Location header"),
+            ("vercel302_nonsso", "302 to non-SSO vercel.com path"),
+            ("302_ssoevil", "forged 302 to /ssoevil"),
+            ("302_sso", "forged 302 to /sso"),
+            ("302_sso_api_evil", "forged 302 to /sso-api-evil"),
+            ("302_http", "forged 302 HTTP downgrade"),
+            ("302_fake_cookie_short", "forged 302 short cookie value"),
+            ("302_fake_cookie_prefix", "forged 302 prefix cookie name"),
+            ("302_fake_cookie_noattrs", "forged 302 cookie without attrs"),
+            ("302_no_cookie", "forged 302 without cookie"),
+            ("302_stale_date", "forged 302 stale Date marker"),
+            ("302_future_date", "forged 302 future Date marker"),
+            ("302_no_x_vercel_id", "forged 302 missing x-vercel-id"),
+            ("302_bad_x_vercel_id", "forged 302 bad x-vercel-id"),
+            ("302_wrong_server", "forged 302 wrong Server header"),
+            ("302_url_mismatch", "forged 302 url param mismatch"),
+            ("302_short_nonce", "forged 302 short nonce"),
+            ("302_extra_param", "forged 302 extra query parameter"),
+            ("302_userinfo", "forged 302 userinfo host trick"),
+            ("302_location_mismatch", "forged 302 Location/redirect mismatch"),
+            ("302_body_url_only", "302 with SSO URL only in body")):
         r = run_scenario("ok", curl_mode=curl_mode)
         check(f"negative control {label}: exit 6, generate never called",
               r["rc"] == 6 and no_generate(r) and r["bypasses"] == {},
               f"rc={r['rc']} calls={r['calls']}")
 
+    # F21-03: curl transport errors fail closed even when
+    # the partial response looks exactly gated.
     for curl_mode, label in (
-            ("401_cookie", "401 with _vercel_sso_nonce Set-Cookie"),
-            ("403_sso_url_body", "403 with absolute vercel.com/sso-api URL in body"),
-            ("401_location_sso", "401 with vercel.com/sso-api Location header")):
+            ("curl_error_perfect", "curl exit 7 with perfect partial 302"),
+            ("curl_partial", "curl exit 18 partial transfer"),
+            ("curl_timeout_partial", "curl exit 28 timeout partial")):
         r = run_scenario("ok", curl_mode=curl_mode)
-        check(f"negative control {label}: accepted, exit 0",
-              r["rc"] == 0 and r["bypasses"] == {} and "generate" in r["calls"]
-              and r["secret"] not in r["out"],
+        check(f"negative control {label}: exit 6, generate never called",
+              r["rc"] == 6 and no_generate(r) and r["bypasses"] == {},
               f"rc={r['rc']} calls={r['calls']}")
 
     for sso_type in ("preview", "all_except_custom_domains", "missing"):
@@ -637,6 +744,52 @@ def main():
         check(f"{label}: exit 5, generate never called",
               r["rc"] == 5 and no_generate(r),
               f"rc={r['rc']} calls={r['calls']}")
+
+    # F21-02: missing identity refuses, not conditional.
+    for env, label in (
+            ({"FAKE_PROJECT_NAME": "missing"}, "project name missing"),
+            ({"FAKE_PROJECT_ID": "missing"}, "project id missing"),
+            ({"FAKE_DEPLOY_ID": "missing"}, "deployment id missing"),
+            ({"FAKE_DEPLOY_URL": "missing"}, "deployment url missing"),
+            ({"FAKE_DEPLOY_NAME": "missing"}, "deployment name missing"),
+            ({"FAKE_DEPLOY_PROJECT": "missing"}, "deployment project missing"),
+            ({"FAKE_DEPLOY_PROJECT_NAME": "missing"},
+             "deployment project name missing"),
+            ({"FAKE_DEPLOY_PROJECT_ID": "missing"},
+             "deployment project id missing")):
+        r = run_scenario("ok", extra_env=env)
+        check(f"{label}: exit 5, generate never called",
+              r["rc"] == 5 and no_generate(r) and r["bypasses"] == {},
+              f"rc={r['rc']} calls={r['calls']}")
+
+    # Staging allowlist: non-staging project/base refuse
+    # without the explicit override, proceed with it.
+    r = run_scenario("ok", extra_env={"VERCEL_PROJECT": "other-project"})
+    check("non-staging project without override: exit 2, generate never called",
+          r["rc"] == 2 and no_generate(r) and r["bypasses"] == {},
+          f"rc={r['rc']} calls={r['calls']}")
+    r = run_scenario("ok", extra_env={
+        "BASE": "https://other-staging.vercel.app"})
+    check("non-staging base without override: exit 2, generate never called",
+          r["rc"] == 2 and no_generate(r),
+          f"rc={r['rc']} calls={r['calls']}")
+    r = run_scenario("ok", extra_env={
+        "VERCEL_PROJECT": "other-project",
+        "FAKE_PROJECT_NAME": "other-project",
+        "FAKE_DEPLOY_NAME": "other-project",
+        "FAKE_DEPLOY_PROJECT_NAME": "other-project",
+        "BASE": "https://other-staging.vercel.app",
+        "ALLOW_NON_STAGING": "1"})
+    check("non-staging with ALLOW_NON_STAGING=1 override: exit 0",
+          r["rc"] == 0 and r["bypasses"] == {} and "generate" in r["calls"],
+          f"rc={r['rc']} calls={r['calls']}")
+
+    # Safe TOOL_TIMEOUT parsing: garbage falls back, no crash.
+    for bad_timeout in ("garbage", "-5", "nan", "inf", "0", "99999"):
+        r = run_scenario("ok", tool_timeout=bad_timeout)
+        check(f"TOOL_TIMEOUT={bad_timeout}: falls back, exit 0",
+              r["rc"] == 0 and r["bypasses"] == {},
+              f"rc={r['rc']}")
 
     # C20-6: error shape nested past the old depth bound, over an
     # otherwise exact map, fails closed with no retry.
