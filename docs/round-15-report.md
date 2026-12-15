@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers nineteen fix cycles, each followed
+not changed). This report covers twenty fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -173,6 +173,16 @@ section for the current state:
   deployed commit `71ffad9`. F5 (secret in argv) is
   documented as a connector-CLI limitation, not fixed.
   See the Cycle 19 section at the end.
+- Cycle 20 (code commit `a219a12` on top of `a2ae439`,
+  this report commit last): standing cycle 17 isEnvVar
+  bypass revoked and zero entries verified (Claude N19-1);
+  runner revoke confirmation now requires exact
+  protectionBypass map equality including empty (GPT
+  F19-01 / Claude N19-3), pre-generate guards (F19-02),
+  interrupt cleanup (N19-4), CI unconditional npm ci;
+  fresh 23/23 lifecycle on exact deployed commit
+  `a219a12`, bypass map back to exactly 0. See the
+  Cycle 20 section at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -4230,3 +4240,112 @@ from either.
   project deletion: only on explicit yes. The staging
   database now holds cycle 17 and cycle 19 test accounts;
   do not promote it to production.
+
+# Cycle 20 (15 Dec 2026)
+
+Sohail approved: revoke the standing bypass and fix the
+revoke confirmation. Code commit `a219a12` on top of cycle
+19 HEAD `a2ae439`; this report commit last. Nothing merged,
+no public deploy.
+
+## Standing bypass revoked (Claude N19-1)
+
+The 1 pre-existing entry was the cycle 17 isEnvVar bypass
+(note `cycle17 bypass env rotation 1797214085`). The cycle
+17 claim of 0 entries came from a blind list view and never
+held; corrected. A temporary bypass revealed the full map
+(2 entries), the standing entry was revoked (first two
+revoke responses unparseable/error-shaped, treated as
+unconfirmed with recovery preserved; third returned an
+empty map), then the temporary. Zero verified independently
+before and after the lifecycle run: fresh temporary shows
+map of exactly 1 (only itself), revoke returns map of
+exactly 0. ssoProtection enabled, deploymentType all,
+unauthenticated 302 to vercel.com throughout. Recovery file
+deleted after confirmed zero. Raw log in
+`docs/staging-api-proof-cycle20-2026-12-15.md`.
+
+## Runner hardening
+
+- GPT F19-01 / Claude N19-3: revoke confirms only on exit
+  0, no error shape (including 403 JSON, success=false,
+  statusCode>=400), a present well-formed protectionBypass
+  map whose key set exactly equals the expected remaining
+  set including empty, plus a clean re-list. Missing,
+  wrong-type, incomplete, or extra-entry maps are
+  unconfirmed: exit 10, recovery preserved. Generate
+  likewise requires a well-formed map; generate
+  unparseable/timeout/map-missing now exits 10 (was 3)
+  because the base set is then unknown, with revoke still
+  attempted and recovery preserved. Regression tests:
+  `{"success":true}` no-map with blind list and bypass
+  still active, 403 JSON, map missing but actually revoked,
+  wrong-type, incomplete, extra-entry, exact-map-plus-error.
+  Mutation check: treating a missing map as empty fails
+  exactly the two F19-01 scenarios (36/38).
+- F19-02 guards, all before generate: EXPECTED_COMMIT
+  required nonempty, exact commit and branch
+  (EXPECTED_BRANCH, default fix/round-15) match, READY
+  state, ssoProtection.enabled true, protection-specific
+  negative control (302 to exactly vercel.com, or 401/403
+  with an explicit deployment-protection marker; app-level
+  302 and bare 401 refuse). Refusal tests assert generate
+  was never called.
+- N19-4: SIGINT/SIGTERM/SIGHUP handlers plus
+  KeyboardInterrupt catch; children in their own process
+  groups; interrupt during lifecycle or generate attempts
+  fail-closed revoke or note-keyed recovery; secret deleted
+  only after confirmed cleanup or preserved recovery.
+  Tests cover SIGTERM/SIGINT during lifecycle and SIGTERM
+  during generate.
+- Lockfile was already tracked and in sync
+  (`npm ci --dry-run` clean, 30 packages); CI switched to
+  unconditional `npm ci`.
+- Runner tests 38/38 (was 14). Filenames kept from cycle
+  19 to avoid churn; cycle 20 noted in docstrings.
+
+## Verification
+
+Typecheck clean, suite 626/626, build exit 0, probe
+60/60 + 12/12, legacy 9/9, abort 11/11, standing DB
+restored byte-exact, ports verified free. Load rerun:
+sustained 95.85 req/s, p50 4.2ms, p95 128.1ms, 2972/2972
+rows exact, race exact 60x201/140x429; a first run showed
+one client-side status 0 in the race phase (cap and rows
+exact, no server error) that did not reproduce, recorded
+in the loadtest results, read as a transport flake.
+Secret scan of the code commit clean. RedMuse re-audit:
+0 Critical/High/Medium, 1 Low (accepted F5 argv), 5 Info;
+RedMuse unchanged. CI green at `a219a12`, run 49501808023
+(https://github.com/reblox01/HeyMuse/actions/runs/49501808023).
+Staging READY at `a219a12`, deployment
+`dpl_BVFGEDrrjVSHgqsuEj5ne5r5oHma`, protection on.
+
+## Staging proof: fresh 23/23, map back to exactly 0
+
+Lifecycle against deployment
+`dpl_BVFGEDrrjVSHgqsuEj5ne5r5oHma` at commit
+`a219a125ff15ffc68234fa184192e1bf77c1f408`, guards asserted
+before generate. Generate map exactly 1 entry (0
+pre-existing). 23 passed, 0 failed, runner exit 0, revoke
+confirmed by exact-map equality back to 0 entries, secret
+files deleted, no recovery file. Zero bypass entries
+re-verified after the run. Full record and raw transcripts:
+`docs/staging-api-proof-cycle20-2026-12-15.md`.
+
+## Left open
+
+- F5 secret-in-argv on the single revoke call, pending a
+  connector CLI arguments-file/stdin input or Vercel REST
+  via curl config on stdin.
+- Access model for outside invitees (Claude N19-2): SSO on
+  all deployments blocks them; decide before beta. Do not
+  hand a bypass secret to testers.
+- Concurrent cold starts, idle wake, existing-database
+  schema upgrade unproven.
+- Server-side approval enforcement, unblock, branch
+  protection, email verification: decisions pending.
+- Merge and public deploy only on explicit go; clean
+  production DB with fresh secrets before beta (staging DB
+  holds cycle 17/19/20 test accounts, do not promote).
+  Neon deletion only on explicit yes.
