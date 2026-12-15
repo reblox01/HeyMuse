@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers twenty-one fix cycles, each followed
+not changed). This report covers twenty-two fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -196,6 +196,16 @@ section for the current state:
   commit `91472be`, bypass map back to exactly 0, zero
   re-verified after the run. See the Cycle 21 section at
   the end.
+- Cycle 22 (code commit `cc35d8c` on top of `5357254`,
+  this report commit last): exact SSO marker shape,
+  identity presence, and curl fail-closed guards (GPT
+  F21-01 / F21-02 / F21-03), verify-zero list-only
+  default for standing entries with explicit
+  `--revoke-standing`, staging bypass runbook; fresh
+  23/23 lifecycle on exact deployed code commit
+  `cc35d8c`, bypass map back to exactly 0, zero
+  re-verified after the run. See the Cycle 22 section
+  at the end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -4509,4 +4519,100 @@ transcripts: `docs/staging-api-proof-cycle21-2026-12-15.md`.
 - Merge and public deploy only on explicit go; clean
   production DB with fresh secrets before beta (staging
   DB holds cycle 17/19/20/21 test accounts, do not
+  promote). Neon deletion only on explicit yes.
+
+# Cycle 22 (15 Dec 2026)
+
+Sohail approved cycle 22: harden the protection marker
+against forged responses (GPT cycle 21 re-review beta
+no-go). Code commit `cc35d8c` on top of cycle 21 docs
+HEAD `5357254`; this report commit last. Nothing merged,
+no public deploy.
+
+## Exact SSO marker, identity, curl fail-closed (F21-01/02/03)
+
+- The negative control is now the exact provider SSO
+  shape only: a 302 whose single Location header and
+  curl redirect_url agree exactly on
+  https://vercel.com/sso-api (exact scheme, host and
+  path; /sso, /ssoevil and /sso-api-evil refuse, HTTP
+  downgrade refuses) with exactly the url and nonce
+  query parameters, url equal to the requested base URL
+  and nonce 64 lowercase hex, plus corroborating
+  provider headers: a well-formed x-vercel-id,
+  Server: Vercel, a fresh Date (within 300s, stale
+  markers refuse), and an exact _vercel_sso_nonce
+  Set-Cookie (48-char alphanumeric value, Secure,
+  HttpOnly, Path=/, SameSite=Lax, Max-Age). Body and
+  header URLs, generic deployment-protection text, fake
+  or prefix cookies, and every 401/403 refuse: the
+  cookie is corroboration, never an alternative branch.
+- Project and deployment identity must be present and
+  match exactly (get_project name and id, deployment
+  id, name and url, deployment project name and id;
+  missing identity refuses, F21-02). Project/base must
+  be the staging allowlist unless explicitly overridden.
+- A curl transport error (nonzero exit, timeout,
+  partial or malformed output) refuses even when the
+  partial response looks gated (F21-03).
+- `scripts/verify-zero-bypass.py` default mode is now
+  list-only for standing entries: it reveals the map,
+  lists standing entries by note and count, revokes
+  only its own temporary, and exits 7 without claiming
+  zero when standing entries exist. Standing entries
+  are revoked only with explicit `--revoke-standing`.
+  `docs/staging-bypass-runbook.md` records the
+  procedure, exit codes, and recovery path.
+
+## Verification
+
+CI green at `cc35d8c`, run 49598985821
+(https://github.com/reblox01/HeyMuse/actions/runs/49598985821).
+Staging READY at `cc35d8c`, deployment
+`dpl_DKdKSyn2Zv949CayvbjY6GcrSkxt`, protection on
+(ssoProtection enabled, deploymentType all;
+unauthenticated exact 302 to vercel.com/sso-api).
+Load rerun recorded in the operator results file:
+sustained 96.5 req/s, p50 3.8ms, p95 102.4ms,
+2992/2992 rows exact; ramp DB rows exact at every level
+(100/500/1000/2000/4000, lost 0); race cap exact
+60x201 with DB rows 60 and 140x429; idempotency and
+IP-layer checks exact.
+
+## Staging proof: fresh 23/23 on exact code commit, map back to 0
+
+First attempt 2026-12-15T17:13Z failed at register
+(403, wrong invite code; 4 passed, 19 failed) and its
+bypass was revoked back to exactly 0. Rerun
+2026-12-15T17:22:14Z to 2026-12-15T17:22:52Z against
+deployment `dpl_DKdKSyn2Zv949CayvbjY6GcrSkxt` at code
+commit `cc35d8c6ccdda50ab05496268c43b57581292810`, all
+guards asserted before generate. Generate map exactly
+1 entry (0 pre-existing). 23 passed, 0 failed, runner
+exit 0, revoke confirmed by exact-map equality back to
+0 entries, secret files deleted, no recovery file.
+Zero bypass entries re-verified after the run by the
+committed procedure in list-only default mode
+(revoke_standing=False, sequence 001 to 031, ZERO
+BYPASS ENTRIES CONFIRMED). Full record and raw
+transcripts: `docs/staging-api-proof-cycle22-2026-12-15.md`.
+The docs commit carrying this section is a docs-only
+delta on top of `cc35d8c`, not a lifecycle-proven
+commit.
+
+## Left open
+
+- F5 secret-in-argv on each revoke call (runner and
+  verify-zero), pending a connector CLI arguments-file
+  or stdin input.
+- Access model for outside invitees (Claude N19-2): SSO
+  on all deployments blocks them; decide before beta. Do
+  not hand a bypass secret to testers.
+- Concurrent cold starts, idle wake, existing-database
+  schema upgrade unproven.
+- Server-side approval enforcement, unblock, branch
+  protection, email verification: decisions pending.
+- Merge and public deploy only on explicit go; clean
+  production DB with fresh secrets before beta (staging
+  DB holds cycle 17/19/20/21/22 test accounts, do not
   promote). Neon deletion only on explicit yes.
