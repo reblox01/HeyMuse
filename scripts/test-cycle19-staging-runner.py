@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the cycle 20 staging runner fail-closed cleanup.
+"""Unit tests for the cycle 21 staging runner fail-closed cleanup.
 
 Drives the real runner (scripts/cycle19-staging-api-run.py,
 filename kept from cycle 19) as a subprocess against a fake
@@ -16,12 +16,23 @@ confirmed), multiple new candidates, pre-existing bypass
 preserved, lifecycle failure with and without confirmed
 cleanup, F19-02 pre-generate guards (missing/empty/mismatched
 EXPECTED_COMMIT, branch mismatch, deployment not READY, SSO
-disabled, app-level 302, bare 401, marker 401 accepted; each
-refusal asserts generate was never called), and N19-4
-interrupts (fake lifecycle and fake generate SIGTERM/SIGINT
-the runner; bypass revoked or recovery preserved, exit
-nonzero). Every scenario asserts the secret never appears in
-runner stdout.
+disabled, app-level 302, bare 401; each refusal asserts
+generate was never called), F20-01 guards (generic
+deployment-protection text in body or headers refuses,
+bare _vercel_sso body text refuses, _vercel_sso cookie and
+absolute vercel.com/sso URL markers accept, 302 to a
+non-SSO vercel.com path refuses, ssoProtection
+deploymentType not exactly all refuses, deployment target
+not production refuses, project/deployment name and id
+mismatches refuse), C20-6 nested error shape over an exact
+map, and N19-4/F20-02 interrupts (SIGTERM/SIGINT/SIGHUP
+during lifecycle, SIGTERM during generate, single signal
+during cleanup revoke finishes with 128+signum, second
+signal during cleanup forces recovery with no further
+revoke, second signal during interrupt cleanup preserves
+recovery, KeyboardInterrupt and recovery-write
+interruption unit paths). Every scenario asserts the
+secret never appears in runner stdout.
 
 Mutation check (manual, recorded in the cycle 19 report):
 making the runner ignore the revoke result (returning the
@@ -51,7 +62,8 @@ state_path = os.environ["FAKE_STATE"]
 mode = os.environ.get("FAKE_MODE", "ok")
 BLIND_MODES = ("list_blind", "ok_pre_blind", "revoke_success_no_map_active",
                "revoke_map_missing_revoked", "revoke_map_wrong_type",
-               "revoke_403")
+               "revoke_403", "revoke_nested_error_exact_map",
+               "revoke_sigterm_parent", "revoke_double_sigterm_parent")
 def load():
     return json.load(open(state_path))
 def save(s):
@@ -74,20 +86,30 @@ state.setdefault("calls", []).append(call)
 save(state)
 if name == "get_project":
     sso_env = os.environ.get("FAKE_SSO", "1")
-    project = {"id": "prj_fake", "name": "heymuse-staging",
+    project = {"id": os.environ.get("FAKE_PROJECT_ID", "prj_fake"),
+          "name": os.environ.get("FAKE_PROJECT_NAME", "heymuse-staging"),
           "passwordProtection": {"enabled": False, "deploymentType": None}}
     if sso_env != "missing":
-        project["ssoProtection"] = {"enabled": sso_env == "1",
-                                    "deploymentType": "all"}
+        sso = {"enabled": sso_env == "1"}
+        sso_type = os.environ.get("FAKE_SSO_TYPE", "all")
+        if sso_type != "missing":
+            sso["deploymentType"] = sso_type
+        project["ssoProtection"] = sso
     if mode not in BLIND_MODES:
         project["protectionBypass"] = {s: {"note": n} for s, n in state["bypasses"].items()}
     emit(project)
 elif name == "get_deployment":
-    emit({"deployment": {"id": "dpl_fake", "url": "heymuse-staging-fake.vercel.app",
+    deployment = {"id": "dpl_fake", "url": "heymuse-staging-fake.vercel.app",
+          "name": os.environ.get("FAKE_DEPLOY_NAME", "heymuse-staging"),
+          "project": {"id": os.environ.get("FAKE_DEPLOY_PROJECT_ID", "prj_fake"),
+                      "name": os.environ.get("FAKE_DEPLOY_PROJECT_NAME", "heymuse-staging")},
           "readyState": os.environ.get("FAKE_DEPLOY_STATE", "READY"),
-          "target": "production",
           "meta": {"githubCommitSha": os.environ.get("FAKE_DEPLOY_COMMIT", "f" * 40),
-                   "githubCommitRef": os.environ.get("FAKE_DEPLOY_BRANCH", "fix/round-15")}}})
+                   "githubCommitRef": os.environ.get("FAKE_DEPLOY_BRANCH", "fix/round-15")}}
+    target = os.environ.get("FAKE_DEPLOY_TARGET", "production")
+    if target != "missing":
+        deployment["target"] = target
+    emit({"deployment": deployment})
 elif name == "update_project_protection_bypass":
     body = arguments["requestBody"]
     if "generate" in body:
@@ -117,6 +139,19 @@ elif name == "update_project_protection_bypass":
             emit(bypass_map(state))
     elif "revoke" in body:
         secret = body["revoke"]["secret"]
+        if mode in ("revoke_sigterm_parent", "revoke_double_sigterm_parent"):
+            os.kill(os.getppid(), signal.SIGTERM)
+            time.sleep(0.3)
+            if mode == "revoke_double_sigterm_parent":
+                os.kill(os.getppid(), signal.SIGTERM)
+                time.sleep(30)
+        if mode == "revoke_nested_error_exact_map":
+            state["bypasses"].pop(secret, None)
+            save(state)
+            result = bypass_map(state)
+            result["wrapper"] = {"inner": {"error": {"code": "forbidden"}}}
+            emit(result)
+            sys.exit(0)
         if mode == "revoke_nonzero":
             print("revoke failed", file=sys.stderr)
             sys.exit(1)
@@ -163,10 +198,12 @@ secret = open(os.environ["BYPASS_SECRET_FILE"]).read().strip()
 assert invite, "invite missing on stdin"
 assert len(secret) == 32, "bypass secret file wrong shape"
 mode = os.environ.get("FAKE_LIFECYCLE_MODE", "ok")
-if mode in ("sigterm_parent", "sigint_parent"):
+if mode in ("sigterm_parent", "sigint_parent", "sighup_parent"):
     print("fake lifecycle signalling parent", flush=True)
     os.kill(os.getppid(),
-            signal.SIGTERM if mode == "sigterm_parent" else signal.SIGINT)
+            {"sigterm_parent": signal.SIGTERM,
+             "sigint_parent": signal.SIGINT,
+             "sighup_parent": signal.SIGHUP}[mode])
     time.sleep(30)
 print("fake lifecycle ran")
 sys.exit(int(os.environ.get("FAKE_LIFECYCLE_RC", "0")))
@@ -191,6 +228,23 @@ responses = {
     "403_marker": ("403", "",
                    "HTTP/2 403\r\nserver: Vercel\r\n\r\n",
                    "Deployment Protection enabled"),
+    "401_generic_header": ("401", "",
+                   "HTTP/2 401\r\nserver: Vercel\r\nx-note: deployment protection\r\n\r\n",
+                   "Unauthorized"),
+    "401_sso_text": ("401", "",
+                   "HTTP/2 401\r\nserver: Vercel\r\n\r\n",
+                   "_vercel_sso deployment protection sso-api"),
+    "401_cookie": ("401", "",
+                   "HTTP/2 401\r\nserver: Vercel\r\nset-cookie: _vercel_sso_nonce=fake; Path=/\r\n\r\n",
+                   "Unauthorized"),
+    "403_sso_url_body": ("403", "",
+                   "HTTP/2 403\r\nserver: Vercel\r\n\r\n",
+                   '<a href="https://vercel.com/sso-api?nonce=fake">login</a>'),
+    "401_location_sso": ("401", "",
+                   "HTTP/2 401\r\nserver: Vercel\r\nlocation: https://vercel.com/sso-api?nonce=fake\r\n\r\n",
+                   "Unauthorized"),
+    "vercel302_nonsso": ("302", "https://vercel.com/login",
+                   "HTTP/2 302\r\nserver: Vercel\r\nlocation: https://vercel.com/login\r\n\r\n", ""),
     "200": ("200", "", "HTTP/2 200\r\nserver: Vercel\r\n\r\n", "ok"),
 }
 code, redirect, headers, body = responses[mode]
@@ -293,6 +347,57 @@ def recovery_ok(result):
 
 def no_generate(result):
     return "generate" not in result["calls"]
+
+
+def _unit_snippet(code):
+    env = dict(os.environ)
+    env.update({"VERCEL_TEAM_SLUG": "fake-team",
+                "EXPECTED_COMMIT": FAKE_COMMIT})
+    proc = subprocess.run([sys.executable, "-c", code],
+                          capture_output=True, text=True, env=env,
+                          timeout=60)
+    return proc.returncode == 0
+
+
+def unit_keyboard_interrupt():
+    # SIGINT normally goes through the signal handler, so the
+    # KeyboardInterrupt catch in main is exercised directly:
+    # run() raises it with no cleanup obligation, main must
+    # return 128 + SIGINT.
+    return _unit_snippet(r"""
+import importlib.util, io, sys
+spec = importlib.util.spec_from_file_location(
+    "runner", r"%s")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.run = lambda tmpdir, invite: (_ for _ in ()).throw(KeyboardInterrupt())
+sys.stdin = io.StringIO("fake-invite\n")
+rc = mod.main()
+assert rc == 130, rc
+""" % RUNNER)
+
+
+def unit_recovery_write_interrupted():
+    # Second signal lands while recovery itself is being
+    # written: handle_interrupt must exit 10 and set the
+    # keep-temp-dir flag instead of deleting the secret file.
+    return _unit_snippet(r"""
+import importlib.util, signal
+spec = importlib.util.spec_from_file_location(
+    "runner", r"%s")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+mod.RUN_STATE["tmpdir"] = "/tmp"
+mod.RUN_STATE["ours"] = {"A" * 32: "note"}
+mod.RUN_STATE["generate_started"] = True
+mod.SIGNAL_COUNT = 2
+def boom(*args, **kwargs):
+    raise mod.RunnerInterrupted(signal.SIGTERM)
+mod.write_recovery = boom
+rc = mod.handle_interrupt(signal.SIGTERM)
+assert rc == 10, rc
+assert mod.RECOVERY_WRITE_FAILED is True
+""" % RUNNER)
 
 
 def main():
@@ -486,9 +591,60 @@ def main():
           r["rc"] == 6 and no_generate(r),
           f"rc={r['rc']} calls={r['calls']}")
 
-    r = run_scenario("ok", curl_mode="401_marker")
-    check("negative control 401 with protection marker: accepted, exit 0",
-          r["rc"] == 0 and r["bypasses"] == {} and "generate" in r["calls"],
+    # F20-01: generic app-generated text must refuse, provider
+    # markers must accept. Refusals assert generate never called.
+    for curl_mode, label in (
+            ("401_marker", "401 generic 'Vercel Deployment Protection' body"),
+            ("403_marker", "403 generic 'Deployment Protection' body"),
+            ("401_generic_header", "401 generic deployment-protection header"),
+            ("401_sso_text", "401 bare _vercel_sso/sso-api body text"),
+            ("vercel302_nonsso", "302 to non-SSO vercel.com path")):
+        r = run_scenario("ok", curl_mode=curl_mode)
+        check(f"negative control {label}: exit 6, generate never called",
+              r["rc"] == 6 and no_generate(r) and r["bypasses"] == {},
+              f"rc={r['rc']} calls={r['calls']}")
+
+    for curl_mode, label in (
+            ("401_cookie", "401 with _vercel_sso_nonce Set-Cookie"),
+            ("403_sso_url_body", "403 with absolute vercel.com/sso-api URL in body"),
+            ("401_location_sso", "401 with vercel.com/sso-api Location header")):
+        r = run_scenario("ok", curl_mode=curl_mode)
+        check(f"negative control {label}: accepted, exit 0",
+              r["rc"] == 0 and r["bypasses"] == {} and "generate" in r["calls"]
+              and r["secret"] not in r["out"],
+              f"rc={r['rc']} calls={r['calls']}")
+
+    for sso_type in ("preview", "all_except_custom_domains", "missing"):
+        r = run_scenario("ok", extra_env={"FAKE_SSO_TYPE": sso_type})
+        check(f"ssoProtection deploymentType {sso_type}: exit 6, generate never called",
+              r["rc"] == 6 and no_generate(r),
+              f"rc={r['rc']} calls={r['calls']}")
+
+    for target in ("preview", "missing"):
+        r = run_scenario("ok", extra_env={"FAKE_DEPLOY_TARGET": target})
+        check(f"deployment target {target}: exit 5, generate never called",
+              r["rc"] == 5 and no_generate(r),
+              f"rc={r['rc']} calls={r['calls']}")
+
+    for env, label in (
+            ({"FAKE_PROJECT_NAME": "other-project"}, "project name mismatch"),
+            ({"FAKE_DEPLOY_NAME": "other-project"}, "deployment name mismatch"),
+            ({"FAKE_DEPLOY_PROJECT_NAME": "other-project"},
+             "deployment project name mismatch"),
+            ({"FAKE_DEPLOY_PROJECT_ID": "prj_other"},
+             "deployment project id mismatch")):
+        r = run_scenario("ok", extra_env=env)
+        check(f"{label}: exit 5, generate never called",
+              r["rc"] == 5 and no_generate(r),
+              f"rc={r['rc']} calls={r['calls']}")
+
+    # C20-6: error shape nested past the old depth bound, over an
+    # otherwise exact map, fails closed with no retry.
+    r = run_scenario("revoke_nested_error_exact_map")
+    check("revoke nested error shape over exact map: exit 10 + recovery, one revoke attempt",
+          r["rc"] == 10 and r["bypasses"] == {} and recovery_ok(r)
+          and r["calls"].count("revoke") == 1
+          and r["secret"] not in r["out"],
           f"rc={r['rc']} calls={r['calls']}")
 
     # N19-4 interrupts.
@@ -517,6 +673,36 @@ def main():
           r["rc"] == 10 and r["bypasses"] == {} and recovery_ok(r)
           and r["secret"] not in r["out"] and r["elapsed"] < 25,
           f"rc={r['rc']} bypasses={len(r['bypasses'])} elapsed={r['elapsed']:.1f}")
+
+    r = run_scenario("ok", lifecycle_mode="sighup_parent")
+    check("SIGHUP during lifecycle: bypass revoked, exit 129, no recovery",
+          r["rc"] == 129 and r["bypasses"] == {} and not r["recovery_files"]
+          and r["secret"] not in r["out"] and r["elapsed"] < 25,
+          f"rc={r['rc']} bypasses={len(r['bypasses'])} elapsed={r['elapsed']:.1f}")
+
+    r = run_scenario("revoke_sigterm_parent")
+    check("single SIGTERM during cleanup revoke: revoke finishes, exit 143, no recovery",
+          r["rc"] == 143 and r["bypasses"] == {} and not r["recovery_files"]
+          and r["secret"] not in r["out"] and r["elapsed"] < 25,
+          f"rc={r['rc']} bypasses={len(r['bypasses'])} elapsed={r['elapsed']:.1f}")
+
+    r = run_scenario("revoke_double_sigterm_parent")
+    check("second SIGTERM during cleanup revoke: exit 10, recovery, no further revoke",
+          r["rc"] == 10 and recovery_ok(r) and r["secret"] in r["bypasses"]
+          and r["calls"].count("revoke") == 1
+          and r["secret"] not in r["out"] and r["elapsed"] < 25,
+          f"rc={r['rc']} calls={r['calls']} elapsed={r['elapsed']:.1f}")
+
+    r = run_scenario("revoke_sigterm_parent", lifecycle_mode="sigterm_parent")
+    check("second SIGTERM during interrupt cleanup: exit 10, recovery preserved",
+          r["rc"] == 10 and recovery_ok(r) and r["secret"] in r["bypasses"]
+          and r["secret"] not in r["out"] and r["elapsed"] < 25,
+          f"rc={r['rc']} bypasses={len(r['bypasses'])} elapsed={r['elapsed']:.1f}")
+
+    check("KeyboardInterrupt path: main exits 130 with no cleanup obligation",
+          unit_keyboard_interrupt())
+    check("recovery-write interruption: exit 10, temp kept flag set",
+          unit_recovery_write_interrupted())
 
     print(f"\n{passed} passed, {failed} failed")
     return 0 if failed == 0 else 1

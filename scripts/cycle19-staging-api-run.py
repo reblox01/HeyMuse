@@ -1,25 +1,28 @@
 #!/usr/bin/env python3
-"""Cycle 20 staging lifecycle runner with fail-closed bypass cleanup.
+"""Cycle 21 staging lifecycle runner with fail-closed bypass cleanup.
 
 Filenames keep their cycle 19 names (renaming would churn the
 package.json test wiring and the cycle 19 proof references for
-no safety gain); the logic is cycle 20.
+no safety gain); the logic is cycle 21.
 
 Creates a fresh Vercel automation bypass for the private staging
 project, runs the 23-check lifecycle script against it, then
 revokes the bypass and verifies the revocation before exiting.
 
 Fail-closed rules (GPT F-18-01 / Claude F6, tightened cycle 20
-for GPT F19-01 / Claude N19-3, F19-02, N19-4):
+for GPT F19-01 / Claude N19-3, F19-02, N19-4, and cycle 21
+for GPT F20-01 / F20-02 and Claude C20-6):
 - Ours is identified by this run's unique note in the
   generate response bypass map; every other entry in that map
   is pre-existing and is never used or revoked. (Verified on
   the real project: get_project returns a trimmed view with
   no protectionBypass field, while generate/revoke responses
   carry the full map.) After the cycle 20 standing-bypass
-  revocation, pre-existing entries are expected to be zero;
-  the runner still never touches any pre-existing entry it
-  finds during a run, and a nonzero count is not by itself a
+  revocation, pre-existing entries are expected to be zero
+  (scripts/verify-zero-bypass.py is the committed standing-
+  revoke and zero-verify procedure, Claude C20-1); the runner
+  still never touches any pre-existing entry it finds during
+  a run, and a nonzero count is not by itself a
   failure. Note on the cycle 17 record: an isEnvVar bypass
   entry from cycle 17 was still present in the cycle 19
   generate map, so any earlier claim that cycle 17 left zero
@@ -53,17 +56,31 @@ for GPT F19-01 / Claude N19-3, F19-02, N19-4):
   path printed instead. The temp dir (and the secret file in
   it) is deleted only after confirmed cleanup or after
   recovery info was preserved outside it.
-- Pre-generate guards (F19-02), all refusing before any
-  bypass is generated: EXPECTED_COMMIT is required and
-  nonempty and must match the deployment commit exactly;
-  the deployment branch must match EXPECTED_BRANCH (default
-  fix/round-15) exactly; the deployment state must be READY;
-  ssoProtection.enabled must be true; and the unauthenticated
-  negative control must be protection-specific, meaning a
-  302 redirect to a vercel.com host, or a 401/403 carrying
-  an explicit Vercel deployment-protection marker in its
-  headers or body. An app-level 302 elsewhere, or a bare
-  401/403, refuses.
+- Pre-generate guards (F19-02, tightened F20-01), all
+  refusing before any bypass is generated: EXPECTED_COMMIT
+  is required and nonempty and must match the deployment
+  commit exactly; the deployment branch must match
+  EXPECTED_BRANCH (default fix/round-15) exactly; the
+  deployment state must be READY and its target must be
+  exactly production; ssoProtection.enabled must be true
+  AND ssoProtection.deploymentType must be exactly "all"
+  (enabled with a narrower scope refuses); project identity
+  must match wherever the responses carry it (get_project
+  name, deployment name, deployment project id/name); and
+  the unauthenticated negative control must be provider-
+  specific, meaning a 302 redirect to vercel.com/sso-api
+  (or another vercel.com/sso path), or a 401/403 carrying a
+  genuinely provider-specific marker: a _vercel_sso cookie
+  in a Set-Cookie header (the real staging response sets
+  _vercel_sso_nonce and redirects to vercel.com/sso-api;
+  no x-vercel-protection header was present, so that
+  unverified name is not accepted), or an absolute
+  vercel.com/sso-api or vercel.com/sso URL in the headers
+  or body. Generic app-generated text such as "deployment
+  protection" or "Vercel Deployment Protection", a bare
+  _vercel_sso mention in body text, an app-level 302, a
+  302 to a non-SSO vercel.com path, or a bare 401/403 all
+  refuse.
 - Interrupts (N19-4): SIGINT, SIGTERM, SIGHUP, and
   KeyboardInterrupt during the lifecycle, during generate,
   or after generate all attempt fail-closed revoke (or write
@@ -71,9 +88,11 @@ for GPT F19-01 / Claude N19-3, F19-02, N19-4):
   identified) before exiting nonzero; the secret file is
   never deleted without a revoke attempt or preserved
   recovery. A first signal during cleanup itself lets the
-  revoke finish; a second signal forces the recovery path.
-  Exit is 10 when cleanup is unconfirmed, otherwise
-  128 + signum.
+  revoke finish and still exits 128 + signum; a second
+  signal forces the recovery path: no further revoke calls
+  are attempted, recovery info for every still-unconfirmed
+  bypass is preserved, and the exit is 10. Exit is 10 when
+  cleanup is unconfirmed, otherwise 128 + signum.
 
 Exit codes: 0 lifecycle passed and cleanup confirmed;
 lifecycle exit code when it failed but cleanup is confirmed;
@@ -129,7 +148,7 @@ BASE = os.environ.get("BASE", "https://heymuse-staging.vercel.app")
 EXPECTED_COMMIT = (os.environ.get("EXPECTED_COMMIT") or "").strip()
 EXPECTED_BRANCH = os.environ.get("EXPECTED_BRANCH", "fix/round-15").strip()
 TOOL_TIMEOUT = float(os.environ.get("TOOL_TIMEOUT", "180"))
-NOTE = f"cycle20 staging api checks {int(time.time())}"
+NOTE = f"cycle21 staging api checks {int(time.time())}"
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIFECYCLE = os.environ.get(
     "LIFECYCLE_SCRIPT", os.path.join(HERE, "cycle19-staging-api-lifecycle.py")
@@ -137,6 +156,7 @@ LIFECYCLE = os.environ.get(
 EXIT_CLEANUP_UNCONFIRMED = 10
 RECOVERY_WRITE_FAILED = False
 INTERRUPTED_SIGNUM = None
+SIGNAL_COUNT = 0
 ACTIVE_CHILD = None
 CLEANUP_DEPTH = 0
 # Cleanup obligation for the interrupt / unexpected-error paths.
@@ -151,12 +171,48 @@ RUN_STATE = {
     "recovery_written": False,
     "lifecycle_rc": None,
 }
-PROTECTION_MARKERS = (
-    "deployment protection",
-    "_vercel_sso",
-    "sso-api",
-    "vercel.com/sso",
+# F20-01: only provider-specific markers count. Generic text
+# such as "deployment protection" is app-forgeable and is
+# deliberately absent. The real staging negative control
+# (checked 15 Dec 2026) is a 302 with Location
+# https://vercel.com/sso-api?... and Set-Cookie
+# _vercel_sso_nonce; no x-vercel-protection header was
+# present, so that name is not accepted as a marker.
+_SSO_URL_RE = re.compile(
+    r"https?://vercel\.com/sso(?:-api)?(?:[/?#\"'\s<>]|$)", re.IGNORECASE
 )
+
+
+def provider_protection_marker(headers_text, body_text):
+    """True only for a genuinely provider-specific Vercel
+    SSO marker: a _vercel_sso cookie set via a Set-Cookie
+    header, or an absolute vercel.com/sso-api or
+    vercel.com/sso URL in the headers or body. Generic
+    deployment-protection wording and bare _vercel_sso
+    mentions in body text do not count."""
+    for line in (headers_text or "").splitlines():
+        if ":" not in line:
+            continue
+        name, value = line.split(":", 1)
+        if name.strip().lower() == "set-cookie":
+            cookie_name = value.strip().split(";", 1)[0].split("=", 1)[0]
+            if cookie_name.strip().lower().startswith("_vercel_sso"):
+                return True
+    return bool(_SSO_URL_RE.search((headers_text or "") + "\n" + (body_text or "")))
+
+
+def protection_gated(code, redirect_url, headers_text, body_text):
+    """Protection-specific negative control: 302 to a
+    vercel.com SSO path, or 401/403 with a provider marker."""
+    parsed = urlparse(redirect_url or "")
+    if code == "302":
+        return (
+            parsed.hostname == "vercel.com"
+            and parsed.path.startswith("/sso")
+        )
+    if code in ("401", "403"):
+        return provider_protection_marker(headers_text, body_text)
+    return False
 
 
 class RunnerInterrupted(Exception):
@@ -199,7 +255,8 @@ def _kill_child_group(proc, sig):
 
 
 def _signal_handler(signum, frame):
-    global INTERRUPTED_SIGNUM
+    global INTERRUPTED_SIGNUM, SIGNAL_COUNT
+    SIGNAL_COUNT += 1
     first = INTERRUPTED_SIGNUM is None
     if first:
         INTERRUPTED_SIGNUM = signum
@@ -413,17 +470,39 @@ def validated_bypass_map(node):
     return "ok", entries
 
 
+def bypass_map_metadata(node):
+    """Full entry metadata for a validated bypass map:
+    secret to meta dict, or None when the map is missing or
+    malformed. Keys are secrets; callers must never print
+    them. Used by scripts/verify-zero-bypass.py to log
+    standing-entry notes and isEnvVar flags."""
+    status, _ = validated_bypass_map(node)
+    if status != "ok":
+        return None
+    maps = []
+    _collect_bypass_maps(node, maps)
+    return {key: dict(meta) for key, meta in maps[0].items()}
+
+
 def has_error_shape(node, depth=0):
-    # Error shapes at the top levels of a generate/revoke/list
-    # response: isError, an error field, success=false, a
-    # statusCode >= 400 (the 403 JSON body shape), or a
-    # forbidden/unauthorized code. The protectionBypass
-    # subtree is skipped (entry metadata is not a response
-    # error) and deep nesting is ignored so an unrelated
-    # nested field in a full project object cannot by itself
-    # invalidate an otherwise exact confirmation; anything
-    # ambiguous still fails closed through the exact-map rule.
-    if depth > 1:
+    # Error shapes in a generate/revoke/list response:
+    # isError, an error field, success=false, a statusCode
+    # >= 400 (the 403 JSON body shape), or a forbidden/
+    # unauthorized code. The protectionBypass subtree is
+    # skipped (entry metadata is not a response error).
+    # C20-6: the depth bound is 6, not 1, so an error shape
+    # nested a few wrappers deep (for example
+    # {"wrapper": {"inner": {"error": ...}}}) still fails
+    # closed instead of confirming over an exact map; the
+    # bound only stops unbounded recursion on pathological
+    # nesting. The real trimmed get_project/get_deployment
+    # responses carry no error-shaped keys at any depth
+    # (checked 15 Dec 2026), and anything ambiguous still
+    # fails closed through the exact-map rule. An exact map
+    # with an error shape fails closed at once in
+    # revoke_and_verify, without a retry, so the deeper
+    # check adds no retry noise.
+    if depth > 6:
         return False
     if isinstance(node, dict):
         if node.get("isError") or node.get("error"):
@@ -434,7 +513,7 @@ def has_error_shape(node, depth=0):
             value = node.get(key)
             if isinstance(value, int) and not isinstance(value, bool) and value >= 400:
                 return True
-        if depth <= 1 and node.get("code") in ("forbidden", "unauthorized"):
+        if node.get("code") in ("forbidden", "unauthorized"):
             return True
         return any(
             has_error_shape(value, depth + 1)
@@ -632,11 +711,35 @@ def handle_interrupt(signum):
     but no secret was identified, and recovery info keyed by
     the note when nothing can be identified. Returns 10 when
     cleanup is unconfirmed, otherwise 128 + signum."""
+    global RECOVERY_WRITE_FAILED
     log(f"interrupted by signal {signum}; attempting fail-closed cleanup")
     tmpdir = RUN_STATE["tmpdir"]
     if not tmpdir or not (RUN_STATE["ours"] or RUN_STATE["generate_started"]):
         return 128 + signum
     lifecycle_rc = RUN_STATE["lifecycle_rc"]
+    if SIGNAL_COUNT >= 2:
+        # F20-02: a second signal already forced its way
+        # through cleanup once. Do not start another round
+        # of revoke calls that a further signal could cut
+        # across; preserve recovery info for everything
+        # still unconfirmed and exit 10.
+        remaining = [
+            (s, n) for s, n in RUN_STATE["ours"].items()
+            if s not in RUN_STATE["confirmed_secrets"]
+        ]
+        try:
+            path = write_recovery(
+                remaining,
+                f"second interrupt (signal {signum}) during cleanup; "
+                f"no further revoke attempted",
+                lifecycle_rc)
+            log(f"CLEANUP UNCONFIRMED: second interrupt during cleanup; "
+                f"recovery info at {path}")
+        except (RunnerInterrupted, KeyboardInterrupt):
+            RECOVERY_WRITE_FAILED = True
+            log("CLEANUP UNCONFIRMED: recovery write interrupted; "
+                "temp dir will be kept")
+        return EXIT_CLEANUP_UNCONFIRMED
     try:
         with cleanup_phase():
             if not RUN_STATE["ours"] and RUN_STATE["generate_started"]:
@@ -661,7 +764,6 @@ def handle_interrupt(signum):
     except (RunnerInterrupted, KeyboardInterrupt):
         # Second signal forced its way through cleanup: preserve
         # recovery info for whatever is still unconfirmed.
-        global RECOVERY_WRITE_FAILED
         remaining = [
             (s, n) for s, n in RUN_STATE["ours"].items()
             if s not in RUN_STATE["confirmed_secrets"]
@@ -709,6 +811,15 @@ def run(tmpdir, invite):
     if not isinstance(sso, dict) or sso.get("enabled") is not True:
         log("ssoProtection.enabled is not true; refusing to generate a bypass")
         return 6
+    if sso.get("deploymentType") != "all":
+        log("ssoProtection.deploymentType is not exactly 'all' "
+            f"(got {sso.get('deploymentType')!r}); refusing to generate a bypass")
+        return 6
+    project_name = project.get("name") if isinstance(project, dict) else None
+    log(f"project name={project_name} id_present={bool(project.get('id')) if isinstance(project, dict) else False}")
+    if project_name is not None and project_name != PROJECT:
+        log(f"project name does not match {PROJECT!r}; refusing to generate")
+        return 5
 
     dep = call_tool(
         "get_deployment",
@@ -742,6 +853,29 @@ def run(tmpdir, invite):
         log(f"deployment branch does not match EXPECTED_BRANCH={EXPECTED_BRANCH}; "
             "refusing to generate a bypass")
         return 5
+    if deployment.get("target") != "production":
+        log(f"deployment target {deployment.get('target')!r} is not exactly "
+            "'production'; refusing to generate a bypass")
+        return 5
+    dep_project = deployment.get("project") \
+        if isinstance(deployment.get("project"), dict) else {}
+    project_id = project.get("id") if isinstance(project, dict) else None
+    dep_project_id = dep_project.get("id") or deployment.get("projectId")
+    log(f"deployment name={deployment.get('name')} "
+        f"project_name={dep_project.get('name')} "
+        f"project_id_match="
+        f"{(dep_project_id == project_id) if (dep_project_id and project_id) else 'unavailable'}")
+    if deployment.get("name") is not None and deployment.get("name") != PROJECT:
+        log(f"deployment name does not match {PROJECT!r}; refusing to generate")
+        return 5
+    if dep_project.get("name") is not None and dep_project.get("name") != PROJECT:
+        log(f"deployment project name does not match {PROJECT!r}; "
+            "refusing to generate")
+        return 5
+    if dep_project_id and project_id and dep_project_id != project_id:
+        log("deployment project id does not match get_project id; "
+            "refusing to generate")
+        return 5
 
     # Negative control: unauthenticated request must be gated
     # by Vercel deployment protection specifically, not merely
@@ -758,22 +892,26 @@ def run(tmpdir, invite):
     code = parts[0] if parts else "?"
     redirect_url = parts[1] if len(parts) > 1 else ""
     redirect_host = urlparse(redirect_url).hostname or ""
-    marker_text = ""
-    for path in (headers_path, body_path):
+    headers_text = ""
+    body_text = ""
+    for path, attr in ((headers_path, "headers"), (body_path, "body")):
         try:
-            marker_text += open(path, "rb").read().decode("utf-8", "replace")
+            text = open(path, "rb").read().decode("utf-8", "replace")
         except (RunnerInterrupted, KeyboardInterrupt):
             raise
         except Exception:
-            pass
-    protection_marker = any(m in marker_text.lower() for m in PROTECTION_MARKERS)
+            text = ""
+        if attr == "headers":
+            headers_text = text
+        else:
+            body_text = text
+    protection_marker = provider_protection_marker(headers_text, body_text)
+    redirect_path = urlparse(redirect_url).path or ""
     log(f"unauthenticated GET / status={code} "
         f"redirect_host={redirect_host or 'none'} "
-        f"protection_marker={protection_marker}")
-    gated = (
-        (code == "302" and redirect_host == "vercel.com")
-        or (code in ("401", "403") and protection_marker)
-    )
+        f"redirect_path={redirect_path or 'none'} "
+        f"provider_protection_marker={protection_marker}")
+    gated = protection_gated(code, redirect_url, headers_text, body_text)
     if unauth.timed_out or not gated:
         log("staging does not look protection-gated; refusing to generate a bypass")
         return 6
@@ -926,7 +1064,7 @@ def main():
         if not invite:
             print("missing invite code on stdin")
             return 2
-        tmpdir = tempfile.mkdtemp(prefix="heymuse-c20-")
+        tmpdir = tempfile.mkdtemp(prefix="heymuse-c21-")
         os.chmod(tmpdir, 0o700)
         RUN_STATE["tmpdir"] = tmpdir
         return run(tmpdir, invite)
