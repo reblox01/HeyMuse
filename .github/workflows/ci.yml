@@ -32,9 +32,12 @@ jobs:
         # first fix-branch run failed here with ModuleNotFoundError.
         run: python3 -m pip install --quiet pyyaml
       - name: Install dependencies
-        run: |
-          # No lockfile yet: npm ci once package-lock.json lands.
-          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+        # R15 cycle 20: package-lock.json is tracked and
+        # verified in sync (npm ci --dry-run), so CI installs
+        # exactly the locked tree; the old conditional fell
+        # back to a floating npm install if the lockfile ever
+        # went missing, which would hide that breakage.
+        run: npm ci
       - name: Typecheck the Next.js app
         run: npx tsc --noEmit
       - name: Run the test suite
