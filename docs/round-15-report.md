@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers twenty-three fix cycles, each followed
+not changed). This report covers twenty-four fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -4687,3 +4687,45 @@ unblock, branch protection, email verification, clean
 production DB, merge/public deploy explicit go only,
 Neon deletion explicit yes only. Staging DB holds test
 accounts including cycle 23, do not promote.
+
+# Cycle 24 (19 Dec 2026)
+
+Claude cycle 23 N-1 release zip, GPT F23-01 docstring,
+GPT F23-02 README Neon. Code `0c9ff04`.
+
+- One shared `scripts/build-release-zip.py` called by
+  release.yml and auto-tag.yml (tag via env/argument,
+  shape-validated, never shell-interpolated). Include
+  list now carries package.json, package-lock.json,
+  proxy.ts, instrumentation.ts, next.config.ts,
+  tsconfig.json, next-env.d.ts, .env.example; builder
+  refuses to ship without the required root config.
+  Staging proof transcripts and this report stay in git,
+  out of the zip (Claude N-6). Merging no longer
+  publishes a broken zip.
+- CI: permissions contents read, plus unzip-and-build
+  step (build zip, unzip clean, assert root config
+  present and proofs absent, npm ci, npm run build).
+- verify-zero docstring now states provider API state
+  alone decides; supplementary_match renamed
+  http_shape_matches in both scripts and tests, never
+  SSO proof wording.
+- README Neon: lifecycle proven on staging Neon
+  (23/23 cycle 23), concurrent cold starts, idle wake
+  and schema upgrade still unproven, staging DB not
+  promotable.
+
+Verification: typecheck clean, suite 709/709, local zip
+71 files, unzip + npm ci + build exit 0, CI green
+`0c9ff04` run 50518530206 (includes new zip step),
+staging READY exact commit. Lifecycle attempts blocked
+by 5/hour register limit exhausted today (6/17 then
+4/19, bypass revoked 0 both); no app code changed, fresh
+23/23 on this commit pending window reset, not claimed.
+Zero bypass confirmed sequence 001-031. Proof:
+`docs/staging-api-proof-cycle24-2026-12-19.md`.
+
+Left open unchanged: F5 argv, invitee access, approval
+enforcement, unblock, branch protection, email
+verification, clean production DB, merge/public deploy
+and Neon deletion explicit go only.
