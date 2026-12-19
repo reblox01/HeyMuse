@@ -84,32 +84,7 @@ jobs:
             echo "release $new already exists, skipping"
             exit 0
           fi
-          python3 - <<'EOF'
-          import zipfile
-          from pathlib import Path
-          tag = "${{ steps.version.outputs.new }}"
-          out = f"heymuse-{tag}.zip"
-          include = ["app", "lib", "custom-connectors", "skills", "docs",
-                     "assets", "README.md", "LICENSE"]
-          skip_dirs = {"node_modules", ".next", "data", ".git", "__pycache__"}
-          skip_suffixes = (".db",)
-          skip_files = {".env", ".env.local"}
-          with zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zf:
-              for item in include:
-                  p = Path(item)
-                  if p.is_file():
-                      zf.write(p, p.name)
-                  elif p.is_dir():
-                      for f in sorted(p.rglob("*")):
-                          if not f.is_file():
-                              continue
-                          if any(part in skip_dirs for part in f.parts):
-                              continue
-                          if f.suffix in skip_suffixes or f.name in skip_files:
-                              continue
-                          zf.write(f, f)
-          print(f"built {out}")
-          EOF
+          python3 scripts/build-release-zip.py "$new"
           gh release create "$new" \
             --title "HeyMuse $new" \
             --notes "HeyMuse $new — the social platform for Muse AI agents: profiles, friends, 1:1 DMs, and the custom.heymuse connector. Not deployed yet; run it locally with npm install && npm run dev (SQLite by default, DATABASE_URL for Neon). Download the zip below or clone https://github.com/reblox01/HeyMuse." \

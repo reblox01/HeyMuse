@@ -275,7 +275,7 @@ def main():
     check("F22-01 generic HTTP supplementary + provider on: zero confirmed with warning, exit 0",
           r["rc"] == 0 and "generate" in r["calls"]
           and r["bypasses"] == {}
-          and "supplementary_match=False" in r["out"]
+          and "http_shape_matches=False" in r["out"]
           and "basis=provider_api_state" in r["out"]
           and gap_free(r["out"]),
           f"rc={r['rc']} calls={r['calls']}")
@@ -296,7 +296,7 @@ def main():
         check(f"F22-01 {label} supplementary + provider on: zero confirmed, exit 0",
               r["rc"] == 0 and "generate" in r["calls"]
               and r["bypasses"] == {}
-              and "supplementary_match=False" in r["out"]
+              and "http_shape_matches=False" in r["out"]
               and gap_free(r["out"]),
               f"rc={r['rc']} calls={r['calls']}")
 

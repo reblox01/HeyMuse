@@ -1143,16 +1143,16 @@ def run(tmpdir, invite):
     log(f"unauthenticated GET / status={code} "
         f"redirect_host={redirect_host or 'none'} "
         f"redirect_path={redirect_path or 'none'} "
-        f"supplementary_http_sso_shape={protection_marker} "
+        f"http_sso_shape_supplementary_only={protection_marker} "
         f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
         f"stderr_bytes={len(unauth.stderr_bytes)}")
     gated = protection_gated(code, redirect_url, headers_text, body_text,
                              base=BASE)
-    supplementary_match = gated and not unauth.timed_out \
+    http_shape_matches = gated and not unauth.timed_out \
         and unauth.returncode == 0
-    log(f"supplementary_http_negative_control match={supplementary_match} "
+    log(f"http_shape_supplementary_only match={http_shape_matches} "
         f"basis=supplementary_only protection_decision_basis=provider_api_state")
-    if not supplementary_match:
+    if not http_shape_matches:
         log("WARNING: supplementary HTTP negative control does not "
             "match the exact SSO shape (or curl failed); proceeding "
             "on authoritative provider-side protection state only "

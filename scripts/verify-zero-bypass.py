@@ -56,8 +56,8 @@ exact-map logic (scripts/cycle19-staging-api-run.py):
    entry, only the temporary. Revoke it; the response
    map must be exactly 0. Standing entries appearing
    here are likewise only revoked with the flag.
-5. Post-checks: get_project protection still on with
-   deploymentType "all", negative control still gated.
+5. Post-checks: get_project provider protection still on
+   with deploymentType "all" (HTTP shape logged only).
    Only then log ZERO BYPASS ENTRIES CONFIRMED, exit 0.
 
 Any unconfirmed step exits 10 with recovery info preserved
@@ -161,9 +161,16 @@ def sha256_of(path):
 
 
 def protection_checks(tmpdir, label):
-    """get_project protection scope plus provider-specific
-    negative control. Returns True only when both hold.
-    Every attempt is logged before and after."""
+    """Provider-side protection decision (F22-01/F23-01).
+
+    Returns True only when provider API state authorises:
+    ssoProtection.enabled true, deploymentType exactly
+    "all", project name/id present and matching. The
+    unauthenticated HTTP shape is supplementary evidence
+    only, logged as http_shape_matches; it never authorises
+    and never vetoes, because app code can forge it. Do not
+    reinstate an HTTP gate here. Every attempt is logged
+    before and after."""
     log(f"get_project ({label}) attempt: project={R.PROJECT}")
     entries, project = R.list_bypasses(tmpdir, f"verify-{label}")
     if entries is None or not isinstance(project, dict):
@@ -220,20 +227,20 @@ def protection_checks(tmpdir, label):
         headers_text, body_text, redirect_url=redirect_url, base=R.BASE)
     gated = R.protection_gated(code, redirect_url, headers_text,
                                body_text, base=R.BASE)
-    supplementary_match = gated and not unauth.timed_out \
+    http_shape_matches = gated and not unauth.timed_out \
         and unauth.returncode == 0
     allow, basis = R.protection_decision(
-        project, http_supplementary_gated=supplementary_match,
+        project, http_supplementary_gated=http_shape_matches,
         expected_project=R.PROJECT)
     log(f"unauthenticated GET / ({label}) result: status={code} "
         f"redirect_host={parsed.hostname or 'none'} "
         f"redirect_path={parsed.path or 'none'} "
-        f"supplementary_http_sso_shape={marker} "
-        f"supplementary_match={supplementary_match} "
+        f"http_sso_shape_supplementary_only={marker} "
+        f"http_shape_matches={http_shape_matches} "
         f"protection_decision_allow={allow} basis={basis} "
         f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
         f"stderr_bytes={len(unauth.stderr_bytes)}")
-    if not supplementary_match:
+    if not http_shape_matches:
         log(f"WARNING ({label}): supplementary HTTP negative "
             f"control mismatch or curl failed; decision rests "
             f"on provider-side state only (F22-01)")

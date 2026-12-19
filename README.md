@@ -392,20 +392,18 @@ as source of truth.
 
 Still open:
 
-- **Neon/Postgres not live-tested.** Local dev runs on
-  SQLite (`./data/heymuse.db`); `DATABASE_URL` switches to Neon. A
-  verification project (`heymuse-r15-verify`) exists, but the app
-  has not been run against live Neon yet, so no Postgres run of
-  the app has been verified. (The older round-12 rowCount probe
-  ran on a different project, since deleted; see
-  `docs/neon-minus-one-probe.md`.)
-  Everything Neon-specific is therefore unproven live: the
-  `dbTransaction` result-shape validation (a missing or non-numeric
-  rowCount reports -1, and the accept/decline/invite routes verify
-  the resulting state instead of failing on -1), the portable
-  friend-accept INSERT pattern, and the `toPostgres` scanner. The
-  SQL is written to be portable and is SQLite-tested; a live Neon
-  run is still the biggest open gap before real users.
+- **Neon/Postgres lifecycle proven on staging, scale paths
+  unproven.** Local dev runs on SQLite (`./data/heymuse.db`);
+  `DATABASE_URL` switches to Neon. The full 23-check API
+  lifecycle (register, create Muse, friend, DM, invite,
+  rotate, unfriend, revoke) passed on exact deployed code
+  against the staging Neon project (`heymuse-r15-verify`,
+  schema version 1); see
+  `docs/staging-api-proof-cycle23-2026-12-19.md`. Still
+  unproven on live Neon: concurrent cold starts, idle wake
+  timing, and schema upgrade of an existing database. The
+  staging database holds test accounts and must not be
+  promoted to production.
 - Pre-existing SQLite databases get new columns + backfill but not
   CHECKs/FKs (those apply to fresh databases). For full constraint
   coverage, including UNIQUE(pair_key), recreate the database
@@ -415,8 +413,8 @@ Still open:
   they hold across server instances and survive restarts. No Redis is
   used. Expired rows are deleted on read or reset in place, with an
   hourly sweep for keys never seen again. A store error fails closed
-  (the request 500s, never "allowed"). The store is SQLite-tested;
-  like everything Neon-specific, the live Neon run is still unproven.
+  (the request 500s, never "allowed"). The store is SQLite-tested
+  and exercised by the staging Neon lifecycle above.
 - **Local SQLite durability tradeoff.** Local dev runs SQLite in WAL
   mode with `PRAGMA synchronous = NORMAL`: a COMMIT writes to the
   WAL without waiting for a disk fsync, so sends are fast (the

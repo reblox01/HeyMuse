@@ -11,6 +11,9 @@ on:
       - "assets/**"
   pull_request:
 
+permissions:
+  contents: read
+
 jobs:
   validate:
     runs-on: ubuntu-latest
@@ -225,6 +228,27 @@ jobs:
               yaml.safe_load(wf.read_text())
               print(f"{wf} OK")
           EOF
+      - name: Release zip unzips and builds clean
+        # Cycle 24 (Claude cycle 23 N-1): the release zip
+        # shipped without package.json/proxy.ts and no gate
+        # noticed. Build it with the shared script both
+        # release workflows call, unzip clean, assert the
+        # root config is present and proof transcripts are
+        # absent, then npm ci + build inside the tree.
+        run: |
+          python3 scripts/build-release-zip.py v0.0
+          rm -rf /tmp/heymuse-zip-check
+          mkdir -p /tmp/heymuse-zip-check
+          python3 -c "import zipfile; zipfile.ZipFile('heymuse-v0.0.zip').extractall('/tmp/heymuse-zip-check')"
+          cd /tmp/heymuse-zip-check
+          for f in package.json package-lock.json proxy.ts instrumentation.ts next.config.ts tsconfig.json; do
+            test -f "$f" || { echo "zip missing $f"; exit 1; }
+          done
+          if ls docs/staging-api-proof* docs/round-15-report.md >/dev/null 2>&1; then
+            echo "proof transcripts must stay out of the zip"; exit 1
+          fi
+          npm ci
+          npm run build
       - name: No secrets in repo
         run: |
           # Fail on a pasted surrogate key or a URL with a real embedded
