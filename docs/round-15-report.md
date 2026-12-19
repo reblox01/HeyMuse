@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers twenty-two fix cycles, each followed
+not changed). This report covers twenty-three fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -206,6 +206,15 @@ section for the current state:
   `cc35d8c`, bypass map back to exactly 0, zero
   re-verified after the run. See the Cycle 22 section
   at the end.
+
+- Cycle 23 (code commit `dd32279` on top of `005944e`,
+  this report commit last): provider-side protection
+  state sole decision, HTTP SSO shape supplementary
+  only, fully forged exact shape cannot authorise
+  (GPT F22-01); random UUID bypass notes (F22-02);
+  Claude F1/F2/N3/N4 hardening; fresh 23/23 lifecycle
+  exact code commit, map back to 0, zero re-verified.
+  See Cycle 23 section at end.
 
 Neon: project `heymuse-r15-verify` (`sparkling-sea-51442991`,
 Postgres 16, aws-us-east-1, free tier) was created with approval,
@@ -4616,3 +4625,65 @@ commit.
   production DB with fresh secrets before beta (staging
   DB holds cycle 17/19/20/21/22 test accounts, do not
   promote). Neon deletion only on explicit yes.
+
+
+# Cycle 23 (19 Dec 2026)
+
+Sohail approved cycle 23. No application code changed;
+scripts, tests, runbook only. RedMuse audit note only:
+diff reviewed, 0 Critical/High/Medium, 1 Low accepted
+F5 secret-in-argv residual, RedMuse unchanged.
+
+## Fixes
+
+- GPT F22-01: `provider_protection_state_ok` /
+  `protection_decision` in runner. Provider API state
+  (ssoProtection enabled, deploymentType exactly all,
+  exact project name/id) sole protection decision in
+  runner and verify-zero. HTTP exact SSO shape logged
+  supplementary_match only, mismatch/curl error warned,
+  never authorises, never vetoes. Regression: fully
+  application-forged exact SSO response (302 sso-api,
+  bound url, 64-hex nonce, exact cookie, Server,
+  x-vercel-id, fresh Date) with provider off/narrower/
+  missing refuses exit 6 generate never called, in unit,
+  runner integration, and verify-zero integration.
+  Provider on + HTTP 200/401/app302/forged variants/
+  curl errors proceeds warning exit 0.
+- GPT F22-02: `make_bypass_note` UUID4 hex per
+  execution, runner and verify-zero (final note shares
+  run UUID). Unit: 1000 notes unique, format pinned.
+- Claude F1: Max-Age ASCII `[0-9]{1,6}` only, non-ASCII
+  digits refuse. F2: malformed marker input (bad port,
+  huge Max-Age, None/wrong types, overflow Date) returns
+  False, never raises. N3: standing-entries list-only
+  wording, explicitly not read-only (own temporary
+  generated/revoked) in scripts, help, runbook. N4:
+  x-vercel-id shape mismatch now supplementary warning,
+  cannot false-refuse provider-authorised run.
+
+## Verification
+
+Typecheck clean, suite 709/709 (runner 101/101,
+verify-zero 20/20), build exit 0, legacy fixture 9/9,
+diff check clean, secret scan clean. Mutation:
+allowing forged HTTP to authorise
+(`or http_supplementary_gated`) killed by decision
+assertion. CI green code `dd32279` run 50485737478.
+Staging READY `dd32279` deployment
+`dpl_91RT5snQ2jRPiYt5tagWV7VAeqnT`, protection decision
+basis provider_api_state, supplementary match True.
+First lifecycle attempt register A 401, 7/16, bypass
+revoked 0. Rerun 23/23 exact code commit, generate map
+1, revoke map 0. Zero verify sequence 001-031 ZERO
+BYPASS ENTRIES CONFIRMED. Proof:
+`docs/staging-api-proof-cycle23-2026-12-19.md`. Docs
+commit docs-only delta, not lifecycle-proven.
+
+## Left open
+
+F5 argv, invitee access model, approval enforcement,
+unblock, branch protection, email verification, clean
+production DB, merge/public deploy explicit go only,
+Neon deletion explicit yes only. Staging DB holds test
+accounts including cycle 23, do not promote.
