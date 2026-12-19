@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Cycle 22 staging lifecycle runner with fail-closed bypass cleanup.
+"""Cycle 23 staging lifecycle runner with fail-closed bypass cleanup.
 
 Filenames keep their cycle 19 names (renaming would churn the
 package.json test wiring and the cycle 19 proof references for
-no safety gain); the logic is cycle 22.
+no safety gain); the logic is cycle 23.
 
 Creates a fresh Vercel automation bypass for the private staging
 project, runs the 23-check lifecycle script against it, then
@@ -65,30 +65,24 @@ for GPT F21-01 / F21-02 / F21-03):
   deployment state must be READY and its target must be
   exactly production; ssoProtection.enabled must be true
   AND ssoProtection.deploymentType must be exactly "all"
-  (enabled with a narrower scope refuses); project and
+  (enabled with a narrower scope refuses). That
+  provider-side API state is the sole protection
+  decision (GPT F22-01): application code can reproduce
+  every HTTP header/cookie in an SSO-looking response,
+  so HTTP shape proves no provenance. Project and
   deployment identity must be present and match exactly
   (get_project name and id, deployment id, name and url,
   deployment project name and id; missing identity refuses,
-  GPT F21-02); project/base must be the staging allowlist
-  unless ALLOW_NON_STAGING=1; and the unauthenticated
-  negative control must be the exact provider SSO shape
-  (GPT F21-01): a 302 whose single Location header and
-  curl redirect_url agree exactly on
-  https://vercel.com/sso-api (exact scheme, host and path;
-  /sso, /ssoevil and /sso-api-evil refuse, HTTP downgrade
-  refuses) with exactly the url and nonce query parameters,
-  url equal to the requested base URL and nonce 64
-  lowercase hex, plus corroborating provider headers: a
-  well-formed x-vercel-id, Server: Vercel, a fresh Date
-  (within 300s, stale markers refuse), and an exact
-  _vercel_sso_nonce Set-Cookie (48-char alphanumeric value,
-  Secure, HttpOnly, Path=/, SameSite=Lax, Max-Age). Body
-  and header URLs, generic deployment-protection text,
-  fake or prefix cookies, and every 401/403 refuse: the
-  cookie is corroboration, never an alternative branch.
-  A curl transport error (nonzero exit, timeout, partial
-  or malformed output) refuses even when the partial
-  response looks gated (GPT F21-03).
+  project/base must be the staging allowlist
+  unless ALLOW_NON_STAGING=1. The unauthenticated HTTP
+  request is supplementary evidence only (GPT F22-01):
+  its exact fresh SSO shape (or a forged copy, a 200, a
+  401/403, or a curl transport error) is logged and a
+  mismatch is warned about, but it neither authorises
+  generate when provider state is off/missing/narrower
+  nor refuses when provider state is on/all. A fully
+  application-forged exact SSO response therefore
+  cannot satisfy the protection decision.
 - Interrupts (N19-4): SIGINT, SIGTERM, SIGHUP, and
   KeyboardInterrupt during the lifecycle, during generate,
   or after generate all attempt fail-closed revoke (or write
@@ -108,8 +102,8 @@ lifecycle exit code when it failed but cleanup is confirmed;
 failed, cleanup confirmed; 4 bypass could not be identified,
 cleanup confirmed; 5 deployment guard refused (commit,
 branch, or READY state; no bypass created); 6 protection
-guard refused (SSO disabled or negative control not
-protection-specific; no bypass created); 10 cleanup
+guard refused (provider-side SSO state off/missing/
+narrower; HTTP shape never decides; no bypass created); 10 cleanup
 unconfirmed; 128 + signum when interrupted with cleanup
 confirmed.
 
@@ -152,6 +146,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import uuid
 from urllib.parse import parse_qs, urlparse
 
 VERCEL = os.environ.get("VERCEL_CLI", "/opt/hatch/bin/vercel")
@@ -175,7 +170,17 @@ def parse_tool_timeout(value, default=180.0):
 
 
 TOOL_TIMEOUT = parse_tool_timeout(os.environ.get("TOOL_TIMEOUT", "180"))
-NOTE = f"cycle22 staging api checks {int(time.time())}"
+def make_bypass_note(prefix):
+    """Cryptographically random per-execution note (GPT
+    F22-02). Second-resolution timestamps collided for
+    concurrent runs in the same second, so cleanup could
+    identify/revoke another run's temporary. UUID4 gives
+    122 random bits; the note is an identifier, not a
+    secret, and is safe to log."""
+    return f"{prefix} {uuid.uuid4().hex}"
+
+
+NOTE = make_bypass_note("cycle23 staging api checks")
 HERE = os.path.dirname(os.path.abspath(__file__))
 LIFECYCLE = os.environ.get(
     "LIFECYCLE_SCRIPT", os.path.join(HERE, "cycle19-staging-api-lifecycle.py")
@@ -198,6 +203,9 @@ RUN_STATE = {
     "recovery_written": False,
     "lifecycle_rc": None,
 }
+# F22-01: even the exact cycle 22 marker is forgeable
+# by application code (shape, not provenance), so it is
+# supplementary evidence only; provider API state decides.
 # F21-01: the cycle 21 marker was forgeable (any
 # vercel.com/sso* prefix, HTTP allowed, any _vercel_sso*
 # cookie name, SSO URLs in body or headers accepted as
@@ -215,7 +223,12 @@ RUN_STATE = {
 # sanity check beside the authoritative API-side guards
 # (ssoProtection scope, target, identity); it no longer
 # trusts app-forgeable wording, prefixes, or stale
-# replays.
+# replays. Claude F1/F2 cycle 22: Max-Age is ASCII
+# digits only (non-ASCII digits refuse) and malformed
+# input returns False cleanly instead of raising.
+# Claude N4: if Vercel changes x-vercel-id shape the
+# supplementary check may mismatch, but that no longer
+# blocks a provider-authorised run.
 STAGING_PROJECT = "heymuse-staging"
 STAGING_BASE = "https://heymuse-staging.vercel.app"
 _MARKER_MAX_AGE_SECONDS = 300
@@ -292,10 +305,12 @@ def _exact_sso_cookie(headers):
         return False
     if attrs["secure"] != "" or attrs["httponly"] != "":
         return False
-    return attrs["max-age"].isdigit() and 0 < int(attrs["max-age"]) <= 86400
+    max_age = attrs["max-age"]
+    return bool(re.fullmatch(r"[0-9]{1,6}", max_age)) \
+        and 0 < int(max_age) <= 86400
 
 
-def provider_protection_marker(headers_text, body_text=None,
+def _provider_protection_marker(headers_text, body_text=None,
                                redirect_url=None, base=None,
                                now=None):
     """True only for the exact, fresh provider SSO
@@ -347,11 +362,60 @@ def provider_protection_marker(headers_text, body_text=None,
     return _exact_sso_cookie(headers)
 
 
+def provider_protection_marker(headers_text, body_text=None,
+                               redirect_url=None, base=None,
+                               now=None):
+    """Supplementary HTTP shape check; malformed input
+    (bad port, overflow date, huge Max-Age, wrong types)
+    returns False cleanly, never raises (Claude F2)."""
+    try:
+        return _provider_protection_marker(
+            headers_text, body_text, redirect_url=redirect_url,
+            base=base, now=now)
+    except (RunnerInterrupted, KeyboardInterrupt):
+        raise
+    except Exception:
+        return False
+
+
+def provider_protection_state_ok(project, expected_project=None):
+    """Authoritative provider-side protection state (GPT
+    F22-01): the only protection decision input. True
+    only when get_project shows ssoProtection enabled
+    with deploymentType exactly "all" for the expected
+    project identity (name match, nonempty id). HTTP
+    responses are never consulted here."""
+    if not isinstance(project, dict):
+        return False
+    sso = project.get("ssoProtection")
+    if not isinstance(sso, dict) or sso.get("enabled") is not True:
+        return False
+    if sso.get("deploymentType") != "all":
+        return False
+    expected = PROJECT if expected_project is None else expected_project
+    if project.get("name") != expected:
+        return False
+    return isinstance(project.get("id"), str) and bool(project.get("id"))
+
+
+def protection_decision(project, http_supplementary_gated=None,
+                        expected_project=None):
+    """Protection decision: provider state alone decides.
+    http_supplementary_gated is accepted only so callers
+    and tests can prove a forged exact SSO shape cannot
+    authorise (provider off -> refuse) and a missing/
+    forged HTTP shape cannot veto (provider on -> allow,
+    mismatch warned in logs). Returns (allow, basis)."""
+    allow = provider_protection_state_ok(project, expected_project)
+    return allow, "provider_api_state"
+
+
 def protection_gated(code, redirect_url, headers_text, body_text=None,
                      base=None, now=None):
-    """Protection-specific negative control: only the
-    exact fresh 302 SSO shape counts. 401/403 never do,
-    whatever marker they carry."""
+    """Supplementary HTTP negative-control shape: only the
+    exact fresh 302 SSO shape counts as matching
+    supplementary evidence. This never decides
+    protection (F22-01); see protection_decision."""
     if code != "302":
         return False
     return provider_protection_marker(
@@ -972,6 +1036,14 @@ def run(tmpdir, invite):
         log("project id missing; refusing to generate")
         return 5
 
+    allow, basis = protection_decision(project, expected_project=PROJECT)
+    log(f"protection_decision allow={allow} basis={basis} "
+        f"(HTTP shape is supplementary only, F22-01)")
+    if not allow:
+        log("provider-side protection state does not authorise; "
+            "refusing to generate a bypass")
+        return 6
+
     dep = call_tool(
         "get_deployment",
         {"idOrUrl": BASE.replace("https://", "").replace("http://", "").strip("/"),
@@ -1036,9 +1108,10 @@ def run(tmpdir, invite):
             "get_project id; refusing to generate")
         return 5
 
-    # Negative control: unauthenticated request must be gated
-    # by Vercel deployment protection specifically, not merely
-    # redirected or refused by the app itself.
+    # Supplementary negative control only (F22-01): log the
+    # unauthenticated HTTP shape; provider API state above
+    # already decided. A forged exact shape cannot
+    # authorise, and a mismatch/curl error cannot veto.
     headers_path = os.path.join(tmpdir, "unauth-headers")
     body_path = os.path.join(tmpdir, "unauth-body")
     unauth = run_child(
@@ -1070,18 +1143,20 @@ def run(tmpdir, invite):
     log(f"unauthenticated GET / status={code} "
         f"redirect_host={redirect_host or 'none'} "
         f"redirect_path={redirect_path or 'none'} "
-        f"provider_protection_marker={protection_marker} "
+        f"supplementary_http_sso_shape={protection_marker} "
         f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
         f"stderr_bytes={len(unauth.stderr_bytes)}")
     gated = protection_gated(code, redirect_url, headers_text, body_text,
                              base=BASE)
-    # F21-03: a curl transport error (nonzero exit, partial
-    # response) fails closed even when the partial output
-    # looks gated.
-    if unauth.timed_out or unauth.returncode != 0 or not gated:
-        log("staging does not look protection-gated or curl failed; "
-            "refusing to generate a bypass")
-        return 6
+    supplementary_match = gated and not unauth.timed_out \
+        and unauth.returncode == 0
+    log(f"supplementary_http_negative_control match={supplementary_match} "
+        f"basis=supplementary_only protection_decision_basis=provider_api_state")
+    if not supplementary_match:
+        log("WARNING: supplementary HTTP negative control does not "
+            "match the exact SSO shape (or curl failed); proceeding "
+            "on authoritative provider-side protection state only "
+            "(F22-01). Investigate staging exposure separately.")
 
     if INTERRUPTED_SIGNUM is not None:
         raise RunnerInterrupted(INTERRUPTED_SIGNUM)
@@ -1237,7 +1312,7 @@ def main():
         if not invite:
             print("missing invite code on stdin")
             return 2
-        tmpdir = tempfile.mkdtemp(prefix="heymuse-c22-")
+        tmpdir = tempfile.mkdtemp(prefix="heymuse-c23-")
         os.chmod(tmpdir, 0o700)
         RUN_STATE["tmpdir"] = tmpdir
         return run(tmpdir, invite)

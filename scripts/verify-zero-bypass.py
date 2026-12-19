@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Standing-bypass revoke and zero-verify procedure (C20-1,
-hardened cycle 22).
+hardened cycle 23).
 
 Committed replacement for the ad-hoc cycle 20 standing
 revocation, whose transcript had gaps (attempts that were
@@ -13,11 +13,13 @@ timeouts, unparseable responses, and interrupts. Secrets
 are never printed; entries are identified by note and
 count only.
 
-Default mode is list-only for standing entries (Claude
-cycle 22): the reveal lists standing entries by note and
-count, revokes only this run's temporary, and refuses to
-revoke standing entries, exiting 7, unless the operator
-passes --revoke-standing explicitly. Project/base must
+Default mode is standing-entries list-only (Claude
+cycle 22, wording clarified cycle 23 N3): it is NOT
+read-only overall, because it generates and revokes its
+own temporary to reveal the map. Standing entries are
+listed by note and count, left untouched, and refused
+revocation, exiting 7, unless the operator passes
+--revoke-standing explicitly. Project/base must
 be the staging allowlist (heymuse-staging,
 https://heymuse-staging.vercel.app) unless the operator
 passes --allow-non-staging explicitly. See
@@ -26,16 +28,16 @@ docs/staging-bypass-runbook.md.
 Procedure, fail-closed throughout, reusing the runner's
 exact-map logic (scripts/cycle19-staging-api-run.py):
 1. Pre-checks, refusing before any generate: get_project
-   must parse with no error shape, ssoProtection.enabled
-   true and deploymentType exactly "all", project name
-   and id present and matching (F21-02), and the
-   unauthenticated negative control the exact fresh
-   provider SSO shape (302 to exactly
-   https://vercel.com/sso-api bound to the base URL,
-   x-vercel-id, Server: Vercel, fresh Date, exact
-   _vercel_sso_nonce cookie; body/header URLs, fake
-   cookies, stale markers, 401/403, and curl transport
-   errors all refuse, F21-01/F21-03).
+   must parse with no error shape and provider-side
+   protection state must authorise (ssoProtection.enabled
+   true, deploymentType exactly "all", project name/id
+   present and matching). That provider API state is the
+   sole protection decision (GPT F22-01). The
+   unauthenticated HTTP request is supplementary evidence
+   only: exact SSO shape, a fully application-forged copy,
+   200/401/403, or curl error is logged/warned, never
+   authorises when provider state is off and never vetoes
+   when provider state is on.
 2. Reveal: generate a temporary bypass with this run's
    unique note. The generate response must carry a present
    well-formed protectionBypass map; the map is the full
@@ -135,7 +137,7 @@ def load_runner():
 
 
 R = load_runner()
-NOTE = f"cycle22 zero verify {int(time.time())}"
+NOTE = R.make_bypass_note("cycle23 zero verify")
 VERIFY_NOTE = NOTE + " final"
 # Known entries and cleanup obligation, for interrupt and
 # recovery handling. Secrets live here and in 0600 files
@@ -218,14 +220,26 @@ def protection_checks(tmpdir, label):
         headers_text, body_text, redirect_url=redirect_url, base=R.BASE)
     gated = R.protection_gated(code, redirect_url, headers_text,
                                body_text, base=R.BASE)
+    supplementary_match = gated and not unauth.timed_out \
+        and unauth.returncode == 0
+    allow, basis = R.protection_decision(
+        project, http_supplementary_gated=supplementary_match,
+        expected_project=R.PROJECT)
     log(f"unauthenticated GET / ({label}) result: status={code} "
         f"redirect_host={parsed.hostname or 'none'} "
         f"redirect_path={parsed.path or 'none'} "
-        f"provider_protection_marker={marker} gated={gated} "
+        f"supplementary_http_sso_shape={marker} "
+        f"supplementary_match={supplementary_match} "
+        f"protection_decision_allow={allow} basis={basis} "
         f"curl_exit={unauth.returncode} timeout={unauth.timed_out} "
         f"stderr_bytes={len(unauth.stderr_bytes)}")
-    # F21-03: curl transport errors fail closed.
-    return gated and not unauth.timed_out and unauth.returncode == 0
+    if not supplementary_match:
+        log(f"WARNING ({label}): supplementary HTTP negative "
+            f"control mismatch or curl failed; decision rests "
+            f"on provider-side state only (F22-01)")
+    # F22-01: provider state alone decides; HTTP shape,
+    # forged or missing, neither authorises nor vetoes.
+    return allow
 
 
 def generate_temp(tmpdir, note, label):
@@ -325,7 +339,8 @@ def revoke_all(tmpdir, entries, order_notes, label_prefix):
 
 
 def revoke_ours_only(tmpdir, entries, our_note, label_prefix):
-    """Default list-only mode: revoke only entries carrying
+    """Standing-entries standing-list-only mode (not read-only: own
+    temporary is generated/revoked): revoke only entries carrying
     this run's note, expected remaining keeping every
     standing entry. Standing entries are never touched.
     Returns the unconfirmed (secret, note) list among ours."""
@@ -393,7 +408,7 @@ def run(tmpdir):
                                  "reveal-failed")
             # Recovery carries only entries this run may
             # revoke; standing secrets are not copied into
-            # a recovery file in list-only mode.
+            # a recovery file in standing-standing-list-only mode.
             preserve_recovery(
                 [(sec, n) for sec, n in unconfirmed_known()
                  if n == NOTE or STATE["revoke_standing"]],
@@ -424,16 +439,16 @@ def run(tmpdir):
                           "temporary identification ambiguous")
         return 10
     if standing and not STATE["revoke_standing"]:
-        # Default list-only: list standing, revoke only the
+        # Standing-entries list-only: list standing, revoke only the
         # temporary, refuse to revoke standing, claim no zero.
         log(f"standing entries present ({len(standing)}) and "
-            f"--revoke-standing not given: list-only, refusing to "
+            f"--revoke-standing not given: standing-entries list-only, refusing to "
             f"revoke standing entries")
         unconfirmed = revoke_ours_only(tmpdir, entries, NOTE, "reveal")
         if unconfirmed:
             preserve_recovery(unconfirmed,
                               "temporary revoke unconfirmed in "
-                              "list-only mode")
+                              "standing-list-only mode")
             return 10
         log("STANDING BYPASS ENTRIES PRESENT: listed above, left "
             "untouched; re-run with --revoke-standing to revoke "
@@ -475,14 +490,14 @@ def run(tmpdir):
         if others and len(verify_ours) == 1 \
                 and not STATE["revoke_standing"]:
             log("final verify map has standing entries and "
-                "--revoke-standing not given: list-only, "
+                "--revoke-standing not given: standing-entries list-only, "
                 "revoking only the temporary")
             unconfirmed = revoke_ours_only(
                 tmpdir, verify_entries, VERIFY_NOTE, "final")
             if unconfirmed:
                 preserve_recovery(unconfirmed,
                                   "final temporary revoke "
-                                  "unconfirmed in list-only mode")
+                                  "unconfirmed in standing-standing-list-only mode")
                 return 10
             log("STANDING BYPASS ENTRIES PRESENT: listed above, "
                 "left untouched; zero not claimed")
@@ -546,10 +561,10 @@ def handle_interrupt(signum):
 def main(argv=None):
     parser = argparse.ArgumentParser(
         description="Standing-bypass list/revoke and zero-verify. "
-                    "Default is list-only for standing entries.")
+                    "Default: standing entries list-only (not read-only; own temporary generated/revoked).")
     parser.add_argument("--revoke-standing", action="store_true",
                         help="revoke standing bypass entries "
-                             "(default: list only, exit 7)")
+                             "(default: standing list-only, own temp generated/revoked, exit 7)")
     parser.add_argument("--allow-non-staging", action="store_true",
                         help="allow project/base outside the "
                              "staging allowlist")

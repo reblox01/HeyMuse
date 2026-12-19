@@ -1,20 +1,21 @@
 #!/usr/bin/env python3
 """Unit tests for scripts/verify-zero-bypass.py (C20-1,
-cycle 22 list-only default).
+cycle 23 standing-list-only default, F22-01 provider decision).
 
 Drives the real procedure as a subprocess against a fake
 Vercel connector CLI (state file) and a fake curl for the
 negative control. Scenarios: already zero (reveal temp,
 revoke to 0, final verify exactly 1 then 0), default
-list-only standing entry (listed, left untouched,
+standing-list-only entry (not read-only) (listed, left untouched,
 temporary revoked, exit 7, no zero claim), standing
 entry revoked before the temporary only with
 --revoke-standing, standing revoke unconfirmed (exit 10,
 recovery 0600, no final verify), generate map missing
 (exit 10, recovery), ssoProtection deploymentType not
-all, generic/forged negative controls, curl transport
-error, missing project identity (all refuse before
-generate), project/base allowlist refusal and explicit
+all and missing project identity refuse before generate
+even with a fully forged exact SSO HTTP shape;
+generic/forged/curl-error HTTP is supplementary only
+and proceeds with warning when provider state is on, project/base allowlist refusal and explicit
 --allow-non-staging override, safe TOOL_TIMEOUT parsing.
 Every scenario asserts secrets never appear in stdout
 and the numbered log sequence is gap-free from 001.
@@ -59,7 +60,7 @@ state.setdefault("calls", []).append(call)
 save(state)
 if name == "get_project":
     sso_type = os.environ.get("FAKE_SSO_TYPE", "all")
-    project = {"ssoProtection": {"enabled": True, "deploymentType": sso_type},
+    project = {"ssoProtection": {"enabled": os.environ.get("FAKE_SSO", "1") == "1", "deploymentType": sso_type},
           "passwordProtection": {"enabled": False, "deploymentType": None}}
     if os.environ.get("FAKE_PROJECT_ID", "prj_fake") != "missing":
         project["id"] = os.environ.get("FAKE_PROJECT_ID", "prj_fake")
@@ -221,7 +222,7 @@ def main():
 
     standing_secret = "F" * 31 + "6"
     r = run_scenario(standing={standing_secret: "standing cycle17 fake"})
-    check("default list-only: standing listed, untouched, temp revoked, exit 7, no zero claim",
+    check("default standing-list-only (not read-only): standing listed, untouched, temp revoked, exit 7, no zero claim",
           r["rc"] == 7
           and r["bypasses"] == {standing_secret: "standing cycle17 fake"}
           and "ZERO BYPASS ENTRIES CONFIRMED" not in r["out"]
@@ -271,7 +272,17 @@ def main():
           f"rc={r['rc']} calls={r['calls']}")
 
     r = run_scenario(curl_mode="401_generic")
-    check("generic deployment-protection negative control: exit 6, generate never called",
+    check("F22-01 generic HTTP supplementary + provider on: zero confirmed with warning, exit 0",
+          r["rc"] == 0 and "generate" in r["calls"]
+          and r["bypasses"] == {}
+          and "supplementary_match=False" in r["out"]
+          and "basis=provider_api_state" in r["out"]
+          and gap_free(r["out"]),
+          f"rc={r['rc']} calls={r['calls']}")
+    # Fully forged exact SSO shape (default vercel302 fake)
+    # cannot authorise when provider state is off.
+    r = run_scenario(extra_env={"FAKE_SSO": "0"})
+    check("F22-01 forged exact SSO shape + provider off: exit 6, generate never called",
           r["rc"] == 6 and "generate" not in r["calls"]
           and r["bypasses"] == {} and gap_free(r["out"]),
           f"rc={r['rc']} calls={r['calls']}")
@@ -282,9 +293,11 @@ def main():
             ("302_stale", "forged 302 stale Date"),
             ("curl_error", "curl transport error with perfect partial")):
         r = run_scenario(curl_mode=curl_mode)
-        check(f"{label} negative control: exit 6, generate never called",
-              r["rc"] == 6 and "generate" not in r["calls"]
-              and r["bypasses"] == {} and gap_free(r["out"]),
+        check(f"F22-01 {label} supplementary + provider on: zero confirmed, exit 0",
+              r["rc"] == 0 and "generate" in r["calls"]
+              and r["bypasses"] == {}
+              and "supplementary_match=False" in r["out"]
+              and gap_free(r["out"]),
               f"rc={r['rc']} calls={r['calls']}")
 
     for env, label in (

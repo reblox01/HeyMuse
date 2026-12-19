@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the cycle 22 staging runner fail-closed cleanup.
+"""Unit tests for the cycle 23 staging runner fail-closed cleanup.
 
 Drives the real runner (scripts/cycle19-staging-api-run.py,
 filename kept from cycle 19) as a subprocess against a fake
@@ -30,9 +30,15 @@ downgrade, fake/short/prefix cookies, body and header
 SSO URLs on 401/403, stale Date, missing/bad
 x-vercel-id, url-param mismatch, short nonce, extra
 query parameter, userinfo trick, Location/redirect
-mismatch; each refuses with generate never called),
-F21-03 curl transport errors (nonzero exit with a
-perfect-looking partial response, partial transfer),
+mismatch; cycle 23 F22-01: HTTP shape is supplementary
+only, so each proceeds on provider state with a warning,
+while a fully forged exact SSO shape with provider
+state off/narrower refuses with generate never called),
+F21-03 curl transport errors (supplementary mismatch,
+warned, provider state decides), F22-02 random UUID
+bypass notes (1000 unique, same-second collision proof),
+Claude F1 non-ASCII Max-Age refuse, F2 malformed marker
+input returns False without raising,
 F21-02 missing identity (project name/id, deployment
 id/url/name, deployment project name/id/project),
 staging allowlist refusal and explicit override, safe
@@ -482,6 +488,64 @@ assert mod.RECOVERY_WRITE_FAILED is True
 """ % RUNNER)
 
 
+def unit_cycle23():
+    return _unit_snippet(r"""
+import email.utils, importlib.util, re, time
+from urllib.parse import quote
+spec = importlib.util.spec_from_file_location("runner", r"%s")
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+# F22-02: random UUID notes, same-second collision proof.
+notes = [mod.make_bypass_note("cycle23 staging api checks")
+         for _ in range(1000)]
+assert len(set(notes)) == 1000
+assert all(re.fullmatch(r"cycle23 staging api checks [0-9a-f]{32}", n)
+           for n in notes)
+# F22-01 decision: forged exact HTTP cannot authorise,
+# missing HTTP cannot veto provider state.
+base = "https://heymuse-staging.vercel.app"
+loc = ("https://vercel.com/sso-api?url=" + quote(base + "/", safe="")
+       + "&nonce=" + "a" * 64)
+def hdrs(max_age="3600", location=loc, date=None):
+    return ("HTTP/2 302\r\nlocation: " + location
+            + "\r\nset-cookie: _vercel_sso_nonce=" + "A" * 48
+            + "; Max-Age=" + max_age
+            + "; Path=/; Secure; HttpOnly; SameSite=Lax"
+            + "\r\nserver: Vercel"
+            + "\r\nx-vercel-id: iad1::fake1234-1-abc"
+            + "\r\ndate: " + (date or email.utils.formatdate(
+                time.time(), usegmt=True)) + "\r\n\r\n")
+forged = mod.protection_gated("302", loc, hdrs(), "", base=base)
+assert forged is True  # app can reproduce exact shape
+off = {"name": "heymuse-staging", "id": "prj_fake",
+       "ssoProtection": {"enabled": False, "deploymentType": "all"}}
+narrow = {"name": "heymuse-staging", "id": "prj_fake",
+          "ssoProtection": {"enabled": True, "deploymentType": "preview"}}
+on = {"name": "heymuse-staging", "id": "prj_fake",
+      "ssoProtection": {"enabled": True, "deploymentType": "all"}}
+assert mod.protection_decision(off, http_supplementary_gated=forged)[0] is False
+assert mod.protection_decision(narrow, http_supplementary_gated=forged)[0] is False
+assert mod.protection_decision(None, http_supplementary_gated=forged)[0] is False
+assert mod.protection_decision(on, http_supplementary_gated=False)[0] is True
+assert mod.protection_decision(on, http_supplementary_gated=forged) == (True, "provider_api_state")
+# Claude F1: non-ASCII Max-Age digits refuse.
+assert mod.provider_protection_marker(
+    hdrs(max_age="\u0663\u0666\u0660\u0660"),
+    redirect_url=loc, base=base) is False
+# Claude F2: malformed input returns False, never raises.
+bad_port = loc.replace("vercel.com", "vercel.com:99999")
+assert mod.provider_protection_marker(
+    hdrs(location=bad_port), redirect_url=bad_port, base=base) is False
+assert mod.provider_protection_marker(
+    hdrs(max_age="9" * 5000), redirect_url=loc, base=base) is False
+assert mod.provider_protection_marker(None, redirect_url=None, base=base) is False
+assert mod.provider_protection_marker(
+    hdrs(date="Thu, 01 Jan 99999 00:00:00 GMT"),
+    redirect_url=loc, base=base) is False
+assert mod.provider_protection_marker(12345, redirect_url=object(), base=base) is False
+""" % RUNNER)
+
+
 def main():
     r = run_scenario("ok")
     check("success: exit 0, bypass revoked, no recovery, secret not printed",
@@ -649,7 +713,7 @@ def main():
           f"rc={r['rc']} calls={r['calls']}")
 
     r = run_scenario("ok", extra_env={"FAKE_SSO": "0"})
-    check("ssoProtection disabled: exit 6, generate never called",
+    check("F22-01 fully forged exact SSO shape + ssoProtection disabled: exit 6, generate never called",
           r["rc"] == 6 and no_generate(r),
           f"rc={r['rc']} calls={r['calls']}")
 
@@ -658,25 +722,23 @@ def main():
           r["rc"] == 6 and no_generate(r),
           f"rc={r['rc']} calls={r['calls']}")
 
-    r = run_scenario("ok", curl_mode="app302")
-    check("negative control app-level 302: exit 6, generate never called",
-          r["rc"] == 6 and no_generate(r),
-          f"rc={r['rc']} calls={r['calls']}")
+    for curl_mode, label in (("app302", "app-level 302"),
+                             ("401_nomarker", "bare 401"),
+                             ("200", "200")):
+        r = run_scenario("ok", curl_mode=curl_mode)
+        check(f"F22-01 supplementary HTTP {label} + provider on: proceeds with warning, exit 0",
+              r["rc"] == 0 and "generate" in r["calls"]
+              and r["bypasses"] == {}
+              and "supplementary_http_negative_control match=False" in r["out"]
+              and "WARNING: supplementary HTTP" in r["out"]
+              and "basis=provider_api_state" in r["out"],
+              f"rc={r['rc']} calls={r['calls']}")
 
-    r = run_scenario("ok", curl_mode="401_nomarker")
-    check("negative control bare 401: exit 6, generate never called",
-          r["rc"] == 6 and no_generate(r),
-          f"rc={r['rc']} calls={r['calls']}")
-
-    r = run_scenario("ok", curl_mode="200")
-    check("negative control 200: exit 6, generate never called",
-          r["rc"] == 6 and no_generate(r),
-          f"rc={r['rc']} calls={r['calls']}")
-
-    # F20-01/F21-01: generic text and every forged marker
-    # refuse; only the exact fresh SSO shape accepts (the
-    # success scenario above). Refusals assert generate
-    # was never called.
+    # F22-01: generic text and every forged/mismatched
+    # HTTP marker is supplementary mismatch only. Provider
+    # state is on in these scenarios, so the run proceeds
+    # with a warning; the forged exact shape cannot
+    # authorise when provider state is off (above).
     for curl_mode, label in (
             ("401_marker", "401 generic 'Vercel Deployment Protection' body"),
             ("403_marker", "403 generic 'Deployment Protection' body"),
@@ -706,19 +768,23 @@ def main():
             ("302_location_mismatch", "forged 302 Location/redirect mismatch"),
             ("302_body_url_only", "302 with SSO URL only in body")):
         r = run_scenario("ok", curl_mode=curl_mode)
-        check(f"negative control {label}: exit 6, generate never called",
-              r["rc"] == 6 and no_generate(r) and r["bypasses"] == {},
+        check(f"F22-01 supplementary {label} + provider on: proceeds with warning, exit 0",
+              r["rc"] == 0 and "generate" in r["calls"]
+              and r["bypasses"] == {}
+              and "supplementary_http_negative_control match=False" in r["out"],
               f"rc={r['rc']} calls={r['calls']}")
 
-    # F21-03: curl transport errors fail closed even when
-    # the partial response looks exactly gated.
+    # F21-03/F22-01: curl transport errors are
+    # supplementary mismatch, warned, not a veto.
     for curl_mode, label in (
             ("curl_error_perfect", "curl exit 7 with perfect partial 302"),
             ("curl_partial", "curl exit 18 partial transfer"),
             ("curl_timeout_partial", "curl exit 28 timeout partial")):
         r = run_scenario("ok", curl_mode=curl_mode)
-        check(f"negative control {label}: exit 6, generate never called",
-              r["rc"] == 6 and no_generate(r) and r["bypasses"] == {},
+        check(f"F22-01 supplementary {label} + provider on: proceeds with warning, exit 0",
+              r["rc"] == 0 and "generate" in r["calls"]
+              and r["bypasses"] == {}
+              and "supplementary_http_negative_control match=False" in r["out"],
               f"rc={r['rc']} calls={r['calls']}")
 
     for sso_type in ("preview", "all_except_custom_domains", "missing"):
@@ -852,6 +918,8 @@ def main():
           and r["secret"] not in r["out"] and r["elapsed"] < 25,
           f"rc={r['rc']} bypasses={len(r['bypasses'])} elapsed={r['elapsed']:.1f}")
 
+    check("cycle23 unit: F22-01 forged decision, F22-02 UUID notes, F1/F2 hardening",
+          unit_cycle23())
     check("KeyboardInterrupt path: main exits 130 with no cleanup obligation",
           unit_keyboard_interrupt())
     check("recovery-write interruption: exit 10, temp kept flag set",

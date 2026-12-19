@@ -6,17 +6,26 @@ https://heymuse-staging.vercel.app, deployment protection
 testers or invitees, never print or log one, and never
 promote the staging database to production.
 
-## List standing bypass entries (default, safe)
+## List standing bypass entries (default; standing list-only, not read-only)
 
 ```sh
 VERCEL_TEAM_SLUG=<team-slug> python3 scripts/verify-zero-bypass.py
 ```
 
-Default mode is list-only for standing entries: it
-generates a temporary bypass to reveal the full entry map
-(`get_project` is blind to it), lists standing entries by
-note and count, revokes only its own temporary, and exits
-7 without claiming zero when standing entries exist. When
+Default mode is standing-entries list-only, not read-only
+overall: it generates a temporary bypass to reveal the full
+entry map (`get_project` is blind to it), lists standing
+entries by note and count, revokes only its own temporary,
+and exits 7 without claiming zero when standing entries
+exist. Protection decision basis is provider-side API state
+only (`ssoProtection.enabled`, `deploymentType: all`, exact
+project identity). The unauthenticated HTTP SSO shape is
+supplementary evidence only, because application code can
+forge every header/cookie; a forged exact shape cannot
+authorise when provider state is off, and an HTTP mismatch
+or curl error is warned about but does not veto a
+provider-authorised run. Bypass notes carry a random UUID
+per execution, so concurrent runs cannot collide. When
 none exist it proves zero (fresh temporary map exactly 1,
 revoke map exactly 0) and exits 0 with
 `ZERO BYPASS ENTRIES CONFIRMED`. Every attempt is logged
@@ -41,9 +50,8 @@ staging allowlist. Overriding is deliberate:
 `ALLOW_NON_STAGING=1` for the lifecycle runner. Identity
 (project name/id, deployment name/id/project) must still
 be present and match exactly, SSO scope must be `all`,
-target must be `production`, and the unauthenticated
-negative control must be the exact fresh
-`https://vercel.com/sso-api` redirect shape.
+target must be `production`. The unauthenticated HTTP
+negative control is supplementary only (see above).
 
 ## Lifecycle proof
 
@@ -63,7 +71,7 @@ and confirms the map returns to its pre-existing set.
 - 2: usage, or non-staging target without the override.
 - 5/6: deployment or protection guard refused; no bypass
   was generated.
-- 7: standing entries listed, left untouched (list-only).
+- 7: standing entries listed, left untouched (standing list-only; own temporary was generated and revoked).
 - 10: cleanup or verification unconfirmed. Recovery info
   (including the secret) is in a 0600 file whose path is
   printed; revoke from the Vercel dashboard (project
