@@ -4729,3 +4729,15 @@ Left open unchanged: F5 argv, invitee access, approval
 enforcement, unblock, branch protection, email
 verification, clean production DB, merge/public deploy
 and Neon deletion explicit go only.
+
+Cycle 24 lifecycle rerun 20 Dec 2026: register window
+reset, 23/23 passed against deployed docs commit
+`68bf663` (deployment `dpl_8h7ZonrGuaMqF4r9rDXqq7ETkSy5`),
+whose diff from code `0c9ff04` is docs only, so app
+code under test is exactly `0c9ff04`. A guarded run
+naming `0c9ff04` refused before bypass generation
+because staging had moved to the docs commit; that
+distinction is recorded in the proof, not hidden.
+Bypass generate map 1, revoke map 0, zero bypass
+re-confirmed sequence 001-031. Fresh 23/23 for cycle
+24 is now claimed on that basis.
