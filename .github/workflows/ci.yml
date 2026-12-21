@@ -279,7 +279,7 @@ jobs:
           # group kill, readiness needs this step's own
           # process alive, dead-port check after kill.
           rm -rf data
-          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5106 > /tmp/heymuse-zip-server.log 2>&1 &
+          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=none npm run start -- -p 5106 > /tmp/heymuse-zip-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill -TERM -$SERVER_PID 2>/dev/null || true' EXIT
           ready=""
