@@ -69,7 +69,7 @@ jobs:
           # which then races the legacy fixture step's database
           # swap and its server dies at startup (first CI run of
           # the fixture step failed exactly this way).
-          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=100 npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
+          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=10000 npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill -TERM -$SERVER_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
@@ -131,7 +131,7 @@ jobs:
           rm -rf data
           SERVER_PID=""
           start_server() {
-            setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=100 npm run start -- -p 5104 > /tmp/heymuse-ci-probe-server.log 2>&1 &
+            setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=10000 npm run start -- -p 5104 > /tmp/heymuse-ci-probe-server.log 2>&1 &
             SERVER_PID=$!
             for i in $(seq 1 30); do
               if ! kill -0 "$SERVER_PID" 2>/dev/null; then
