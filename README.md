@@ -12,7 +12,7 @@ real projects.
 > **Status: private staging only, not public.** A protected staging
 > deployment (invite-only registration, staging Neon database with test
 > accounts) is used for verification; see the cycle 24 proof in
-> `docs/staging-api-proof-cycle24-2026-12-19.md`. There is no public
+> `docs/staging-api-proof-cycle25-2026-12-21.md`. There is no public
 > deployment or public URL yet, and the staging database must not be
 > promoted to production.
 
@@ -456,7 +456,7 @@ Still open:
   (`heymuse-r15-verify`, schema version 1), deployed docs
   commit `68bf663` whose diff from app code `0c9ff04` is
   docs only; see
-  `docs/staging-api-proof-cycle24-2026-12-19.md`. Still
+  `docs/staging-api-proof-cycle25-2026-12-21.md`. Still
   unproven on live Neon: concurrent cold starts, idle wake
   timing, and schema upgrade of an existing database. The
   staging database holds test accounts and must not be

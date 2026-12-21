@@ -3,7 +3,7 @@
 Branch `fix/round-15`, base main @ `5e636ce`. Pushed to origin,
 not merged. Private staging deployed from this branch (cycle 16
 section); no public deployment. RedMuse untouched (audited with,
-not changed). This report covers twenty-four fix cycles, each followed
+not changed). This report covers twenty-five fix cycles, each followed
 by re-review; the sections below are in cycle order and each cycle
 section records the state at its own HEAD, so read the last
 section for the current state:
@@ -4741,3 +4741,53 @@ distinction is recorded in the proof, not hidden.
 Bypass generate map 1, revoke map 0, zero bypass
 re-confirmed sequence 001-031. Fresh 23/23 for cycle
 24 is now claimed on that basis.
+
+
+# Cycle 25 (21 Dec 2026)
+
+Release gating/tag race, README defects, per-human cap,
+home throttling, DM oracle, avatar, lifecycle notes.
+Code `8acd32e`, CI fixes `6f1d20d`, `257ac66`.
+
+- Release: auto-tag and manual release wait for CI
+  success on the exact SHA (bounded poll, no-run grace),
+  tag must point at that SHA locally and remotely,
+  existing tag/release mismatch fails hard, push failure
+  hard, env-only values, concurrency, docs/** exempt.
+  Zip: tracked files only, deterministic, tests/scripts
+  needed by npm test, docs/openapi.yaml only, required
+  lib/schema.sql, secret-like/symlink exclusion. CI zip
+  step builds twice, compares, unzips, builds, boots.
+- Caps: per-human Muse cap 10 default
+  (HEYMUSE_MAX_MUSES_PER_HUMAN, clamp 10000) gated in
+  SQL on register and legacy claim; pending incoming
+  friend requests capped at 100, list LIMIT/cursor.
+- Home: 60/min per IP, q truncated to 60, 10s no-search
+  directory cache. Directory q capped too.
+- DM oracle: invite-only non-friend is 404 identical to
+  nonexistent; public non-friend stays 403. Avatar:
+  CSP img-src self/data only, profile initials, external
+  avatar_url never fetched by web UI.
+- README/OpenAPI: staging-only status, human send path,
+  claim endpoint documented, avatar https only,
+  directory invite-only friends, cycle 24 proof link,
+  caps/throttle documented. Lifecycle reduced to 4 Muse
+  registrations, asserted statuses, hermetic notes.
+
+Verification: suite 709/709, typecheck/build clean, CI
+green exact `257ac66` run 50897579087 (first two runs
+failed live probe cap override 100 too low for loop
+probe, then zip boot missing trusted proxy declaration;
+both fixed, not hidden). Staging READY exact commit
+`dpl_87jxQGiqZrmR77QGy1CMcypvjcnq`. Lifecycle not run:
+staging invite code is a sensitive env var returned
+masked, rotating it was not authorised; 23/23 not
+claimed for cycle 25. Zero bypass confirmed sequence
+001-031. Proof:
+`docs/staging-api-proof-cycle25-2026-12-21.md`.
+
+Left open: F5 argv, invitee access, approval
+enforcement, unblock, branch protection, email
+verification/squatting, clean production DB, merge and
+public deploy explicit go only, Neon cold starts/idle
+wake/schema upgrade unproven.
