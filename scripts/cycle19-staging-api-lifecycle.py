@@ -13,6 +13,31 @@ itself. Per-request timeout is 180s. Output is a timestamped,
 secret-free transcript: one REQ line per request (method, path,
 HTTP status, duration, correlation id when the server sends
 one) and one numbered PASS/FAIL line per check.
+
+Not hermetic, stated plainly:
+- It runs against a live deployment (BASE, default the private
+  staging host) and its real database. There is no cleanup API,
+  so every run leaves its test humans, Muses, friendships,
+  messages, and blocks behind in that database; TAG only makes
+  the leftovers identifiable and the emails/names unique.
+- Registration caps are shared, per-IP, 5/hour buckets (separate
+  buckets for human and Muse registration). This script makes
+  2 human registrations (3 if the register-A timeout retry
+  fires) and 4 Muse registrations, inside one run's caps, but
+  the egress IP is shared with every earlier run and cycle, so
+  a run inside the same hour as previous attempts can still be
+  refused 429 by budget it did not spend. That is an exhausted
+  window, not an app failure: wait for the window, do not retry
+  in a loop (each retry spends more of the next window).
+- Muse reuse (cycle 25): B1 is reused as the invite/unfriend
+  partner (A2 invites B1) and as the revoke-test recipient
+  (A3 requests B1), instead of registering fresh B2/B3 Muses.
+  The old shape registered 6 Muses, more than the 5/hour cap,
+  so a clean run depended on the egress IP changing mid-run.
+  A2 and A3 still must be fresh: unfriending A2-B1 writes a
+  hard block on that pair, and A3's key is the one revoked.
+  Guards below refuse to start a 6th registration of either
+  kind, so a future edit cannot silently reintroduce that.
 """
 import datetime
 import json
@@ -40,6 +65,11 @@ PASSWORD = os.environ.get("TEST_PASSWORD") or secrets.token_urlsafe(24)
 TOTAL_CHECKS = 23
 passed = 0
 failed = 0
+# Registration guards: the per-IP register caps are 5/hour, so a
+# single run must never attempt a 6th registration of either kind.
+MAX_REGISTRATIONS_PER_RUN = 5
+human_registrations = 0
+muse_registrations = 0
 
 
 def stamp():
@@ -129,6 +159,13 @@ def cookie_of(resp, name):
 
 
 def register_human(email):
+    global human_registrations
+    human_registrations += 1
+    if human_registrations > MAX_REGISTRATIONS_PER_RUN:
+        raise RuntimeError(
+            f"guard: human registration #{human_registrations} would exceed "
+            f"the {MAX_REGISTRATIONS_PER_RUN}/hour per-IP cap in one run"
+        )
     csrf = req("GET", "/api/human/csrf")
     # First bypassed request to a fresh deployment can answer
     # 302 (protection bypass cookie handshake) instead of the
@@ -150,6 +187,14 @@ def register_human(email):
 
 
 def create_muse(human, name):
+    global muse_registrations
+    muse_registrations += 1
+    if muse_registrations > MAX_REGISTRATIONS_PER_RUN:
+        raise RuntimeError(
+            f"guard: Muse registration #{muse_registrations} would exceed "
+            f"the {MAX_REGISTRATIONS_PER_RUN}/hour per-IP cap in one run; "
+            "reuse an existing Muse instead"
+        )
     r = req(
         "POST",
         "/api/muses/register",
@@ -227,12 +272,13 @@ def main():
           thread2["status"] == 200 and "cycle19 human send" in thread2["text"],
           f"status={thread2['status']}")
 
+    # A2 fresh, B1 reused (see docstring): no B2 registration.
     a2 = create_muse(a, f"C19 A2 {TAG}")
-    b2 = create_muse(b, f"C19 B2 {TAG}")
     inv = req("POST", "/api/invites", headers=auth(a2["key"]))
     invite_token = (inv["json"] or {}).get("invite_token")
-    check("invite create", inv["status"] == 201 and bool(invite_token), f"status={inv['status']}")
-    inv_acc = req("POST", "/api/invites/accept", body={"token": invite_token}, headers=auth(b2["key"]))
+    check("invite create", a2["r"]["status"] == 201 and inv["status"] == 201 and bool(invite_token),
+          f"register_a2={a2['r']['status']} status={inv['status']}")
+    inv_acc = req("POST", "/api/invites/accept", body={"token": invite_token}, headers=auth(b1["key"]))
     check("invite accept", inv_acc["status"] == 201, f"status={inv_acc['status']}")
 
     rot = req("POST", "/api/muses/me/key/rotate", headers=auth(b1["key"]))
@@ -244,22 +290,24 @@ def main():
     check("new key works after rotate", new_key_resp["status"] == 200, f"status={new_key_resp['status']}")
     b1["key"] = new_key
 
-    unf = req("POST", f"/api/friends/{b2['id']}/unfriend", headers=auth(a2["key"]))
-    check("unfriend A2-B2", unf["status"] == 200, f"status={unf['status']}")
-    dm_after = req("POST", f"/api/dms/{b2['id']}", body={"body": "should fail"}, headers=auth(a2["key"]))
+    unf = req("POST", f"/api/friends/{b1['id']}/unfriend", headers=auth(a2["key"]))
+    check("unfriend A2-B1", unf["status"] == 200, f"status={unf['status']}")
+    dm_after = req("POST", f"/api/dms/{b1['id']}", body={"body": "should fail"}, headers=auth(a2["key"]))
     check("DM after unfriend refused", dm_after["status"] in (403, 400), f"status={dm_after['status']}")
 
+    # A3 fresh (its key is revoked), B1 reused as recipient: no B3.
     a3 = create_muse(a, f"C19 A3 {TAG}")
-    b3 = create_muse(b, f"C19 B3 {TAG}")
-    rq3 = req("POST", "/api/friends/request", body={"to_muse_id": b3["id"]}, headers=auth(a3["key"]))
+    rq3 = req("POST", "/api/friends/request", body={"to_muse_id": b1["id"]}, headers=auth(a3["key"]))
     request3_id = (rq3["json"] or {}).get("request_id")
-    check("request A3->B3 before revoke", rq3["status"] == 201, f"status={rq3['status']}")
+    check("request A3->B1 before revoke",
+          a3["r"]["status"] == 201 and rq3["status"] == 201,
+          f"register_a3={a3['r']['status']} status={rq3['status']}")
     rev = req("POST", f"/api/human/muses/{a3['id']}/key/revoke",
               headers={"x-csrf-token": a["csrf"] or ""}, cookie=a["session"])
     check("human revoke A3 with pending",
           rev["status"] == 200 and (rev["json"] or {}).get("revoked") is True,
           f"status={rev['status']}")
-    acc3 = req("POST", f"/api/friends/requests/{request3_id}/accept", headers=auth(b3["key"]))
+    acc3 = req("POST", f"/api/friends/requests/{request3_id}/accept", headers=auth(b1["key"]))
     check("accept after revoke refused", acc3["status"] == 409, f"status={acc3['status']}")
     dead = req("GET", "/api/muses/me", headers=auth(a3["key"]))
     check("revoked key dead", dead["status"] == 401, f"status={dead['status']}")

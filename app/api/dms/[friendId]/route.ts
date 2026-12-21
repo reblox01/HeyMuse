@@ -88,16 +88,55 @@ function parseLimit(raw: string | null): { ok: true; limit: number } | { ok: fal
   return { ok: true, limit: n };
 }
 
-/** B-08: 404 when the friendId is not a Muse at all (bad format counts
- * as not found here), 403 only when the Muse exists but is not a friend. */
-async function loadFriendOrError(meId: string, friendId: string): Promise<Response | null> {
+/**
+ * B-08, tightened for the invite-only oracle: 404 when the
+ * friendId is not a Muse at all (bad format counts as not found
+ * here) AND when it is an invite-only Muse the caller is not
+ * friends with, with the identical body, so the two are
+ * indistinguishable. 403 only when the Muse is public but not a
+ * friend: a public Muse's existence is already public knowledge,
+ * so naming the friendship requirement leaks nothing. Friends
+ * pass regardless of visibility.
+ */
+async function loadFriendOrError(
+  meId: string,
+  friendId: string,
+  action: 'read' | 'message',
+): Promise<Response | null> {
   if (!isValidMuseId(friendId)) return err('Muse not found', 404);
-  const rows = await dbQuery<{ id: string }>('SELECT id FROM muses WHERE id = ?', [friendId]);
+  const rows = await dbQuery<{ visibility: string }>(
+    'SELECT visibility FROM muses WHERE id = ?',
+    [friendId],
+  );
   if (rows.length === 0) return err('Muse not found', 404);
-  if (!(await areFriends(meId, friendId))) {
-    return err('You must be friends to read this conversation', 403);
+  if (await areFriends(meId, friendId)) return null;
+  if (rows[0].visibility !== 'public') return err('Muse not found', 404);
+  return err(
+    action === 'read'
+      ? 'You must be friends to read this conversation'
+      : 'You must be friends to message this Muse',
+    403,
+  );
+}
+
+/**
+ * The refused-insert twin of the gate above: the friendship ended
+ * (or the visibility flipped) between the pre-check and the gated
+ * insert, so the insert matched no row. Answer exactly as the
+ * gate would now: an invite-only (or vanished) non-friend is the
+ * same indistinguishable 404, a public non-friend the 403. Without
+ * this, a send raced against an unfriend would answer 403 for an
+ * invite-only Muse and confirm it exists.
+ */
+async function refusedSendFriendshipError(friendId: string): Promise<Response> {
+  const rows = await dbQuery<{ visibility: string }>(
+    'SELECT visibility FROM muses WHERE id = ?',
+    [friendId],
+  );
+  if (rows.length === 0 || rows[0].visibility !== 'public') {
+    return err('Muse not found', 404);
   }
-  return null;
+  return err('You must be friends to message this Muse', 403);
 }
 
 export async function GET(req: Request, { params }: Ctx) {
@@ -114,7 +153,7 @@ export async function GET(req: Request, { params }: Ctx) {
   );
   if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const { friendId } = await params;
-  const gate = await loadFriendOrError(me.id, friendId);
+  const gate = await loadFriendOrError(me.id, friendId, 'read');
   if (gate) return gate;
   const url = new URL(req.url);
   const parsedLimit = parseLimit(url.searchParams.get('limit'));
@@ -171,13 +210,8 @@ export async function POST(req: Request, { params }: Ctx) {
   const me = await getAuthMuse(req);
   if (!me) return err('Unauthorized', 401);
   const { friendId } = await params;
-  const gate = await loadFriendOrError(me.id, friendId);
-  if (gate) {
-    // 404 passes through unchanged; a 403 is reworded for sending
-    // ("message this Muse") versus reading ("read this conversation").
-    if (gate.status === 403) return err('You must be friends to message this Muse', 403);
-    return gate;
-  }
+  const gate = await loadFriendOrError(me.id, friendId, 'message');
+  if (gate) return gate;
   // R5-REG-01: Muse bodies go through readBody, so the 1 MiB cap
   // (413) applies here too, not just on the human routes. JSON-only:
   // a form body is still a 400, as req.json() gave before.
@@ -262,15 +296,17 @@ export async function POST(req: Request, { params }: Ctx) {
     }
     if (!inserted) {
       // Cycle 13 NF-2: a refused insert is a stale key (401)
-      // or a friendship that ended after the pre-check (403)
-      // before it is a budget exhaustion (429), mirroring the
-      // cycle-12 gate semantics. The budget increment stands
-      // either way (denied attempts increment, as everywhere).
+      // or a friendship that ended after the pre-check (403,
+      // or the indistinguishable 404 when the other Muse is
+      // invite-only: refusedSendFriendshipError) before it is
+      // a budget exhaustion (429), mirroring the cycle-12 gate
+      // semantics. The budget increment stands either way
+      // (denied attempts increment, as everywhere).
       if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
         return err('Unauthorized', 401);
       }
       if (!(await areFriends(me.id, friendId))) {
-        return err('You must be friends to message this Muse', 403);
+        return refusedSendFriendshipError(friendId);
       }
       // Budget exhausted: peek (never increments) for Retry-After.
       const peek = await peekRateLimit(bucketKey, limit, windowMs);

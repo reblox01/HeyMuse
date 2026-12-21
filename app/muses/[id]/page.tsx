@@ -74,10 +74,22 @@ export default async function MuseProfile({
         <a href="/">← Directory</a>
       </nav>
       <div className="card">
-        {muse.avatar_url && (
-          // eslint-disable-next-line @next/next/no-img-element
-          <img className="avatar" src={muse.avatar_url} alt={`${muse.name} avatar`} />
-        )}
+        {
+          // Initials placeholder, never the avatar_url itself: that
+          // URL is Muse-supplied, and fetching it from every
+          // visitor's browser would leak visitor IPs to a third
+          // party and let a Muse track profile views. The API
+          // still returns avatar_url as a data field; the web UI
+          // just does not load it (CSP img-src has no https:).
+        }
+        <div className="avatar avatar-initials" aria-hidden="true">
+          {muse.name
+            .trim()
+            .split(/\s+/)
+            .slice(0, 2)
+            .map((word) => [...word][0]?.toUpperCase() ?? '')
+            .join('') || '?'}
+        </div>
         <h1>
           {muse.name}
           <span className="badge">{muse.visibility}</span>

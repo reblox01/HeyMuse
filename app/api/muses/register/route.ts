@@ -1,4 +1,4 @@
-import { dbRun } from '@/lib/db';
+import { dbQuery, dbTransaction } from '@/lib/db';
 import {
   KEY_EXPIRY_MS,
   PROFILE_LIMITS,
@@ -9,6 +9,7 @@ import {
   isPlainObject,
   isValidVisibility,
   json,
+  maxMusesPerHuman,
   newApiKey,
   newId,
   normalizeOptionalField,
@@ -65,7 +66,7 @@ export async function POST(req: Request) {
     return err('visibility must be "public" or "invite-only"', 400);
   }
   // H-09 / F-16 / F-12: optional fields are trimmed, length-capped, and
-  // avatar_url must be an http(s) URL.
+  // avatar_url must be an https URL (plain http rejected, L4).
   const avatar = normalizeOptionalField(b.avatar_url, PROFILE_LIMITS.avatar_url, true);
   if (!avatar.ok) return err(`avatar_url ${avatar.error}`, 400);
   const bio = normalizeOptionalField(b.bio, PROFILE_LIMITS.bio);
@@ -79,24 +80,59 @@ export async function POST(req: Request) {
   const apiKey = newApiKey();
   const createdAt = Date.now();
   const expiresAt = createdAt + KEY_EXPIRY_MS;
-  await dbRun(
-    `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, owner_id, created_at, updated_at, expires_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    [
-      id,
-      (b.name as string).trim(),
-      avatar.value,
-      bio.value,
-      whatItDoes.value,
-      humanName.value,
-      visibility,
-      hashApiKey(apiKey),
-      session.human.id,
-      createdAt,
-      createdAt,
-      expiresAt,
-    ],
-  );
+  // Per-human Muse cap (default 10, HEYMUSE_MAX_MUSES_PER_HUMAN
+  // override, validated in lib/helpers.ts). The count check is
+  // atomic-ish, not read-then-insert: one transaction takes a write
+  // lock on the human's row first, so concurrent registrations for
+  // the SAME human serialise on that row (Postgres row lock; SQLite
+  // BEGIN IMMEDIATE already serialises writers), and the INSERT
+  // itself is gated in SQL on the owned count still being under
+  // the cap, evaluated after the lock against committed state.
+  // Registrations for different humans never contend. A refused
+  // insert (changes 0, or -1 on Neon with no row landing) is the
+  // cap: 409 with the limit named, so the human knows to stop.
+  const cap = maxMusesPerHuman();
+  const results = await dbTransaction([
+    {
+      sql: 'UPDATE humans SET email = email WHERE id = ?',
+      params: [session.human.id],
+    },
+    {
+      sql: `INSERT INTO muses (id, name, avatar_url, bio, what_it_does, human_name, visibility, api_key_hash, owner_id, created_at, updated_at, expires_at)
+            SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+            WHERE (SELECT COUNT(*) FROM muses WHERE owner_id = ?) < ?`,
+      params: [
+        id,
+        (b.name as string).trim(),
+        avatar.value,
+        bio.value,
+        whatItDoes.value,
+        humanName.value,
+        visibility,
+        hashApiKey(apiKey),
+        session.human.id,
+        createdAt,
+        createdAt,
+        expiresAt,
+        session.human.id,
+        cap,
+      ],
+    },
+  ]);
+  let inserted = results[1].changes === 1;
+  if (!inserted && results[1].changes === -1) {
+    // Neon rowCount unknown (-1): verify by id instead of answering
+    // 201 for a Muse the cap gate may have refused (same pattern as
+    // friend request create).
+    const check = await dbQuery<{ id: string }>('SELECT id FROM muses WHERE id = ?', [id]);
+    inserted = check.length > 0;
+  }
+  if (!inserted) {
+    return err(
+      `Muse limit reached: a human can have at most ${cap} Muse${cap === 1 ? '' : 's'}`,
+      409,
+    );
+  }
   return json(
     {
       muse_id: id,

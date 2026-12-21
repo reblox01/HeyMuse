@@ -1427,7 +1427,7 @@ AND EXISTS (SELECT 1 FROM friendships WHERE muse_a = $11 AND muse_b = $12)`,
   [
     'claim stale-key gate translates in order',
     CLAIM_MUSE_SQL,
-    'UPDATE muses SET owner_id = $1, updated_at = $2 WHERE id = $3 AND owner_id IS NULL AND api_key_hash = $4',
+    'UPDATE muses SET owner_id = $1, updated_at = $2 WHERE id = $3 AND owner_id IS NULL AND api_key_hash = $4 AND (SELECT COUNT(*) FROM muses WHERE owner_id = $5) < $6',
   ],
   // Cycle 17 C16-1/C16-4: exact exported accept statements
   // (sender-revoked gate), actionable-requests read, and
@@ -1766,12 +1766,12 @@ let gateExecTotal = 0;
   // Cycle 14 NF-4: claim gate executed directly, including
   // the already-owned refusal under the current hash.
   gateChecks.push(['gate claim: stale key hash writes 0 rows',
-    run(CLAIM_MUSE_SQL, 'human_1', 10, 'muse_b', 'hash-old') === 0 &&
+    run(CLAIM_MUSE_SQL, 'human_1', 10, 'muse_b', 'hash-old', 'human_1', 10) === 0 &&
     scalar('SELECT owner_id AS v FROM muses WHERE id = ?', 'muse_b') === null]);
   gateChecks.push(['gate claim: current key hash writes 1 row',
-    run(CLAIM_MUSE_SQL, 'human_1', 11, 'muse_b', 'hash-b') === 1]);
+    run(CLAIM_MUSE_SQL, 'human_1', 11, 'muse_b', 'hash-b', 'human_1', 10) === 1]);
   gateChecks.push(['gate claim: already owned writes 0 rows',
-    run(CLAIM_MUSE_SQL, 'human_2', 12, 'muse_b', 'hash-b') === 0 &&
+    run(CLAIM_MUSE_SQL, 'human_2', 12, 'muse_b', 'hash-b', 'human_2', 10) === 0 &&
     scalar('SELECT owner_id AS v FROM muses WHERE id = ?', 'muse_b') === 'human_1']);
   // Cycle 14 NF-4: human DM friendship gate executed
   // directly (friendship fs_ok exists at this point).

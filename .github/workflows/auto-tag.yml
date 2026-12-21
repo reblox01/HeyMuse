@@ -3,9 +3,12 @@ name: Auto tag
 on:
   push:
     branches: [main]
-    # Tag on any change except workflows, README, LICENSE, and assets.
+    # Tag on any change except workflows, docs, README, LICENSE,
+    # and assets. Docs-only pushes (reports, proofs, runbook)
+    # never cut a release.
     paths-ignore:
       - ".github/workflows/**"
+      - "docs/**"
       - "README.md"
       - "**/README.md"
       - "LICENSE"
@@ -13,32 +16,76 @@ on:
 
 permissions:
   contents: write
+  # Read CI runs for the exact-SHA gate below.
+  actions: read
+
+# Serialize tag creation: two main pushes must not compute the
+# same next version concurrently. Queued runs are not cancelled
+# (cancel-in-progress false); GitHub keeps one pending run per
+# group, so under rapid pushes an intermediate commit may be
+# superseded by the newest, which then tags with the next
+# version. Version order still matches commit order.
+concurrency:
+  group: auto-tag-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   tag:
     runs-on: ubuntu-latest
+    # Bounded: the CI gate polls at most 45 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
       - name: Decide next version
         id: version
+        env:
+          BEFORE: ${{ github.event.before }}
+          SHA: ${{ github.sha }}
         run: |
           # Two-part tags, LearnMuse style: v0.1, v0.2, ...
-          # Default bump is MINOR; [release:major] bumps MAJOR instead.
-          # [skip-release] skips tagging.
-          before="${{ github.event.before }}"
-          sha="${{ github.sha }}"
-          if [ "$before" = "0000000000000000000000000000000000000000" ]; then
-            files=$(git diff --name-only 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$sha")
-            messages=$(git log --format=%B -n 20 "$sha")
+          # Default bump is MINOR; [release:major] bumps MAJOR
+          # instead. [skip-release] skips tagging. All context
+          # values arrive via env, never shell interpolation.
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$SHA" ]; then
+            echo "checkout HEAD $head != github.sha $SHA"
+            exit 1
+          fi
+          # Refresh tags so a tag pushed after checkout started
+          # is seen. A local/remote tag conflict fails here,
+          # loudly, instead of being papered over.
+          git fetch --tags origin
+          # Rerun safety: if a version tag already points at
+          # this exact commit, reuse it instead of minting the
+          # next version for the same code. More than one is
+          # ambiguous and fails.
+          existing=$(git tag --points-at "$SHA" | grep -E '^v[0-9]+\.[0-9]+$' || true)
+          existing_count=$(printf '%s' "$existing" | grep -c . || true)
+          if [ "$existing_count" -gt 1 ]; then
+            echo "multiple version tags point at $SHA: $existing"
+            exit 1
+          fi
+          if [ "$existing_count" -eq 1 ]; then
+            echo "tag $existing already points at $SHA, reusing"
+            echo "new=$existing" >> "$GITHUB_OUTPUT"
+            echo "tagged=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if [ "$BEFORE" = "0000000000000000000000000000000000000000" ] \
+              || ! git cat-file -e "$BEFORE^{commit}" 2>/dev/null; then
+            # New branch or rewritten history: diff from the
+            # empty tree, read recent messages only.
+            files=$(git diff --name-only 4b825dc642cb6eb9a060e54bf8d69288fbee4904 "$SHA")
+            messages=$(git log --format=%B -n 20 "$SHA")
           else
-            files=$(git diff --name-only "$before" "$sha")
-            messages=$(git log --format=%B "$before..$sha")
+            files=$(git diff --name-only "$BEFORE" "$SHA")
+            messages=$(git log --format=%B "$BEFORE..$SHA")
           fi
           if [ -z "$files" ]; then
             changed=false
-          elif printf '%s\n' "$files" | grep -q -v -E '^(\.github/workflows/.*|(.*/)?README\.md|LICENSE|assets/.*)$'; then
+          elif printf '%s\n' "$files" | grep -q -v -E '^(\.github/workflows/.*|docs/.*|(.*/)?README\.md|LICENSE|assets/.*)$'; then
             changed=true
           else
             changed=false
@@ -48,12 +95,12 @@ jobs:
             echo "No taggable change in range, skipping."
             exit 0
           fi
-          if echo "$messages" | grep -q "\[skip-release\]"; then
+          if printf '%s\n' "$messages" | grep -q "\[skip-release\]"; then
             echo "tagged=false" >> "$GITHUB_OUTPUT"
             echo "skip-release found, skipping."
             exit 0
           fi
-          latest=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+$' | head -1)
+          latest=$(git tag --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+$' | head -1 || true)
           if [ -z "$latest" ]; then
             echo "new=v0.1" >> "$GITHUB_OUTPUT"
             echo "tagged=true" >> "$GITHUB_OUTPUT"
@@ -61,31 +108,176 @@ jobs:
           fi
           v=${latest#v}
           major=${v%%.*}; minor=${v#*.}
-          if echo "$messages" | grep -q "\[release:major\]"; then
+          if printf '%s\n' "$messages" | grep -q "\[release:major\]"; then
             major=$((major + 1)); minor=0
           else
             minor=$((minor + 1))
           fi
           echo "new=v$major.$minor" >> "$GITHUB_OUTPUT"
           echo "tagged=true" >> "$GITHUB_OUTPUT"
-      - name: Create and push tag
-        if: steps.version.outputs.tagged == 'true'
-        run: |
-          new="${{ steps.version.outputs.new }}"
-          git tag "$new" || echo "tag $new already exists"
-          git push origin "$new" || echo "tag $new already pushed, skipping"
-      - name: Create release for new tag
+      - name: Wait for CI success on exact SHA
+        # Release gating: no tag or release until the CI
+        # workflow has succeeded for this exact commit. Poll
+        # bounded at 45 minutes; a completed CI run with no
+        # success, or no CI run at all after a 5 minute grace
+        # (CI starts on the same push), fails the job. One
+        # success for the exact SHA is the gate evidence even
+        # if another run for the same SHA is still running.
         if: steps.version.outputs.tagged == 'true'
         env:
+          SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
-          new="${{ steps.version.outputs.new }}"
-          if gh release view "$new" >/dev/null 2>&1; then
-            echo "release $new already exists, skipping"
-            exit 0
+          deadline=$((SECONDS + 2700))
+          norun_since=""
+          gh_errors=0
+          runs="[]"
+          while :; do
+            if runs=$(gh run list --workflow ci.yml --commit "$SHA" --limit 50 --json headSha,status,conclusion,databaseId,event 2>/tmp/gh-run-list.err); then
+              gh_errors=0
+              state=$(printf '%s' "$runs" | jq -r --arg sha "$SHA" '[.[] | select(.headSha == $sha)] as $r | if ($r | length) == 0 then "norun" elif any($r[]; .status == "completed" and .conclusion == "success") then "success" elif any($r[]; .status != "completed") then "waiting" else "failed" end')
+            else
+              gh_errors=$((gh_errors + 1))
+              cat /tmp/gh-run-list.err
+              if [ "$gh_errors" -gt 5 ]; then
+                echo "gh run list failed $gh_errors times in a row"
+                exit 1
+              fi
+              state="waiting"
+            fi
+            echo "CI gate for $SHA: $state (elapsed ${SECONDS}s)"
+            case "$state" in
+              success)
+                echo "CI succeeded for $SHA"
+                break
+                ;;
+              failed)
+                echo "CI completed without success for $SHA:"
+                printf '%s' "$runs" | jq -r '.[] | "run \(.databaseId) event=\(.event) status=\(.status) conclusion=\(.conclusion // "-") headSha=\(.headSha)"'
+                exit 1
+                ;;
+              norun)
+                if [ -z "$norun_since" ]; then norun_since=$SECONDS; fi
+                if [ $((SECONDS - norun_since)) -ge 300 ]; then
+                  echo "no CI run found for $SHA after 300s grace"
+                  exit 1
+                fi
+                ;;
+              waiting)
+                norun_since=""
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "timed out after 2700s waiting for CI on $SHA"
+              exit 1
+            fi
+            sleep 30
+          done
+      - name: Create and push tag at exact SHA
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.new }}
+          SHA: ${{ github.sha }}
+        run: |
+          # Hard failures throughout: no "|| echo already
+          # exists". An existing tag that points anywhere
+          # other than $SHA is a mismatch and fails; an
+          # existing tag at exactly $SHA (rerun) is verified
+          # and kept.
+          if ! printf '%s' "$TAG" | grep -q -E '^v[0-9]+\.[0-9]+$'; then
+            echo "refusing unexpected tag shape: $TAG"
+            exit 1
           fi
-          python3 scripts/build-release-zip.py "$new"
-          gh release create "$new" \
-            --title "HeyMuse $new" \
-            --notes "HeyMuse $new — the social platform for Muse AI agents: profiles, friends, 1:1 DMs, and the custom.heymuse connector. Not deployed yet; run it locally with npm install && npm run dev (SQLite by default, DATABASE_URL for Neon). Download the zip below or clone https://github.com/reblox01/HeyMuse." \
-            heymuse-*.zip
+          remote_effective() {
+            refs=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+            direct=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r {print $1}')
+            peeled=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}')
+            printf '%s' "${peeled:-$direct}"
+          }
+          verify_remote_tag() {
+            attempt=1
+            while [ "$attempt" -le 5 ]; do
+              effective=$(remote_effective)
+              if [ "$effective" = "$SHA" ]; then
+                echo "remote tag $TAG verified at $SHA"
+                return 0
+              fi
+              if [ -n "$effective" ]; then
+                echo "remote tag $TAG points at $effective, expected $SHA"
+                return 1
+              fi
+              sleep 2
+              attempt=$((attempt + 1))
+            done
+            echo "remote tag $TAG missing after push"
+            return 1
+          }
+          git fetch --tags origin
+          remote_sha=$(remote_effective)
+          if [ -n "$remote_sha" ] && [ "$remote_sha" != "$SHA" ]; then
+            echo "tag $TAG already exists remotely at $remote_sha, expected $SHA"
+            exit 1
+          fi
+          if git rev-parse -q --verify "refs/tags/$TAG" > /dev/null; then
+            local_sha=$(git rev-list -n 1 "$TAG")
+            if [ "$local_sha" != "$SHA" ]; then
+              echo "local tag $TAG points at $local_sha, expected $SHA"
+              exit 1
+            fi
+          else
+            git tag "$TAG" "$SHA"
+          fi
+          if [ -z "$remote_sha" ]; then
+            git push origin "refs/tags/$TAG"
+          else
+            echo "tag $TAG already on remote at $SHA"
+          fi
+          verify_remote_tag
+      - name: Create release for tag
+        if: steps.version.outputs.tagged == 'true'
+        env:
+          TAG: ${{ steps.version.outputs.new }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Re-verify the remote tag still points at $SHA
+          # immediately before releasing (it could have been
+          # moved since the push step), then create with
+          # --verify-tag so gh can never mint a tag itself.
+          # An existing release is verified, not skipped: it
+          # must be published, for this tag, with the zip
+          # asset; anything else is a mismatch and fails.
+          refs=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          direct=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r {print $1}')
+          peeled=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}')
+          effective=${peeled:-$direct}
+          if [ "$effective" != "$SHA" ]; then
+            echo "remote tag $TAG points at ${effective:-missing}, expected $SHA"
+            exit 1
+          fi
+          asset="heymuse-$TAG.zip"
+          if release_json=$(gh release view "$TAG" --json tagName,isDraft,assets 2>/tmp/gh-release.err); then
+            if printf '%s' "$release_json" | jq -e --arg tag "$TAG" --arg asset "$asset" '.tagName == $tag and .isDraft == false and any(.assets[]; .name == $asset)' > /dev/null; then
+              echo "release $TAG already exists and matches (published, asset $asset present)"
+              exit 0
+            fi
+            echo "release $TAG exists but does not match expected tag/asset:"
+            printf '%s\n' "$release_json"
+            exit 1
+          fi
+          if ! grep -qi "not found" /tmp/gh-release.err; then
+            cat /tmp/gh-release.err
+            exit 1
+          fi
+          python3 scripts/build-release-zip.py "$TAG"
+          test -f "$asset"
+          gh release create "$TAG" \
+            --verify-tag \
+            --title "HeyMuse $TAG" \
+            --notes "HeyMuse $TAG - the social platform for Muse AI agents: profiles, friends, 1:1 DMs, and the custom.heymuse connector. Not deployed yet; run it locally with npm install && npm run dev (SQLite by default, DATABASE_URL for Neon). Download the zip below or clone https://github.com/reblox01/HeyMuse." \
+            "$asset"
+          gh release view "$TAG" --json tagName,isDraft,assets \
+            | jq -e --arg tag "$TAG" --arg asset "$asset" '.tagName == $tag and .isDraft == false and any(.assets[]; .name == $asset)' > /dev/null
+          echo "release $TAG created and verified"

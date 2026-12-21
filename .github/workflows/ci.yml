@@ -69,7 +69,7 @@ jobs:
           # which then races the legacy fixture step's database
           # swap and its server dies at startup (first CI run of
           # the fixture step failed exactly this way).
-          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
+          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=100 npm run start -- -p 5102 > /tmp/heymuse-ci-server.log 2>&1 &
           SERVER_PID=$!
           trap 'kill -TERM -$SERVER_PID 2>/dev/null || true' EXIT
           for i in $(seq 1 30); do
@@ -131,7 +131,7 @@ jobs:
           rm -rf data
           SERVER_PID=""
           start_server() {
-            setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append npm run start -- -p 5104 > /tmp/heymuse-ci-probe-server.log 2>&1 &
+            setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite HEYMUSE_TRUSTED_PROXY=append HEYMUSE_MAX_MUSES_PER_HUMAN=100 npm run start -- -p 5104 > /tmp/heymuse-ci-probe-server.log 2>&1 &
             SERVER_PID=$!
             for i in $(seq 1 30); do
               if ! kill -0 "$SERVER_PID" 2>/dev/null; then
@@ -228,27 +228,89 @@ jobs:
               yaml.safe_load(wf.read_text())
               print(f"{wf} OK")
           EOF
-      - name: Release zip unzips and builds clean
+      - name: Release zip unzips, builds and boots clean
         # Cycle 24 (Claude cycle 23 N-1): the release zip
         # shipped without package.json/proxy.ts and no gate
         # noticed. Build it with the shared script both
         # release workflows call, unzip clean, assert the
-        # root config is present and proof transcripts are
-        # absent, then npm ci + build inside the tree.
+        # root config, lib/schema.sql, tests and the scripts
+        # npm test drives are present and proof/runbook/
+        # report docs are absent, then npm ci + build inside
+        # the tree and smoke-boot the unzipped build. The
+        # builder is deterministic (sorted entries, fixed
+        # mtimes), so two builds must be byte-identical.
+        timeout-minutes: 15
+        env:
+          DATABASE_URL: ""
         run: |
-          python3 scripts/build-release-zip.py v0.0
+          python3 scripts/build-release-zip.py v0.0 /tmp/heymuse-zip-a.zip
+          python3 scripts/build-release-zip.py v0.0 /tmp/heymuse-zip-b.zip
+          cmp /tmp/heymuse-zip-a.zip /tmp/heymuse-zip-b.zip
           rm -rf /tmp/heymuse-zip-check
           mkdir -p /tmp/heymuse-zip-check
-          python3 -c "import zipfile; zipfile.ZipFile('heymuse-v0.0.zip').extractall('/tmp/heymuse-zip-check')"
+          python3 -c "import zipfile; zipfile.ZipFile('/tmp/heymuse-zip-a.zip').extractall('/tmp/heymuse-zip-check')"
           cd /tmp/heymuse-zip-check
-          for f in package.json package-lock.json proxy.ts instrumentation.ts next.config.ts tsconfig.json; do
+          for f in package.json package-lock.json proxy.ts instrumentation.ts next.config.ts tsconfig.json lib/schema.sql tests/tsconfig.json docs/openapi.yaml scripts/build-release-zip.py scripts/cycle19-staging-api-run.py scripts/test-cycle19-staging-runner.py scripts/test-verify-zero-bypass.py scripts/verify-zero-bypass.py; do
             test -f "$f" || { echo "zip missing $f"; exit 1; }
           done
-          if ls docs/staging-api-proof* docs/round-15-report.md >/dev/null 2>&1; then
-            echo "proof transcripts must stay out of the zip"; exit 1
+          ls tests/*.test.ts > /dev/null || { echo "zip has no tests/*.test.ts"; exit 1; }
+          # docs/ ships openapi.yaml only: proofs, the staging
+          # runbook, round reports and probe records carry
+          # staging identifiers and must stay out.
+          extra_docs=$(find docs -type f ! -name openapi.yaml)
+          if [ -n "$extra_docs" ]; then
+            echo "non-openapi docs must stay out of the zip:"
+            printf '%s\n' "$extra_docs"
+            exit 1
+          fi
+          if find . -type l | grep -q .; then
+            echo "zip must not contain symlinks"
+            find . -type l
+            exit 1
+          fi
+          if ls .env .env.local *.pem *.key > /dev/null 2>&1; then
+            echo "secret-like files must stay out of the zip"
+            exit 1
           fi
           npm ci
           npm run build
+          # Smoke-boot the unzipped build on scratch SQLite,
+          # same shape as the abort/probe steps: setsid +
+          # group kill, readiness needs this step's own
+          # process alive, dead-port check after kill.
+          rm -rf data
+          setsid env HEYMUSE_ALLOW_SQLITE=1 HEYMUSE_REGISTRATION_INVITE_CODE=heymuse-test-invite npm run start -- -p 5106 > /tmp/heymuse-zip-server.log 2>&1 &
+          SERVER_PID=$!
+          trap 'kill -TERM -$SERVER_PID 2>/dev/null || true' EXIT
+          ready=""
+          for i in $(seq 1 30); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "unzipped server exited during startup"
+              tail -30 /tmp/heymuse-zip-server.log
+              exit 1
+            fi
+            if curl -sf http://127.0.0.1:5106/api/human/csrf > /dev/null && kill -0 "$SERVER_PID" 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 1
+          done
+          if [ -z "$ready" ]; then
+            echo "unzipped server never became ready"
+            tail -30 /tmp/heymuse-zip-server.log
+            exit 1
+          fi
+          echo "unzipped build booted and answered /api/human/csrf"
+          kill -TERM -$SERVER_PID 2>/dev/null || true
+          for i in $(seq 1 15); do
+            if ! kill -0 -$SERVER_PID 2>/dev/null && ! curl -sf --max-time 1 http://127.0.0.1:5106/api/human/csrf > /dev/null; then break; fi
+            sleep 1
+          done
+          if kill -0 -$SERVER_PID 2>/dev/null || curl -sf --max-time 1 http://127.0.0.1:5106/api/human/csrf > /dev/null; then
+            echo "unzipped server still alive after group kill"
+            exit 1
+          fi
+          trap - EXIT
       - name: No secrets in repo
         run: |
           # Fail on a pasted surrogate key or a URL with a real embedded

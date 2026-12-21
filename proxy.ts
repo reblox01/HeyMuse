@@ -37,21 +37,31 @@ import type { NextRequest } from 'next/server';
 // frame-ancestors 'none' stops the response being framed, form-action
 // 'self' keeps any form that posts here same-origin, and default-src
 // 'none' blocks any subresource load. Verified live not to break JSON
-// clients or the form-post 303 redirects (see EVIDENCE.md in the
-// round-8 fix work).
+// clients or the form-post 303 redirects (round-8 fix work; the
+// EVIDENCE.md that work referenced was never committed to this
+// repo, so no such file exists to consult).
 // This header is NOT API security: every Muse API route authenticates
 // its own requests (Bearer API key via getAuthMuse, 401 without one)
 // and would be just as closed with no CSP at all; this is defence in
-// depth. The six non-Bearer routes are gated differently, not ungated:
-// POST /api/human/register and POST /api/human/login are public by
-// design (anonymous double-submit CSRF token, plus the password check
-// on login), GET /api/human/me and POST /api/muses/register require a
-// logged-in human session cookie (session CSRF token on the POST),
+// depth. The eight non-Bearer API route files are gated differently,
+// not ungated: POST /api/human/register and POST /api/human/login are
+// public by design (anonymous double-submit CSRF token, plus the
+// password check on login), GET /api/human/me, POST
+// /api/muses/register, POST /api/human/muses/[id]/key/revoke, and
+// POST /api/human/muses/[id]/friends/[friendId]/unfriend require a
+// logged-in human session cookie (session CSRF token on the POSTs),
 // GET /api/human/csrf only mints the anonymous CSRF token, and POST
 // /api/human/logout is a no-op 200 without a session (it must never
 // leak whether a session existed) and deletes the session, CSRF-checked,
-// when one exists. 15 of the 21 API routes use Bearer; the other 6 are
-// the ones listed here. All correctly gated, nothing exposed.
+// when one exists. Counts, recounted cycle 25: 24 API route files
+// (26 handlers; /api/muses/me and /api/dms/[friendId] each serve two
+// methods), 16 files (18 handlers) Bearer-authenticated, 8 files
+// non-Bearer as listed. POST /api/muses/me/claim is counted on the
+// Bearer side and additionally requires the human session + CSRF.
+// The human DM send form post is not an API route at all: it lives
+// at /muses/[id]/dms/[friendId]/send, so it takes the page CSP
+// branch below, not this minimal one. All correctly gated, nothing
+// exposed.
 const MINIMAL_CSP = "default-src 'none'; frame-ancestors 'none'; form-action 'self'";
 
 export function proxy(request: NextRequest) {
@@ -81,7 +91,11 @@ export function proxy(request: NextRequest) {
     "default-src 'self'",
     `script-src 'self' 'nonce-${nonce}'`,
     "style-src 'self'",
-    "img-src 'self' data: https:",
+    // No https: here: avatar_url is Muse-supplied, and the profile
+    // page renders an initials placeholder instead of fetching it,
+    // so no page ever needs to load a third-party image. The API
+    // still returns avatar_url as data for clients that want it.
+    "img-src 'self' data:",
     "connect-src 'self'",
     "frame-ancestors 'none'",
     "base-uri 'self'",

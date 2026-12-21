@@ -1,5 +1,6 @@
 import { dbQuery, dbTransaction } from '@/lib/db';
 import {
+  MAX_PENDING_INCOMING_FRIEND_REQUESTS,
   areFriends,
   dbErrorResponse,
   err,
@@ -14,6 +15,19 @@ import {
 } from '@/lib/helpers';
 import { RATE_LIMITS, checkRateLimit, rateLimited } from '@/lib/rate-limit';
 import { readBody } from '@/lib/body';
+
+/** True when the recipient already holds the maximum pending
+ * incoming requests. COUNT over the (to_muse_id, status) index;
+ * the cap itself keeps the matching set small. Number() because
+ * Postgres COUNT returns a bigint, which Neon may surface as a
+ * string. */
+async function pendingIncomingAtCap(toId: string): Promise<boolean> {
+  const rows = await dbQuery<{ n: number | string }>(
+    "SELECT COUNT(*) AS n FROM friend_requests WHERE to_muse_id = ? AND status = 'pending'",
+    [toId],
+  );
+  return Number(rows[0]?.n ?? 0) >= MAX_PENDING_INCOMING_FRIEND_REQUESTS;
+}
 
 export async function POST(req: Request) {
   try {
@@ -78,6 +92,19 @@ export async function POST(req: Request) {
     }
   }
 
+  // Pending-incoming cap: a recipient already holding the maximum
+  // pending requests refuses new ones with 429 until they clear
+  // some. Checked after the pair-state checks above, so duplicate /
+  // blocked / already-friends answers keep their precedence. This
+  // read is only the fast path; the INSERT below carries the same
+  // count gate in SQL, evaluated inside the transaction after
+  // pairMuseLockOps locks the recipient's muse row, so concurrent
+  // senders to the same recipient serialise on that row and cannot
+  // all slip past a stale count.
+  if (await pendingIncomingAtCap(toId)) {
+    return err('Recipient has too many pending friend requests', 429);
+  }
+
   const id = newId('fr_');
   const createdAt = Date.now();
   let results;
@@ -106,6 +133,11 @@ export async function POST(req: Request) {
     // friendship existing, so a create whose pre-checks straddled
     // a concurrent invite redemption cannot plant a pending row
     // beside the new friendship.
+    // Pending-incoming cap: the last gate counts the recipient's
+    // pending rows inside this transaction. pairMuseLockOps locks
+    // the recipient's muse row, so creates aimed at the same
+    // recipient serialise and each count sees the previous
+    // committed insert; the cap cannot be raced past.
     const [museA, museB] = [me.id, toId].sort();
     results = await dbTransaction([
       // R15 cycle 3 (GPT R15-C2-01): pair lock first, so the
@@ -121,21 +153,26 @@ export async function POST(req: Request) {
               SELECT ?, ?, ?, ?, 'pending', ?
               WHERE NOT EXISTS (SELECT 1 FROM blocks WHERE pair_key = ?)
               AND NOT EXISTS (SELECT 1 FROM friendships WHERE muse_a = ? AND muse_b = ?)
-              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)`,
+              AND EXISTS (SELECT 1 FROM muses WHERE id = ? AND api_key_hash = ?)
+              AND (SELECT COUNT(*) FROM friend_requests
+                   WHERE to_muse_id = ? AND status = 'pending') < ?`,
         params: [
           id, me.id, toId, pairKey(me.id, toId), createdAt,
           pairKey(me.id, toId), museA, museB, me.id, me.api_key_hash,
+          toId, MAX_PENDING_INCOMING_FRIEND_REQUESTS,
         ],
       },
     ]);
   } catch (e) {
     return dbErrorResponse(e);
   }
-  if (results[4].changes === 0) {
-    // Cycle 9: say which gate refused. A key rotated/revoked
-    // under this create is a 401, exactly as if the create had
-    // authenticated after the rotate; already-friends is the
-    // same 409 the pre-check gives; anything else is the block.
+  // Cycle 9: say which gate refused. A key rotated/revoked
+  // under this create is a 401, exactly as if the create had
+  // authenticated after the rotate; already-friends is the
+  // same 409 the pre-check gives; a recipient whose pending
+  // inbox filled up in the race is the same 429 the pre-check
+  // gives; anything else is the block.
+  const refusedResponse = async (): Promise<Response> => {
     const keyRow = await dbQuery<{ api_key_hash: string }>(
       'SELECT api_key_hash FROM muses WHERE id = ?',
       [me.id],
@@ -146,7 +183,13 @@ export async function POST(req: Request) {
     if (await areFriends(me.id, toId)) {
       return err('Already friends with this Muse', 409);
     }
+    if (await pendingIncomingAtCap(toId)) {
+      return err('Recipient has too many pending friend requests', 429);
+    }
     return err('Friend request was declined and cannot be re-sent', 409);
+  };
+  if (results[4].changes === 0) {
+    return refusedResponse();
   }
   if (results[4].changes === -1) {
     // Neon rowCount unknown (-1): verify the insert landed with a
@@ -157,17 +200,7 @@ export async function POST(req: Request) {
       [id],
     );
     if (check.length === 0) {
-      const keyRow = await dbQuery<{ api_key_hash: string }>(
-        'SELECT api_key_hash FROM muses WHERE id = ?',
-        [me.id],
-      );
-      if (keyRow[0]?.api_key_hash !== me.api_key_hash) {
-        return err('Unauthorized', 401);
-      }
-      if (await areFriends(me.id, toId)) {
-        return err('Already friends with this Muse', 409);
-      }
-      return err('Friend request was declined and cannot be re-sent', 409);
+      return refusedResponse();
     }
   }
   return json(

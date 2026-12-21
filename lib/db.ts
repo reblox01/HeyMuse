@@ -1343,8 +1343,12 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      may therefore need several attempts under load; that
 //      is the accepted trade, and the drain rule below
 //      avoids it entirely. If the deployment sets
-//      deadlock_timeout below 500ms this reasoning inverts,
-//      so the staging Neon checks must read the real value.
+//      deadlock_timeout below 500ms this reasoning inverts.
+//      The staging Neon checks read the real value on
+//      13 Dec 2026: deadlock_timeout=1s (statement_timeout=0,
+//      lock_timeout=0), so the bound sits below it as
+//      designed there; a production database is a different
+//      database and must be read again before public launch.
 //      Cycle 14 (Claude cycle-13 C13-1): the one exception
 //      is waiting for the BACKFILL advisory lock. That wait
 //      holds no other lock, so queueing there cannot form a
@@ -1378,10 +1382,12 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      pooled connection (re-audit M-1): any driver, proxy,
 //      or statement_timeout cap below 15s plus one pass
 //      would cut it off, possibly with an error the bounded
-//      retry does not engage on, so the staging Neon checks
-//      must read statement_timeout beside deadlock_timeout
-//      and run 16+ concurrent cold starts against a
-//      slow-backfill database.
+//      retry does not engage on. Staging read
+//      statement_timeout=0 beside deadlock_timeout=1s and a
+//      3s advisory-lock wait completed with no proxy timeout
+//      (13 Dec 2026); 16+ concurrent cold starts against a
+//      slow-backfill database on live Neon are still unrun,
+//      and a production database must be read again.
 //      Cycle 15 (Claude cycle-14 C14-2, Informational):
 //      Claude set statement_timeout to 5s on its Postgres
 //      stand-in and 10 of 16 concurrent starts exited with
@@ -1393,16 +1399,18 @@ export const STARTUP_ADVISORY_LOCK_KEY = 918273645;
 //      staging reading, the backfill transaction now sets
 //      its own statement_timeout first (below), so a small
 //      server cap cannot cancel the queue or a backfill
-//      statement; staging still reads the real value and
-//      confirms SET LOCAL is honoured through the Neon
-//      HTTP driver and that no proxy cap cuts the request.
-//      The DDL transaction deliberately does NOT raise
-//      statement_timeout: its lock waits are already
-//      bounded at 500ms and its statements are expected to
-//      be fast (fresh-database DDL, or a drained migrating
-//      start under the drain rule); if staging shows a
-//      nonzero cap below a realistic DDL statement time,
-//      raise it there too before public launch. 57014
+//      statement. Staging then read the real value
+//      (statement_timeout=0) and confirmed SET LOCAL is
+//      honoured through the Neon HTTP driver and restored
+//      after rollback, with no proxy cap cutting a 3s
+//      advisory wait (13 Dec 2026). The DDL transaction
+//      deliberately does NOT raise statement_timeout: its
+//      lock waits are already bounded at 500ms and its
+//      statements are expected to be fast (fresh-database
+//      DDL, or a drained migrating start under the drain
+//      rule); staging showed no cap, but if the production
+//      database shows a nonzero cap below a realistic DDL
+//      statement time, raise it there too before launch. 57014
 //      joins the bounded retry below either way.
 // Any change to lib/schema.sql or the startup DDL below MUST
 // bump SCHEMA_VERSION, or current databases skip the new DDL.

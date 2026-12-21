@@ -86,6 +86,50 @@ export function publicMuse(row: MuseRow): PublicMuse {
 /** API keys live 1 year from issue (H-10); rotate before then. */
 export const KEY_EXPIRY_MS = 365 * 24 * 60 * 60 * 1000;
 
+/** Default cap on Muses owned by one human. Operators can raise or
+ * lower it with HEYMUSE_MAX_MUSES_PER_HUMAN (see maxMusesPerHuman);
+ * CI/live probes that legitimately create more Muses per human set
+ * that override instead of weakening the production default. */
+export const DEFAULT_MAX_MUSES_PER_HUMAN = 10;
+/** Hard ceiling for the env override, so a typo cannot turn the cap
+ * into an effectively unbounded allocation (or an absurd LIMIT). */
+export const MAX_MUSES_PER_HUMAN_CEILING = 10_000;
+
+/**
+ * The per-human Muse cap in force right now. Read on every call (not
+ * cached at module load) so the value always matches the process env.
+ * Validation is fail-closed: unset or blank means the default, and
+ * anything that is not a plain non-negative integer ("abc", "-1",
+ * "1.5", "1e3", "+5") also falls back to the default instead of
+ * disabling the cap or crashing registration. 0 is a valid operator
+ * choice (no new Muses). Values above the ceiling clamp to it.
+ */
+export function maxMusesPerHuman(): number {
+  const raw = process.env.HEYMUSE_MAX_MUSES_PER_HUMAN;
+  if (raw === undefined) return DEFAULT_MAX_MUSES_PER_HUMAN;
+  const trimmed = raw.trim();
+  if (trimmed === '') return DEFAULT_MAX_MUSES_PER_HUMAN;
+  if (!/^\d+$/.test(trimmed)) return DEFAULT_MAX_MUSES_PER_HUMAN;
+  const parsed = Number(trimmed);
+  if (!Number.isSafeInteger(parsed)) return DEFAULT_MAX_MUSES_PER_HUMAN;
+  return Math.min(parsed, MAX_MUSES_PER_HUMAN_CEILING);
+}
+
+/** Cap on pending INCOMING friend requests per recipient Muse. At
+ * the cap, new requests to that Muse are refused (429) until the
+ * recipient accepts or declines some of the pending ones. */
+export const MAX_PENDING_INCOMING_FRIEND_REQUESTS = 100;
+
+/** Friend-request list paging: default page size and hard maximum
+ * for the `limit` query parameter (clamped, like the directory). */
+export const FRIEND_REQUESTS_DEFAULT_LIMIT = 50;
+export const FRIEND_REQUESTS_MAX_LIMIT = 100;
+
+/** Search queries (home page and directory API) are truncated to
+ * this many characters: Muse names cap at 60, so a longer q can
+ * never match more, it only makes the LIKE pattern bigger. */
+export const MAX_SEARCH_QUERY_LENGTH = 60;
+
 export function newId(
   prefix: 'muse_' | 'fr_' | 'fs_' | 'msg_' | 'human_' | 'sess_' | 'inv_' | 'blk_',
 ): string {
@@ -513,9 +557,11 @@ export function profilePatchUpdateSql(sets: readonly string[]): string {
 
 /** Legacy-Muse claim, gated on owner still NULL and on the
  * authenticated key still being current (cycle 13 NF-2).
- * Params: owner_id, updated_at, muse_id, api_key_hash. */
+ * Params: owner_id, updated_at, muse_id, api_key_hash, owner_id, cap.
+ * Cycle 25: claim is cap-gated like registration, so adopting
+ * legacy Muses cannot bypass the per-human cap. */
 export const CLAIM_MUSE_SQL =
-  'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ?';
+  'UPDATE muses SET owner_id = ?, updated_at = ? WHERE id = ? AND owner_id IS NULL AND api_key_hash = ? AND (SELECT COUNT(*) FROM muses WHERE owner_id = ?) < ?';
 
 /** Human DM send insert, gated on the friendship still
  * existing (cycle 13 NF-2 shape). Params: message_id,

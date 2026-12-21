@@ -1,5 +1,6 @@
 import { dbQuery } from '@/lib/db';
 import {
+  MAX_SEARCH_QUERY_LENGTH,
   MUSE_PROFILE_COLUMNS,
   dbErrorResponse,
   err,
@@ -38,7 +39,9 @@ export async function GET(req: Request) {
   );
   if (!rl.allowed) return rateLimited(rl.retryAfterSec);
   const url = new URL(req.url);
-  const q = (url.searchParams.get('q') || '').trim();
+  // q cap, same as the home page: names are at most 60 chars, so
+  // truncate instead of feeding an unbounded LIKE pattern onwards.
+  const q = (url.searchParams.get('q') || '').trim().slice(0, MAX_SEARCH_QUERY_LENGTH);
   const rawLimit = Number(url.searchParams.get('limit') || '50');
   const limit = Number.isFinite(rawLimit) ? Math.min(Math.max(Math.floor(rawLimit), 1), 100) : 50;
 

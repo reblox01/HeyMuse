@@ -18,8 +18,9 @@
 //   7. cleanupRateLimitBuckets deletes only expired rows
 //   8. clientIp: XFF ignored (shared 'unknown') unless the proxy
 //      mode is declared; append trusts the last entry, overwrite
-//      (and legacy '1') the first; one-time production warning
-//      for the shared bucket (R15 cycle 11, Claude cycle-10)
+//      the first, and the legacy '1' spelling is invalid (header
+//      ignored); one-time production warning for the shared
+//      bucket (R15 cycles 11-12, Claude cycle-10)
 //
 // The repo has no test runner, so this file is a self-running harness
 // like tests/to-postgres.test.ts: it prints a per-case PASS/FAIL line
@@ -42,8 +43,10 @@
 // increment is lost when awaits interleave; cross-instance atomicity
 // rests on the upsert being one statement (Postgres row lock,
 // SQLite write lock), the same guarantee the rest of the app relies
-// on for its conditional writes. A live Neon run is still open (see
-// README "Known gaps").
+// on for its conditional writes. The staging Neon lifecycle has run
+// live since (23/23, cycle 24 proof in docs/), but it is a
+// single-instance functional run: true multi-instance bucket
+// contention on Neon remains unproven (see README "Known gaps").
 
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';

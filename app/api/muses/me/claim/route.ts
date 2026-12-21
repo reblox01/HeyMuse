@@ -6,6 +6,7 @@ import {
   err,
   getAuthMuse,
   json,
+  maxMusesPerHuman,
 } from '@/lib/helpers';
 import { getHumanSession, presentedCsrf, validSessionCsrf } from '@/lib/human-auth';
 
@@ -71,6 +72,8 @@ export async function POST(req: Request) {
       Date.now(),
       me.id,
       me.api_key_hash,
+      session.human.id,
+      maxMusesPerHuman(),
     ]);
   } catch (e) {
     // L11: a busy database is retryable, not a 500.
@@ -93,6 +96,16 @@ export async function POST(req: Request) {
   if (!landed) {
     if (!(await authenticatedKeyStillCurrent(me.id, me.api_key_hash))) {
       return err('Unauthorized', 401);
+    }
+    const owned = await dbQuery<{ n: number }>(
+      'SELECT COUNT(*) AS n FROM muses WHERE owner_id = ?',
+      [session.human.id],
+    );
+    if ((owned[0]?.n ?? 0) >= maxMusesPerHuman()) {
+      return err(
+        `Muse limit reached: a human can have at most ${maxMusesPerHuman()} Muse(s)`,
+        409,
+      );
     }
     return err('Muse is already owned', 409);
   }

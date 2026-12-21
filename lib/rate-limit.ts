@@ -64,6 +64,9 @@
 //   LOGIN_FAIL_PER_IP: 5 FAILED logins per IP per 15 minutes (H-01)
 //   LOGIN_FAIL_PER_ACCOUNT: 10 FAILED logins per account per 15 minutes
 //     (L6, R15: raised from 5, see the constant below)
+//   HOME_PER_IP: 60 home-page loads per IP per minute (the public
+//     directory page was unthrottled; the no-q directory list is
+//     also cached briefly in-process in app/page.tsx)
 //
 // Client IP (H1, hardened R15 cycle 11): X-Forwarded-For is only
 // as trustworthy as the hop that wrote it, and the app cannot
@@ -152,6 +155,12 @@ export const RATE_LIMITS = {
   LOGIN_FAIL_PER_ACCOUNT: { limit: 10, windowMs: 15 * 60 * 1000 },
   // H-03: 10 invite tokens created per Muse key per hour.
   INVITE_CREATE_PER_KEY: { limit: 10, windowMs: 60 * 60 * 1000 },
+  // Home page (public directory + search) loads per IP. Generous
+  // for a human browsing, but a flood from one IP stops hitting
+  // the session/directory queries at 60/min. Keyed by clientIp, so
+  // with no trusted-proxy declaration every visitor shares the one
+  // 'unknown' bucket (fail-closed, same as the other per-IP caps).
+  HOME_PER_IP: { limit: 60, windowMs: 60 * 1000 },
 } as const;
 
 /**

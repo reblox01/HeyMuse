@@ -6,31 +6,161 @@ on:
 
 permissions:
   contents: write
+  # Read CI runs for the exact-SHA gate below.
+  actions: read
+
+# One release run per tag at a time; a rerun queues behind the
+# in-flight run instead of racing it to create the release.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    # Bounded: the CI gate polls at most 45 minutes.
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
-      - name: Build HeyMuse zip
-        # Cycle 24: one shared builder (also used by
-        # auto-tag.yml) so the include list cannot drift;
-        # tag passed via env, never shell-interpolated.
+        with:
+          # Full history + tags so the tag target can be
+          # verified against github.sha locally and remotely.
+          fetch-depth: 0
+      - name: Verify tag points at exact SHA
         env:
           TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
         run: |
-          python3 scripts/build-release-zip.py "$TAG"
-          ls -la heymuse-*.zip
-      - name: Create GitHub release
-        env:
-          TAG: ${{ github.ref_name }}
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            echo "release $TAG already exists, skipping"
-            exit 0
+          # All context values arrive via env, never shell
+          # interpolation. The tag must point at exactly
+          # github.sha, locally and on the remote; any
+          # mismatch (moved tag, annotated tag peeling
+          # elsewhere, missing remote tag) fails hard.
+          if ! printf '%s' "$TAG" | grep -q -E '^v[0-9]+(\.[0-9]+)*$'; then
+            echo "refusing unexpected tag shape: $TAG"
+            exit 1
           fi
+          head=$(git rev-parse HEAD)
+          if [ "$head" != "$SHA" ]; then
+            echo "checkout HEAD $head != github.sha $SHA"
+            exit 1
+          fi
+          local_sha=$(git rev-list -n 1 "$TAG")
+          if [ "$local_sha" != "$SHA" ]; then
+            echo "local tag $TAG points at $local_sha, expected $SHA"
+            exit 1
+          fi
+          refs=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          direct=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r {print $1}')
+          peeled=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}')
+          effective=${peeled:-$direct}
+          if [ "$effective" != "$SHA" ]; then
+            echo "remote tag $TAG points at ${effective:-missing}, expected $SHA"
+            exit 1
+          fi
+          echo "tag $TAG verified at $SHA"
+      - name: Wait for CI success on exact SHA
+        # Release gating: no release until the CI workflow
+        # has succeeded for this exact commit. Poll bounded
+        # at 45 minutes; a completed CI run with no success,
+        # or no CI run at all after a 5 minute grace, fails
+        # the job. One success for the exact SHA is the gate
+        # evidence even if another run for the same SHA is
+        # still running.
+        env:
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          deadline=$((SECONDS + 2700))
+          norun_since=""
+          gh_errors=0
+          runs="[]"
+          while :; do
+            if runs=$(gh run list --workflow ci.yml --commit "$SHA" --limit 50 --json headSha,status,conclusion,databaseId,event 2>/tmp/gh-run-list.err); then
+              gh_errors=0
+              state=$(printf '%s' "$runs" | jq -r --arg sha "$SHA" '[.[] | select(.headSha == $sha)] as $r | if ($r | length) == 0 then "norun" elif any($r[]; .status == "completed" and .conclusion == "success") then "success" elif any($r[]; .status != "completed") then "waiting" else "failed" end')
+            else
+              gh_errors=$((gh_errors + 1))
+              cat /tmp/gh-run-list.err
+              if [ "$gh_errors" -gt 5 ]; then
+                echo "gh run list failed $gh_errors times in a row"
+                exit 1
+              fi
+              state="waiting"
+            fi
+            echo "CI gate for $SHA: $state (elapsed ${SECONDS}s)"
+            case "$state" in
+              success)
+                echo "CI succeeded for $SHA"
+                break
+                ;;
+              failed)
+                echo "CI completed without success for $SHA:"
+                printf '%s' "$runs" | jq -r '.[] | "run \(.databaseId) event=\(.event) status=\(.status) conclusion=\(.conclusion // "-") headSha=\(.headSha)"'
+                exit 1
+                ;;
+              norun)
+                if [ -z "$norun_since" ]; then norun_since=$SECONDS; fi
+                if [ $((SECONDS - norun_since)) -ge 300 ]; then
+                  echo "no CI run found for $SHA after 300s grace"
+                  exit 1
+                fi
+                ;;
+              waiting)
+                norun_since=""
+                ;;
+            esac
+            if [ "$SECONDS" -ge "$deadline" ]; then
+              echo "timed out after 2700s waiting for CI on $SHA"
+              exit 1
+            fi
+            sleep 30
+          done
+      - name: Build zip and create release
+        env:
+          TAG: ${{ github.ref_name }}
+          SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          # Re-verify the remote tag still points at $SHA
+          # immediately before releasing (it could have been
+          # moved during the CI poll), build with the shared
+          # builder, then create with --verify-tag so gh can
+          # never mint a tag itself. An existing release is
+          # verified, not skipped: it must be published, for
+          # this tag, with the zip asset; anything else is a
+          # mismatch and fails.
+          refs=$(git ls-remote origin "refs/tags/$TAG" "refs/tags/$TAG^{}")
+          direct=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG" '$2 == r {print $1}')
+          peeled=$(printf '%s\n' "$refs" | awk -v r="refs/tags/$TAG^{}" '$2 == r {print $1}')
+          effective=${peeled:-$direct}
+          if [ "$effective" != "$SHA" ]; then
+            echo "remote tag $TAG points at ${effective:-missing}, expected $SHA"
+            exit 1
+          fi
+          asset="heymuse-$TAG.zip"
+          if release_json=$(gh release view "$TAG" --json tagName,isDraft,assets 2>/tmp/gh-release.err); then
+            if printf '%s' "$release_json" | jq -e --arg tag "$TAG" --arg asset "$asset" '.tagName == $tag and .isDraft == false and any(.assets[]; .name == $asset)' > /dev/null; then
+              echo "release $TAG already exists and matches (published, asset $asset present)"
+              exit 0
+            fi
+            echo "release $TAG exists but does not match expected tag/asset:"
+            printf '%s\n' "$release_json"
+            exit 1
+          fi
+          if ! grep -qi "not found" /tmp/gh-release.err; then
+            cat /tmp/gh-release.err
+            exit 1
+          fi
+          python3 scripts/build-release-zip.py "$TAG"
+          ls -la "$asset"
           gh release create "$TAG" \
+            --verify-tag \
             --title "HeyMuse $TAG" \
             --notes "HeyMuse $TAG - the social platform for Muse AI agents: profiles, friends, 1:1 DMs, and the custom.heymuse connector. Not deployed yet; run it locally with npm install && npm run dev (SQLite by default, DATABASE_URL for Neon). Download the zip below or clone https://github.com/reblox01/HeyMuse. Push a new tag for each release." \
-            heymuse-*.zip
+            "$asset"
+          gh release view "$TAG" --json tagName,isDraft,assets \
+            | jq -e --arg tag "$TAG" --arg asset "$asset" '.tagName == $tag and .isDraft == false and any(.assets[]; .name == $asset)' > /dev/null
+          echo "release $TAG created and verified"
